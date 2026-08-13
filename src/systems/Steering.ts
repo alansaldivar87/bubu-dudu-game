@@ -31,8 +31,6 @@ const ARRIVE_RADIUS = 1.15;
 const TURN_RATE = 7.5;
 /** How hard neighbours push each other apart, in m/s per metre of overlap. */
 const SEPARATION_GAIN = 2.6;
-/** Probe phase guaranteed to be inside the red interval (§2.6: walk = first 8 s of 19). */
-const RED_PHASE_PROBE = 0.9;
 
 // ---------------------------------------------------------------------------
 // Nav
@@ -104,11 +102,7 @@ export function createSidewalkNav(roads: RoadNetwork): SidewalkNav {
 
   const isCrossing = (from: number, to: number): boolean => {
     const slot = slotOf(from, to);
-    if (slot < 0) return false;
-    // `crosswalkPenalty` returns 0 for a non-crossing slot at ANY phase, and a
-    // positive wait for a crossing slot during red. Probing at a known-red phase
-    // is therefore an exact crossing test through the public API.
-    return graph.crosswalkPenalty(slot, RED_PHASE_PROBE) > 0;
+    return slot >= 0 && graph.isCrossing(slot);
   };
 
   return {
@@ -120,8 +114,7 @@ export function createSidewalkNav(roads: RoadNetwork): SidewalkNav {
     isCrossing,
     crossingDelay(from, to, elapsed) {
       const slot = slotOf(from, to);
-      if (slot < 0) return 0;
-      if (graph.crosswalkPenalty(slot, RED_PHASE_PROBE) <= 0) return 0;
+      if (slot < 0 || !graph.isCrossing(slot)) return 0;
       const midX = (graph.nodes[from * 2] + graph.nodes[to * 2]) * 0.5;
       const midZ = (graph.nodes[from * 2 + 1] + graph.nodes[to * 2 + 1]) * 0.5;
       const node = signalNodeFor(slot, midX, midZ);

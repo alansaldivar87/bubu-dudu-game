@@ -153,6 +153,16 @@ export interface SidewalkGraph {
   nearestNode(x: number, z: number): number;
   /** A*, LRU-cached by (from,to). Returns the number of node ids written to `out`. */
   path(from: number, to: number, out: Int32Array): number;
+  /** True when the adjacency slot steps across a carriageway. */
+  isCrossing(edgeIndex: number): boolean;
+  /**
+   * Seconds a pedestrian arriving NOW must wait before stepping into this slot.
+   * `signalPhase` is the controlling node's phase 0..1 (`RoadNetwork.signalPhase`).
+   * 0 for non-crossing slots at any phase, and for crossings at stop-controlled
+   * nodes (vehicles yield there). At a signal, the walk window for a crossing is
+   * the conflicting street's red: it opens with the perpendicular green and
+   * closes 1.5 s (the amber) before the conflicting green returns.
+   */
   crosswalkPenalty(edgeIndex: number, signalPhase: number): number;
 }
 
@@ -273,6 +283,51 @@ export const CORNER_RADIUS = 3.0;
 export const CROSSWALK_DEPTH = 3.6;
 /** §2.6: green 8 + amber 2 + red 8 + all-red 1. */
 export const SIGNAL_CYCLE_SECONDS = 19;
+
+// ---------------------------------------------------------------------------
+// Signal timing (§2.6) — THE canonical clock.
+//
+// §2.6's per-approach numbers (green 8 / amber 2 / red 8 / all-red 1) cannot both
+// fit two approaches inside the 19 s cycle (8 + 2 + 1 per phase is 22). The cycle
+// length is the harder constraint — it is what the NPC crossing logic and the
+// vehicle entry queries key off — so the cycle stays exactly 19 s and amber gives
+// up the 0.5: green 8.0, amber 1.5, half-cycle 9.5, two phases.
+//
+// Everything that reads a signal — the rendered lenses (RoadSigns), the sidewalk
+// graph's crosswalk gating, and TrafficControl's vehicle queries — MUST go through
+// `signalStateAt` with the node's `signalOffset` IN SECONDS. Two clocks that agree
+// only sometimes is how a town crosses against its own red lights.
+// ---------------------------------------------------------------------------
+
+export type SignalState = 'green' | 'amber' | 'red';
+
+export const SIGNAL_GREEN_SECONDS = 8.0;
+export const SIGNAL_AMBER_SECONDS = 1.5;
+/** Half the cycle: one axis's green + amber window. */
+export const SIGNAL_PHASE_SECONDS = SIGNAL_CYCLE_SECONDS / 2;
+
+/**
+ * Which signal phase a street axis is in. Axis 0 is the east-west approaches
+ * (|direction.x| >= |direction.z|), axis 1 north-south; axis 0 goes first.
+ * Deterministic: same node offset, same clock, same state — no RNG, no memory.
+ *
+ * @param offsetSeconds the node's `signalOffset`, in SECONDS (0..19).
+ */
+export function signalStateAt(axis: 0 | 1, offsetSeconds: number, elapsed: number): SignalState {
+  const cycle = SIGNAL_CYCLE_SECONDS;
+  let t = (elapsed + offsetSeconds) % cycle;
+  if (t < 0) t += cycle;
+  const local = t - axis * SIGNAL_PHASE_SECONDS;
+  const phase = ((local % cycle) + cycle) % cycle;
+  if (phase < SIGNAL_GREEN_SECONDS) return 'green';
+  if (phase < SIGNAL_GREEN_SECONDS + SIGNAL_AMBER_SECONDS) return 'amber';
+  return 'red';
+}
+
+/** Signal axis of a direction in the xz plane: 0 east-west, 1 north-south. */
+export function signalAxisOf(directionX: number, directionZ: number): 0 | 1 {
+  return Math.abs(directionX) >= Math.abs(directionZ) ? 0 : 1;
+}
 
 const band = (
   kind: BandKind,
@@ -1373,12 +1428,25 @@ const CROSSING_WAIT_SECONDS = 9.0;
 
 let sidewalkCache: SidewalkGraph | null = null;
 
+/**
+ * Per-slot crossing codes packed into `crossingFlags`. Anything non-zero cuts a
+ * carriageway; signalised crossings also carry the axis of the street they cut,
+ * because that is the traffic a pedestrian on that crossing conflicts with.
+ */
+const CROSS_NONE = 0;
+/** Crossing at a stop-controlled node: vehicles yield, pedestrians walk anytime. */
+const CROSS_STOP = 1;
+/** Signalised crossing cutting an east-west street (conflicts with axis 0). */
+const CROSS_SIGNAL_AXIS0 = 2;
+/** Signalised crossing cutting a north-south street (conflicts with axis 1). */
+const CROSS_SIGNAL_AXIS1 = 3;
+
 function buildSidewalkGraph(): SidewalkGraph {
   const roads = graph();
   const xs: number[] = [];
   const zs: number[] = [];
   const adjacency: number[][] = [];
-  const crossing: boolean[][] = [];
+  const crossing: number[][] = [];
   const point: Vec2 = { x: 0, z: 0 };
 
   const addNode = (x: number, z: number): number => {
@@ -1388,11 +1456,11 @@ function buildSidewalkGraph(): SidewalkGraph {
     crossing.push([]);
     return xs.length - 1;
   };
-  const link = (a: number, b: number, isCrossing: boolean): void => {
+  const link = (a: number, b: number, crossCode: number): void => {
     adjacency[a].push(b);
-    crossing[a].push(isCrossing);
+    crossing[a].push(crossCode);
     adjacency[b].push(a);
-    crossing[b].push(isCrossing);
+    crossing[b].push(crossCode);
   };
 
   // One run of nodes per (edge, side), along the through-zone centre line.
@@ -1408,7 +1476,7 @@ function buildSidewalkGraph(): SidewalkGraph {
         offsetPoint(edge.id, i / steps, lateral * side, point);
         run.push(addNode(point.x, point.z));
       }
-      for (let i = 1; i < run.length; i += 1) link(run[i - 1], run[i], false);
+      for (let i = 1; i < run.length; i += 1) link(run[i - 1], run[i], CROSS_NONE);
       runs.set(`${edge.id}|${side}`, run);
     }
   }
@@ -1436,12 +1504,16 @@ function buildSidewalkGraph(): SidewalkGraph {
     }
     // A corner link only counts as a crossing when it actually cuts a carriageway;
     // walking round the same corner between two runs on the same side does not.
+    // A link that cuts TWO carriageways is the diagonal through the junction box —
+    // there is no crosswalk there, so it is not linked at all: the legal route via
+    // two single-street crossings always exists and law-abiding NPCs take it.
     const incident = roads.legs[node.id].map((leg) => roads.edges[leg.edge]);
     for (let i = 0; i < corner.length; i += 1) {
       for (let j = i + 1; j < corner.length; j += 1) {
         const a = corner[i];
         const b = corner[j];
-        let isCrossing = false;
+        let hits = 0;
+        let cutEdge: RoadEdge | null = null;
         for (const edge of incident) {
           const hit = segmentIntersection(
             xs[a],
@@ -1454,11 +1526,26 @@ function buildSidewalkGraph(): SidewalkGraph {
             edge.points[3],
           );
           if (hit) {
-            isCrossing = true;
-            break;
+            hits += 1;
+            if (!cutEdge) cutEdge = edge;
           }
         }
-        link(a, b, isCrossing);
+        if (hits >= 2) continue; // jaywalk diagonal — never linked
+        let code = CROSS_NONE;
+        if (cutEdge) {
+          if (node.control === 'signal') {
+            // The traffic a pedestrian conflicts with runs ALONG the street being
+            // cut, so the crossing inherits that street's signal axis.
+            const axis = signalAxisOf(
+              cutEdge.points[2] - cutEdge.points[0],
+              cutEdge.points[3] - cutEdge.points[1],
+            );
+            code = axis === 0 ? CROSS_SIGNAL_AXIS0 : CROSS_SIGNAL_AXIS1;
+          } else {
+            code = CROSS_STOP;
+          }
+        }
+        link(a, b, code);
       }
     }
   }
@@ -1472,7 +1559,7 @@ function buildSidewalkGraph(): SidewalkGraph {
   for (let i = 0; i < count; i += 1) {
     for (let k = 0; k < adjacency[i].length; k += 1) {
       edgeArray[offsets[i] + k] = adjacency[i][k];
-      crossingFlags[offsets[i] + k] = crossing[i][k] ? 1 : 0;
+      crossingFlags[offsets[i] + k] = crossing[i][k];
     }
   }
 
@@ -1609,13 +1696,27 @@ function buildSidewalkGraph(): SidewalkGraph {
       for (let i = 0; i < written; i += 1) out[i] = found[i];
       return written;
     },
+    isCrossing(edgeIndex: number): boolean {
+      if (edgeIndex < 0 || edgeIndex >= crossingFlags.length) return false;
+      return crossingFlags[edgeIndex] !== CROSS_NONE;
+    },
     crosswalkPenalty(edgeIndex: number, signalPhase: number): number {
       if (edgeIndex < 0 || edgeIndex >= crossingFlags.length) return 0;
-      if (!crossingFlags[edgeIndex]) return 0;
-      // §2.6: green 8 / amber 2 / red 8 / all-red 1 out of 19. The walk interval is
-      // the first 8 s of the cycle; arriving later costs the remaining red.
+      const code = crossingFlags[edgeIndex];
+      if (code === CROSS_NONE) return 0;
+      // Stop-controlled crossing: vehicles must stop, pedestrians have priority.
+      if (code === CROSS_STOP) return 0;
+      // Signalised: the walk window is the conflicting street's red interval. The
+      // conflicting axis is red while the PERPENDICULAR axis holds green, so the
+      // window opens at the perpendicular green (u = 0) and runs the 8 s of that
+      // green — the trailing 1.5 s amber is the pedestrian clearance buffer.
+      const conflictAxis = code === CROSS_SIGNAL_AXIS0 ? 0 : 1;
       const seconds = signalPhase * SIGNAL_CYCLE_SECONDS;
-      return seconds <= 8 ? 0 : SIGNAL_CYCLE_SECONDS - seconds;
+      const u =
+        (((seconds - (1 - conflictAxis) * SIGNAL_PHASE_SECONDS) % SIGNAL_CYCLE_SECONDS) +
+          SIGNAL_CYCLE_SECONDS) %
+        SIGNAL_CYCLE_SECONDS;
+      return u < SIGNAL_GREEN_SECONDS ? 0 : SIGNAL_CYCLE_SECONDS - u;
     },
   };
 }

@@ -2,11 +2,12 @@ import * as THREE from 'three';
 import { applyCuteGrade } from './AssetLibrary';
 import { markNoOutline, markOutlined } from './outline';
 import {
-  SIGNAL_CYCLE_SECONDS,
+  signalStateAt,
   roadProfile,
   type FurnitureSlot,
   type RoadIntersection,
   type RoadNetwork,
+  type SignalState,
   type Vec2,
 } from './RoadNetwork';
 import { heightAt } from './worldMap';
@@ -39,7 +40,7 @@ import { createSeededRandom } from '../utils/random';
 export type GroundSampler = (x: number, z: number) => number;
 export type RoadCollider = { x: number; z: number; radius: number };
 
-export type SignalState = 'green' | 'amber' | 'red';
+export type { SignalState } from './RoadNetwork';
 
 export interface RoadSignsOptions {
   readonly ground?: GroundSampler;
@@ -153,33 +154,21 @@ const MAX_FURNITURE_CHUNKS = 5;
 // ---------------------------------------------------------------------------
 
 /**
- * §2.6 lists green 8 / amber 2 / red 8 / all-red 1 = 19 s. Those four numbers
- * describe one approach, and two approaches cannot both have them inside a
- * 19 s cycle (8 + 2 + 1 per phase is 22). The cycle length is the harder
- * constraint — traffic timing is what the NPC crossing logic will key off — so
- * the cycle stays exactly `SIGNAL_CYCLE_SECONDS` and amber gives up the 0.5 s:
- * green 8.0, amber 1.5, clearance 0, half-cycle 9.5, two phases, 19.0 total.
- */
-const PHASE_LENGTH = SIGNAL_CYCLE_SECONDS / 2;
-const GREEN_SECONDS = 8.0;
-const AMBER_SECONDS = 1.5;
-
-/**
  * Deterministic: same node, same axis, same clock, same lens. No RNG, no
  * per-frame state, so a screenshot at t = 12.0 is identical every run.
  *
+ * Delegates to `RoadNetwork.signalStateAt` — the ONE clock the crosswalk gating
+ * and the vehicle entry queries also read. This wrapper used to multiply the
+ * offset by the cycle length, i.e. it treated `signalOffset` (seconds) as a
+ * cycle fraction: every lens in town ran ~offset*18 seconds away from the phase
+ * the NPCs were being gated by, so pedestrians crossed against their own lights.
+ *
  * @param axis 0 for the east-west approaches, 1 for north-south.
- * @param offset the node's own `signalOffset`, so a grid does not pulse in lockstep.
+ * @param offset the node's own `signalOffset` IN SECONDS, so a grid does not
+ *   pulse in lockstep.
  */
 export function signalPhase(axis: 0 | 1, offset: number, elapsed: number): SignalState {
-  const cycle = SIGNAL_CYCLE_SECONDS;
-  let t = (elapsed + offset * cycle) % cycle;
-  if (t < 0) t += cycle;
-  const local = t - axis * PHASE_LENGTH;
-  const phase = ((local % cycle) + cycle) % cycle;
-  if (phase < GREEN_SECONDS) return 'green';
-  if (phase < GREEN_SECONDS + AMBER_SECONDS) return 'amber';
-  return 'red';
+  return signalStateAt(axis, offset, elapsed);
 }
 
 // ---------------------------------------------------------------------------
@@ -338,9 +327,14 @@ function elbow(radius: number, tube: number): THREE.BufferGeometry {
   );
 }
 
-/** Rotates a +Y post so it runs along -X (mast arms). */
-function armMinusX(): THREE.Matrix4 {
-  return new THREE.Matrix4().makeRotationZ(Math.PI / 2);
+/**
+ * Rotates a +Y post so it runs along +X (mast arms). +X in a prop frame is the
+ * side the carriageway is on — `frame()` makes +X = UP x facing, which for a
+ * mast standing on the far-right corner of its approach points back across the
+ * street. The arm, the head and the lenses all live down this axis.
+ */
+function armPlusX(): THREE.Matrix4 {
+  return new THREE.Matrix4().makeRotationZ(-Math.PI / 2);
 }
 
 /** Rotates a +Y post so it runs along +Z (lamp arms reach over the road). */
@@ -356,12 +350,22 @@ function blob(radius: number): THREE.BufferGeometry {
 // Build
 // ---------------------------------------------------------------------------
 
+/**
+ * One recolourable glow range. Vehicle lenses (`kind` = a signal state) light
+ * when their axis is in that state. The pedestrian `walk` lens stores the
+ * PERPENDICULAR axis: pedestrians crossing a street walk while the traffic on
+ * it is red, which is exactly while the perpendicular axis holds green — the
+ * same window `SidewalkGraph.crosswalkPenalty` gives the NPCs.
+ */
 interface LensRecord {
   readonly range: VertexRange;
-  readonly kind: SignalState;
+  readonly kind: SignalState | 'walk';
   readonly axis: 0 | 1;
   readonly offset: number;
 }
+
+/** Don't-walk: the walk lamp's butter crushed toward the housing. */
+const PED_WAIT = 0x5a4633;
 
 const UP = new THREE.Vector3(0, 1, 0);
 
@@ -631,7 +635,17 @@ export function buildRoadSigns(
     for (let i = 0; i < lenses.length; i += 1) {
       const lens = lenses[i];
       const state = signalPhase(lens.axis, lens.offset, elapsedSeconds);
-      const active = state === lens.kind ? LENS_ON[lens.kind] : LENS_OFF[lens.kind];
+      // Walk lamps track their stored (perpendicular) axis's green — the same
+      // window `crosswalkPenalty` opens for the NPCs, so what a screenshot shows
+      // and what the crowd does can never disagree.
+      const active =
+        lens.kind === 'walk'
+          ? state === 'green'
+            ? BUTTER
+            : PED_WAIT
+          : state === lens.kind
+            ? LENS_ON[lens.kind]
+            : LENS_OFF[lens.kind];
       if (lastState.get(i) === state) continue;
       lastState.set(i, state);
       scratch.set(active);
@@ -743,28 +757,40 @@ function buildSignalMast(
   // Pole up to the start of the bend, then the elbow, then the horizontal arm.
   // The three pieces share one tangent at each joint, so §7.1's "no mitres" rule
   // is satisfied by construction rather than by hiding the corner.
+  //
+  // ORIENTATION. The pole stands on the far-right corner of its approach, so the
+  // carriageway it serves is on the frame's +X side (frame(): +X = UP x facing)
+  // and the whole assembly — elbow, arm, head, lenses — extends along +X, back
+  // over the street. The served driver travels +facing (local +Z) toward the
+  // node, reading this head from across the junction, so every lens and visor
+  // faces local -Z. This mast used to be built down -X with +Z lenses: the head
+  // hung ~6 units out over the sidewalk, lit side turned away from everyone.
   const bendStart = SIGNAL_POLE_HEIGHT - MAST_ELBOW;
   // Open: foot buried, head taken by the elbow (0.0946 top vs 0.09 tube).
   put(batch, post(SIGNAL_POLE_RADIUS, bendStart, 0.86, 6, true), place, null, IRON);
+  // The torus elbow turns +Y into -X natively; the half-turn about Y (a proper
+  // rotation — a mirror basis would flip the winding) makes it turn into +X.
   put(
     batch,
     elbow(MAST_ELBOW, MAST_RADIUS),
     place,
-    new THREE.Matrix4().makeTranslation(-MAST_ELBOW, bendStart, 0),
+    new THREE.Matrix4()
+      .makeTranslation(MAST_ELBOW, bendStart, 0)
+      .multiply(new THREE.Matrix4().makeRotationY(Math.PI)),
     IRON,
   );
   put(
     batch,
     post(MAST_RADIUS, MAST_REACH - MAST_ELBOW, 1),
     place,
-    new THREE.Matrix4()
-      .makeTranslation(-MAST_ELBOW, SIGNAL_POLE_HEIGHT, 0)
-      .multiply(armMinusX()),
+    new THREE.Matrix4().makeTranslation(MAST_ELBOW, SIGNAL_POLE_HEIGHT, 0).multiply(armPlusX()),
     IRON,
   );
 
-  // Head, hung from the far end of the arm with a short drop.
-  const headX = -MAST_REACH + 0.2;
+  // Head, hung from the far end of the arm with a short drop: 6.40 of reach
+  // against 5.40 half-carriageway + 0.60 setback leaves it 0.40 past the centre
+  // line, over the approach lanes it controls.
+  const headX = MAST_REACH - 0.2;
   const headY = HEAD_BOTTOM + HEAD_HEIGHT / 2;
   put(
     batch,
@@ -778,33 +804,39 @@ function buildSignalMast(
   const order: SignalState[] = ['red', 'amber', 'green'];
   for (let i = 0; i < order.length; i += 1) {
     const y = headY + HEAD_HEIGHT / 2 - 0.22 - i * 0.38;
-    const z = HEAD_DEPTH / 2 + LENS_DEPTH / 2;
+    const z = -(HEAD_DEPTH / 2 + LENS_DEPTH / 2);
     const range = put(glow, disc(LENS_RADIUS, LENS_DEPTH, 8), place, translate(headX, y, z), LENS_OFF[order[i]]);
     lenses.push({ range, kind: order[i], axis, offset });
     put(
       batch,
       slab(HEAD_WIDTH, 0.05, VISOR_BRIM),
       place,
-      translate(headX, y + LENS_RADIUS + 0.03, HEAD_DEPTH / 2 + VISOR_BRIM / 2),
+      translate(headX, y + LENS_RADIUS + 0.03, -(HEAD_DEPTH / 2 + VISOR_BRIM / 2)),
       ESPRESSO,
     );
   }
 
-  // Pedestrian head on the pole itself, facing across the carriageway.
+  // Pedestrian head on the pole itself, facing +X across the carriageway toward
+  // the kerb a waiting pedestrian queues on. Its lamp is live, keyed to the
+  // PERPENDICULAR axis: walk while the street it crosses is red.
+  const pedY = PED_BOTTOM + PED_HEIGHT / 2;
   put(
     batch,
-    slab(PED_WIDTH, PED_HEIGHT, 0.24),
+    slab(0.24, PED_HEIGHT, PED_WIDTH),
     place,
-    translate(0, PED_BOTTOM + PED_HEIGHT / 2, SIGNAL_POLE_RADIUS + 0.12),
+    translate(SIGNAL_POLE_RADIUS + 0.12, pedY, 0),
     ESPRESSO,
   );
-  put(
+  const walkRange = put(
     glow,
     disc(0.14, 0.05, 6),
     place,
-    translate(0, PED_BOTTOM + PED_HEIGHT / 2, SIGNAL_POLE_RADIUS + 0.26),
-    BUTTER,
+    translate(SIGNAL_POLE_RADIUS + 0.26, pedY, 0).multiply(
+      new THREE.Matrix4().makeRotationY(Math.PI / 2),
+    ),
+    PED_WAIT,
   );
+  lenses.push({ range: walkRange, kind: 'walk', axis: axis === 0 ? 1 : 0, offset });
 
   if (blades) buildBlades(batch, place, put, translate, blades);
 }
