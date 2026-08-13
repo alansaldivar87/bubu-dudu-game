@@ -21,6 +21,8 @@ interface ThreeGameDiagnostics {
   player: {
     position: { x: number; y: number; z: number };
     speed: number;
+    /** Named street whose right-of-way contains the player, or null off-road (streetNames.ts). */
+    street: string | null;
   };
   renderer: {
     calls: number;

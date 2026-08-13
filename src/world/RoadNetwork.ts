@@ -110,6 +110,13 @@ export interface RoadEdge {
   readonly profile: RoadClass;
   /** Arc length in world units. */
   readonly length: number;
+  /**
+   * Stable route id grouping edges into one named street: `hwy:<n>` for an
+   * authored highway polyline, `st:x:<value>` / `st:z:<value>` for a lattice
+   * line. Purely an identity tag — geometry and the distance field ignore it.
+   * Display names live in [streetNames.ts](./streetNames.ts), not here.
+   */
+  readonly route: string;
 }
 
 export interface Crosswalk {
@@ -525,10 +532,18 @@ function segmentIntersection(
 }
 
 function buildGraph(): Graph {
-  type RawSegment = { ax: number; az: number; bx: number; bz: number; profile: RoadClass };
+  type RawSegment = {
+    ax: number;
+    az: number;
+    bx: number;
+    bz: number;
+    profile: RoadClass;
+    route: string;
+  };
   const raw: RawSegment[] = [];
 
-  for (const line of HIGHWAYS) {
+  for (let h = 0; h < HIGHWAYS.length; h += 1) {
+    const line = HIGHWAYS[h];
     for (let i = 1; i < line.length; i += 1) {
       raw.push({
         ax: line[i - 1][0],
@@ -536,6 +551,7 @@ function buildGraph(): Graph {
         bx: line[i][0],
         bz: line[i][1],
         profile: 'highway',
+        route: `hwy:${h}`,
       });
     }
   }
@@ -548,6 +564,7 @@ function buildGraph(): Graph {
       bx: x,
       bz: CITY.centerZ + CITY.halfZ,
       profile: 'street',
+      route: `st:x:${x}`,
     });
   }
   for (const z of linesZ) {
@@ -557,6 +574,7 @@ function buildGraph(): Graph {
       bx: CITY.centerX + CITY.halfX,
       bz: z,
       profile: 'street',
+      route: `st:z:${z}`,
     });
   }
 
@@ -605,6 +623,7 @@ function buildGraph(): Graph {
     points: new Float32Array([segment.ax, segment.az, segment.bx, segment.bz]),
     profile: segment.profile,
     length: Math.hypot(segment.bx - segment.ax, segment.bz - segment.az),
+    route: segment.route,
   }));
 
   // --- legs: which edges touch which node, and in which directions ----------
