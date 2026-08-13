@@ -15,6 +15,7 @@ import { Hud } from '../systems/Hud';
 import { createSeededRandom } from '../utils/random';
 import type { VenueKind } from '../world/VenueCatalogue';
 import { World } from '../world/World';
+import { streetAt } from '../world/streetNames';
 import { CITY, WORLD } from '../world/worldMap';
 
 /** The whole heightfield is walkable; only the terrain edge is out of bounds. */
@@ -488,6 +489,8 @@ export class Game {
           z: this.player.group.position.z,
         },
         speed: this.player.velocity.length(),
+        street:
+          streetAt(this.player.group.position.x, this.player.group.position.z)?.name ?? null,
       },
       renderer: {
         calls: info.render.calls,
