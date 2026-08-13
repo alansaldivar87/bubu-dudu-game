@@ -19,11 +19,13 @@
  *
  * The whole population therefore costs:
  *
- *   1. LOD0 body   (MeshToonMaterial, 3-step ramp, unlit face decals)
+ *   1. LOD0 body    (MeshToonMaterial, 3-step ramp, unlit face decals)
  *   2. LOD0 outline (BackSide inverted hull, same geometry, Espresso) — desktop only
- *   3. LOD1 body   (coarse, no face, no accessories)
+ *   3. LOD1 body    (eyes + muzzle + hat, no blush/mouth/tail/panels)
+ *   4. LOD1 outline — desktop only
+ *   5. LOD2 body    (silhouette only, no face, no outline)
  *
- * = 3 draw calls against an allocation of 14, and ~18k triangles against 22k.
+ * = 5 draw calls against an allocation of 14, and <=20k triangles against 22k.
  *
  * ------------------------------------------------------------------------
  * Where they walk
@@ -41,6 +43,7 @@ import * as THREE from 'three';
 import type { NpcAppearance, PaletteBook } from '../characters/NpcAppearance';
 import { createPaletteBook } from '../characters/NpcAppearance';
 import { archetypeKey } from '../characters/NpcAppearance';
+import { createPlushieGeometry } from '../characters/plushieGeometry';
 import type { NpcSpec, NpcTier } from '../entities/Npc';
 import { Npc, TIER_RADII, createNpcSpec } from '../entities/Npc';
 import type { SidewalkNav } from './Steering';
@@ -154,41 +157,91 @@ const NPC_STREAM_OFFSET = 13513;
 
 // ---------------------------------------------------------------------------
 // Proportions — ART_BIBLE §10.1, in world units, feet at y = 0, facing -Z
+//
+// Every number below is `ChibiRig`'s own derivation re-run with a townsperson's
+// spec, not a hand-tuned lookalike. The crowd used to be built from raw
+// low-poly spheres on a 1.05:1 head and a 2.03-head-height body; next to a
+// hero's 1.20:1 plushie blob at 1.64 head-heights that reads as a different
+// game. The ONLY intentional deviations from `BUBU_SPEC` are the ones §10.2
+// requires: a slightly less extreme head (1.18 vs 1.20) and `sizeScale`
+// 0.85-0.95, so a hero is always the biggest-headed, tallest thing on screen.
 // ---------------------------------------------------------------------------
 
+/**
+ * `CharacterRig`'s `LINE`, verbatim: the espresso stroke is ~0.02 x head width and
+ * lives in world units, so a townsperson standing beside Bubu is inked identically.
+ */
+const HERO_LINE = 0.02;
+
+/** Head width : height. Bubu is 1.20, Dudu 1.25 — townsfolk stay just under. */
+const HEAD_ASPECT = 1.18;
+const HH = 1 / HEAD_ASPECT;
+
+const HEAD_RADIUS = 0.5;
+const HEAD_DEPTH = 0.91;
+const HEAD_LUMPS = 5;
+const HEAD_LUMP_AMPLITUDE = 0.03;
+/** Cheek line, verbatim from `ChibiRig`'s head params. */
+const HEAD_BULGE = { latitude: 0.62, amplitude: 0.05, sigma: 0.18 } as const;
+const CHIN_FLATTEN = { fromLatitude: 0.75, yScale: 0.8 } as const;
+
+const BODY_LUMPS = 4;
+const BODY_LUMP_AMPLITUDE = 0.035;
+const BODY = { width: 0.7, height: 0.78 * HH, depth: 0.63, widestLatitude: 0.66, bulge: 0.04 } as const;
+const BODY_RADIUS = BODY.width / 2;
+/** `ChibiRig`: semiY * (1 + bottomHemisphereYScale) = target height. */
+const BODY_SEMI_Y = BODY.height / 1.8;
+const BODY_CENTER_Y = BODY_SEMI_Y * 0.8;
+const BODY_TOP = BODY_CENTER_Y + BODY_SEMI_Y;
+
+const ARM = { length: 0.27, radius: 0.092, splayDegrees: 42 } as const;
+/** Local +Y of the arm ellipsoid rolled to this angle becomes the arm axis. */
+const ARM_ANGLE = THREE.MathUtils.degToRad(90 + ARM.splayDegrees);
+const ARM_AXIS_X = Math.sin(ARM_ANGLE);
+const ARM_AXIS_Y = Math.cos(ARM_ANGLE);
+/** Attach point on the body's widest latitude (§10.1), = the arm's midpoint. */
+const ARM_MID_X = BODY_RADIUS - ARM.radius * 0.15;
+const ARM_MID_Y = BODY_TOP - 0.28 * BODY.height;
+/** Shoulder joint: half an arm back up the arm axis from the midpoint. */
+const ARM_PIVOT_X = ARM_MID_X - ARM_AXIS_X * ARM.length * 0.5;
+const ARM_PIVOT_Y = ARM_MID_Y - ARM_AXIS_Y * ARM.length * 0.5;
+
+const LEG = { length: 0.21 * HH, radius: 0.072, x: 0.2, tiltDegrees: 10 } as const;
+const LEG_HALF = LEG.length * 0.5 + LEG.radius;
+const HIP_Y = LEG_HALF * 1.92;
+
+const HEAD_OVERLAP = 0.2;
+const HEAD_BASE_Y = BODY_TOP - HEAD_OVERLAP * HH + HH / 2;
+
 const P = {
-  /** Head width >= height: rx / ry = 1.05 : 1 exactly (§10.1). */
-  headRx: 0.35,
-  headRy: 0.3333,
-  headRz: 0.32,
-  headY: 1.02,
-  bodyRx: 0.34,
-  bodyRy: 0.36,
-  bodyRz: 0.31,
-  bodyY: 0.62,
-  hipY: 0.3,
-  legRx: 0.085,
-  legLen: 0.29,
-  legX: 0.145,
-  footY: 0.045,
-  footR: 0.095,
-  shoulderY: 0.745,
-  armR: 0.09,
-  armLen: 0.28,
-  armX: 0.325,
-  earPivotX: 0.235,
-  earPivotY: 1.245,
-  earD: 0.28,
-  tailY: 0.5,
-  tailZ: 0.3,
-  tailD: 0.16,
-  /** Rotation centre for the head chain: the (absent) neck. */
-  headPivot: [0, 0.82, 0] as const,
-  /** Breathing swells from here up, so the belly rises and the feet do not sink. */
-  torsoPivot: [0, 0.26, 0] as const,
+  headRx: HEAD_RADIUS,
+  headRy: HEAD_RADIUS * HH,
+  headRz: HEAD_RADIUS * HEAD_DEPTH,
+  headY: HEAD_BASE_Y,
+  bodyY: BODY_CENTER_Y,
+  bodyRx: BODY_RADIUS,
+  bodyRy: BODY_SEMI_Y,
+  bodyRz: BODY_RADIUS * (BODY.depth / BODY.width),
+  earPivotX: 0.36,
+  earPivotY: HEAD_BASE_Y + 0.44 * HH,
+  earD: 0.26,
+  tailY: BODY_CENTER_Y + BODY_SEMI_Y * 0.15,
+  tailZ: BODY_RADIUS * (BODY.depth / BODY.width) * 1.16,
+  tailD: 0.15,
+  /**
+   * Rotation centre for the head chain. `ChibiRig` rolls `this.head` about its
+   * own origin — the head centre — and the ears ride along as children, so the
+   * NPC pivot is the head centre too, not the fake neck it used to be.
+   */
+  headPivot: [0, HEAD_BASE_Y, 0] as const,
+  /** `ChibiRig` scales `bodyGroup` about the floor; legs are outside it. */
+  torsoPivot: [0, 0, 0] as const,
 } as const;
 
-/** Crown height at sizeScale 1. 0.85-0.95 of it is 1.15-1.29 vs Bubu's 1.37. */
+/**
+ * Skull crown at sizeScale 1: 1.339. Times §10.2's 0.85-0.95 that is
+ * 1.138-1.272, against Bubu's 1.317 and Dudu's 1.436 — heroes stay tallest.
+ */
 const CROWN_Y = P.headY + P.headRy;
 
 // Motion groups, read by the vertex shader.
@@ -280,6 +333,8 @@ const scratchPosition = new THREE.Vector3();
 const scratchScale = new THREE.Vector3();
 const scratchNormal = new THREE.Vector3();
 const FORWARD_Z = new THREE.Vector3(0, 0, 1);
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+const Z_AXIS = new THREE.Vector3(0, 0, 1);
 
 function place(x: number, y: number, z: number, sx: number, sy: number, sz: number): THREE.Matrix4 {
   return scratchMatrix.compose(
@@ -289,23 +344,70 @@ function place(x: number, y: number, z: number, sx: number, sy: number, sz: numb
   );
 }
 
-/**
- * Project a face decal onto the head ellipsoid and orient it along the surface
- * normal, so blush wraps onto the cheek in 3/4 view instead of floating as a
- * billboard. (`CharacterRig` learned this the hard way — see its blush comment.)
- */
-function faceDecal(dx: number, dy: number, width: number, height: number): THREE.Matrix4 {
-  const u = dx / P.headRx;
-  const v = dy / P.headRy;
-  const w = Math.sqrt(Math.max(0.05, 1 - u * u - v * v));
-  const z = -P.headRz * w;
-  scratchNormal.set(dx / (P.headRx * P.headRx), dy / (P.headRy * P.headRy), z / (P.headRz * P.headRz)).normalize();
-  scratchQuaternion.setFromUnitVectors(FORWARD_Z, scratchNormal);
+function placeRot(
+  x: number,
+  y: number,
+  z: number,
+  sx: number,
+  sy: number,
+  sz: number,
+  axis: THREE.Vector3,
+  angle: number,
+): THREE.Matrix4 {
   return scratchMatrix.compose(
-    scratchPosition.set(dx, P.headY + dy, z - 0.006),
+    scratchPosition.set(x, y, z),
+    scratchQuaternion.setFromAxisAngle(axis, angle),
+    scratchScale.set(sx, sy, sz),
+  );
+}
+
+interface Decal {
+  readonly matrix: THREE.Matrix4;
+  readonly pivot: readonly [number, number, number];
+}
+
+/**
+ * Project a face decal onto the head and orient it along the surface normal, so
+ * blush wraps onto the cheek in 3/4 view instead of floating as a billboard.
+ * (`CharacterRig` learned this the hard way — see its blush comment.)
+ *
+ * `latitude` is measured crown (0) -> chin (1), the same axis `ChibiRig` places
+ * eyes/mouth/blush on, so the two rigs can share literal spec numbers. The head
+ * is a plushie BLOB, not the bare ellipsoid this used to solve against: the
+ * cheek bulge is reproduced here (identical latitude/sigma) and `lift` clears
+ * the lump amplitude, or a decal sinks into the cheek exactly where the blush
+ * belongs.
+ */
+function faceDecal(
+  dx: number,
+  latitude: number,
+  width: number,
+  height: number,
+  lift = 0.018,
+): Decal {
+  const u = dx / P.headRx;
+  const v = 1 - 2 * latitude;
+  const w = Math.sqrt(Math.max(0.05, 1 - u * u - v * v));
+  const offset = (latitude - HEAD_BULGE.latitude) / HEAD_BULGE.sigma;
+  const widen = 1 + HEAD_BULGE.amplitude * Math.exp(-0.5 * offset * offset);
+  const x = P.headRx * u * widen;
+  const y = P.headRy * v;
+  const z = -P.headRz * w * widen;
+  scratchNormal
+    .set(x / (P.headRx * P.headRx), y / (P.headRy * P.headRy), z / (P.headRz * P.headRz))
+    .normalize();
+  const pivot: [number, number, number] = [
+    x + scratchNormal.x * lift,
+    P.headY + y + scratchNormal.y * lift,
+    z + scratchNormal.z * lift,
+  ];
+  scratchQuaternion.setFromUnitVectors(FORWARD_Z, scratchNormal);
+  const matrix = scratchMatrix.compose(
+    scratchPosition.set(pivot[0], pivot[1], pivot[2]),
     scratchQuaternion,
     scratchScale.set(width, height, 1),
   );
+  return { matrix, pivot };
 }
 
 interface ChibiGeometry {
@@ -314,25 +416,106 @@ interface ChibiGeometry {
 }
 
 /**
- * LOD0: the full townsperson. 15 parts, ~440 triangles.
- *
- * Segment counts are chosen against §6.1's 22,000-triangle NPC allocation at 18
- * near instances plus their outline hulls, not for their own sake.
+ * The blob seed. One geometry serves the whole crowd, so this is a constant
+ * rather than per-NPC: the lumps are the plushie's *fabric*, and every
+ * silhouette difference the cast has is a per-instance attribute instead.
  */
-function buildChibiLod0(): ChibiGeometry {
+const NPC_BLOB_SEED = 41;
+
+type LodLevel = 0 | 1 | 2;
+
+interface LodDetail {
+  readonly label: string;
+  readonly head: readonly [number, number];
+  readonly body: readonly [number, number];
+  readonly ear: readonly [number, number];
+  readonly limb: readonly [number, number];
+  /** Eyes + muzzle: the minimum that still reads as a face. */
+  readonly face: boolean;
+  /** Blush, mouth, inner ear, tail, scarf, apron, satchel. */
+  readonly trim: boolean;
+  /** Headwear is the job cue (§10.2 rule 4), so it outlives the rest of the trim. */
+  readonly headwear: boolean;
+}
+
+/**
+ * Segment counts are chosen against §6.1's 22,000-triangle NPC allocation, not
+ * for their own sake. Worst case with the desktop capacities and the 34-agent
+ * render budget: 8x703x2 + 16x238x2 + 10x112 = 19,984.
+ */
+const LOD_DETAIL: Record<LodLevel, LodDetail> = {
+  0: {
+    label: 'npc-lod0',
+    head: [12, 8],
+    body: [10, 7],
+    ear: [6, 5],
+    limb: [6, 4],
+    face: true,
+    trim: true,
+    headwear: true,
+  },
+  1: {
+    label: 'npc-lod1',
+    head: [8, 6],
+    body: [7, 5],
+    ear: [4, 3],
+    limb: [4, 2],
+    face: true,
+    trim: false,
+    headwear: true,
+  },
+  2: {
+    label: 'npc-lod2',
+    head: [6, 4],
+    body: [6, 4],
+    ear: [4, 2],
+    limb: [3, 2],
+    face: false,
+    trim: false,
+    headwear: false,
+  },
+};
+
+/**
+ * One townsperson, at one level of detail.
+ *
+ * Head and body are `createPlushieGeometry` — the SAME function `ChibiRig`
+ * builds Bubu and Dudu from, with the same lump counts, cheek bulge, chin
+ * flatten and beanbag floor clamp. That is the whole point of this pass: the
+ * crowd used to be raw `SphereGeometry`, and a faceted 8x5 hexagon standing
+ * next to a 56x42 lumpy blob is the single loudest "different game" tell,
+ * louder than any proportion. Everything else here is `ChibiRig`'s own
+ * placement arithmetic re-run against the townsperson spec above.
+ */
+function buildChibi(level: LodLevel): ChibiGeometry {
+  const d = LOD_DETAIL[level];
   const acc = new PartAccumulator();
-  const sphere = (w: number, h: number): THREE.SphereGeometry => new THREE.SphereGeometry(0.5, w, h);
-  const disc = (segments: number): THREE.CircleGeometry => new THREE.CircleGeometry(0.5, segments);
+  const trash: THREE.BufferGeometry[] = [];
+  const own = <T extends THREE.BufferGeometry>(geometry: T): T => {
+    trash.push(geometry);
+    return geometry;
+  };
+  const sphere = (w: number, h: number): THREE.SphereGeometry =>
+    own(new THREE.SphereGeometry(0.5, w, h));
+  const disc = (segments: number): THREE.CircleGeometry =>
+    own(new THREE.CircleGeometry(0.5, segments));
 
-  const bodyGeo = sphere(8, 5);
-  const headGeo = sphere(9, 6);
-  const earGeo = sphere(5, 4);
-  const limbGeo = sphere(5, 3);
-  const smallGeo = sphere(4, 3);
-  const accGeo = sphere(6, 3);
-  const panelGeo = new THREE.PlaneGeometry(1, 1);
-
-  acc.add(bodyGeo, place(0, P.bodyY, 0, P.bodyRx * 2, P.bodyRy * 2, P.bodyRz * 2), {
+  // --- Body: pear beanbag, flat-bottomed, hips wider than shoulders ---
+  const bodyGeo = own(
+    createPlushieGeometry({
+      radius: BODY_RADIUS,
+      scale: { x: 1, y: BODY_SEMI_Y / BODY_RADIUS, z: BODY.depth / BODY.width },
+      lumps: BODY_LUMPS,
+      amplitude: BODY_LUMP_AMPLITUDE,
+      seed: NPC_BLOB_SEED,
+      bulge: { latitude: BODY.widestLatitude, amplitude: BODY.bulge, sigma: 0.22 },
+      bottomHemisphereYScale: 0.8,
+      flattenBottom: 0.12,
+      widthSegments: d.body[0],
+      heightSegments: d.body[1],
+    }),
+  );
+  acc.add(bodyGeo, place(0, P.bodyY, 0, 1, 1, 1), {
     motion: MOTION_TORSO,
     side: 0,
     slot: SLOT_FUR,
@@ -340,7 +523,21 @@ function buildChibiLod0(): ChibiGeometry {
     pivot: [0, P.bodyY, 0],
   });
 
-  acc.add(headGeo, place(0, P.headY, 0, P.headRx * 2, P.headRy * 2, P.headRz * 2), {
+  // --- Head: the character IS the head. Sunk into the body, no neck. ---
+  const headGeo = own(
+    createPlushieGeometry({
+      radius: HEAD_RADIUS,
+      scale: { x: 1, y: HH, z: HEAD_DEPTH },
+      lumps: HEAD_LUMPS,
+      amplitude: HEAD_LUMP_AMPLITUDE,
+      seed: NPC_BLOB_SEED + 1,
+      bulge: HEAD_BULGE,
+      capFlatten: CHIN_FLATTEN,
+      widthSegments: d.head[0],
+      heightSegments: d.head[1],
+    }),
+  );
+  acc.add(headGeo, place(0, P.headY, 0, 1, 1, 1), {
     motion: MOTION_HEAD,
     side: 0,
     slot: SLOT_FUR,
@@ -348,7 +545,11 @@ function buildChibiLod0(): ChibiGeometry {
     pivot: [0, P.headY, 0],
   });
 
+  const earGeo = sphere(d.ear[0], d.ear[1]);
+  const limbGeo = sphere(d.limb[0], d.limb[1]);
+
   for (const side of [-1, 1] as const) {
+    // Ears at 10-and-2. The morph (shape, tilt) is per-instance — see `aEar`.
     acc.add(earGeo, place(side * P.earPivotX, P.earPivotY, 0, P.earD, P.earD, P.earD), {
       motion: MOTION_EAR,
       side,
@@ -357,169 +558,189 @@ function buildChibiLod0(): ChibiGeometry {
       pivot: [side * P.earPivotX, P.earPivotY, 0],
     });
 
+    if (d.trim) {
+      // Inner ear. Placed deep enough in -z that it stays proud of the ear after
+      // `aEar.z` (0.48-0.55) squashes both it and the ear it sits on.
+      acc.add(
+        disc(6),
+        placeRot(side * P.earPivotX, P.earPivotY, -0.15, P.earD * 0.55, P.earD * 0.55, 1, Y_AXIS, Math.PI),
+        {
+          motion: MOTION_EAR,
+          side,
+          // Blush pink, unlit, and already excluded from the outline hull — an
+          // inverted hull on a flat disc is a black smear.
+          slot: SLOT_BLUSH,
+          collapse: COLLAPSE_NONE,
+          pivot: [side * P.earPivotX, P.earPivotY, 0],
+        },
+      );
+    }
+
+    // Plush nub arms: fat, short, splayed 42 degrees out-and-down from the
+    // body's widest latitude, barely past the body line. The old NPC arm hung
+    // straight down from above the shoulder line, which is the pose a doll
+    // takes, not a Bubu. The shader swings these about the axis perpendicular
+    // to the arm (see `npcTransform`), not world X — an arm at 42 degrees has
+    // almost no moment arm about X.
     acc.add(
       limbGeo,
-      place(side * P.armX, P.shoulderY - P.armLen * 0.42, 0.02, P.armR * 2, P.armLen, P.armR * 2),
+      placeRot(
+        side * ARM_MID_X,
+        ARM_MID_Y,
+        0,
+        ARM.radius * 2,
+        ARM.length,
+        ARM.radius * 2,
+        Z_AXIS,
+        -side * ARM_ANGLE,
+      ),
       {
         motion: MOTION_ARM,
         side,
         slot: SLOT_FUR,
         collapse: COLLAPSE_NONE,
-        pivot: [side * P.armX, P.shoulderY, 0],
+        pivot: [side * ARM_PIVOT_X, ARM_PIVOT_Y, 0],
       },
     );
 
-    acc.add(limbGeo, place(side * P.legX, P.hipY - P.legLen * 0.44, 0, P.legRx * 2, P.legLen, P.legRx * 2), {
-      motion: MOTION_LEG,
-      side,
-      slot: SLOT_FUR,
-      collapse: COLLAPSE_NONE,
-      pivot: [side * P.legX, P.hipY, 0],
-    });
+    // Legs are barely-there nubs, flush with the floor — no separate foot. The
+    // hip sits on the CENTRELINE (pivot x = 0) exactly as `ChibiRig`'s does, so
+    // the swing is a clean yz arc and the nub keeps its own x offset.
+    acc.add(
+      limbGeo,
+      placeRot(
+        side * LEG.x,
+        LEG_HALF * 0.92,
+        0,
+        LEG.radius * 2,
+        LEG.length + LEG.radius * 2,
+        LEG.radius * 2,
+        Z_AXIS,
+        side * THREE.MathUtils.degToRad(LEG.tiltDegrees),
+      ),
+      {
+        motion: MOTION_LEG,
+        side,
+        slot: SLOT_FUR,
+        collapse: COLLAPSE_NONE,
+        pivot: [0, HIP_Y, 0],
+      },
+    );
+  }
 
-    // Nub feet at the widest latitude of the leg stub (§10.1).
-    acc.add(smallGeo, place(side * P.legX, P.footY, -0.02, P.footR * 2, P.footR * 1.3, P.footR * 2.4), {
-      motion: MOTION_LEG,
-      side,
-      slot: SLOT_FUR,
-      collapse: COLLAPSE_NONE,
-      pivot: [side * P.legX, P.hipY, 0],
+  if (d.trim) {
+    // Ball tail, proud of the rump: the hip bulge plus the outline hull push the
+    // body surface out past the ellipsoid, so anything tighter vanishes.
+    acc.add(sphere(d.limb[0], d.limb[1]), place(0, P.tailY, P.tailZ, P.tailD, P.tailD, P.tailD * 0.82), {
+      motion: MOTION_TORSO,
+      side: 0,
+      slot: SLOT_ACCENT,
+      collapse: COLLAPSE_TAIL,
+      pivot: [0, P.tailY, P.tailZ],
     });
   }
 
-  acc.add(smallGeo, place(0, P.tailY, P.tailZ, P.tailD, P.tailD, P.tailD * 0.8), {
-    motion: MOTION_TORSO,
-    side: 0,
-    slot: SLOT_ACCENT,
-    collapse: COLLAPSE_TAIL,
-    pivot: [0, P.tailY, P.tailZ],
-  });
+  if (d.face) {
+    // Muzzle: a flat accent patch by default (Dudu's — anything that protrudes
+    // reads as a snout on everyone), scaled into a bill or a snout per instance
+    // by `aFlags.yz`. Sunk 0.012 into the skull so the round case is a patch.
+    const muzzle = faceDecal(0, 0.61, 1, 1, -0.012);
+    acc.add(limbGeo, place(muzzle.pivot[0], muzzle.pivot[1], muzzle.pivot[2], 0.26, 0.127, 0.16), {
+      motion: MOTION_HEAD,
+      side: 0,
+      slot: SLOT_ACCENT,
+      collapse: COLLAPSE_MUZZLE,
+      pivot: muzzle.pivot,
+    });
 
-  // Muzzle: shape comes from `aFlags.yz` per instance (round / bill / snout).
-  acc.add(limbGeo, place(0, P.headY - 0.075, -P.headRz + 0.05, 0.2, 0.13, 0.16), {
-    motion: MOTION_HEAD,
-    side: 0,
-    slot: SLOT_ACCENT,
-    collapse: COLLAPSE_MUZZLE,
-    pivot: [0, P.headY - 0.075, -P.headRz + 0.05],
-  });
+    // Eyes: `BUBU_SPEC`'s spacing (0.32) and latitude (0.59). A shade larger
+    // than the hero's 0.075 because these are flat discs with no specular dot
+    // to catch, and they have to read at 12 gu.
+    for (const side of [-1, 1] as const) {
+      const eye = faceDecal(side * 0.16, 0.59, 0.092, 0.103);
+      acc.add(disc(7), eye.matrix, {
+        motion: MOTION_HEAD,
+        side: 0,
+        slot: SLOT_LINE,
+        collapse: COLLAPSE_NONE,
+        pivot: eye.pivot,
+      });
+    }
+  }
 
-  // Face: eyes 0.12 x head width, centres 58% down, ~2.4 eye-widths apart (§10.1).
-  const eyeSize = 0.084;
-  for (const side of [-1, 1] as const) {
-    acc.add(disc(6), faceDecal(side * 0.1, -0.053, eyeSize, eyeSize * 1.12), {
+  if (d.trim) {
+    // Every character has blush (§10.1).
+    for (const side of [-1, 1] as const) {
+      const blush = faceDecal(side * 0.29, 0.655, 0.15, 0.1154);
+      acc.add(disc(6), blush.matrix, {
+        motion: MOTION_HEAD,
+        side: 0,
+        slot: SLOT_BLUSH,
+        collapse: COLLAPSE_NONE,
+        pivot: blush.pivot,
+      });
+    }
+    // Open lens mouth: espresso rim, berry fill. Lifted clear of the round
+    // muzzle patch; a bill or a snout swallows it, which is what a bill does.
+    const rim = faceDecal(0, 0.615, 0.066, 0.042, 0.032);
+    acc.add(disc(7), rim.matrix, {
       motion: MOTION_HEAD,
       side: 0,
       slot: SLOT_LINE,
       collapse: COLLAPSE_NONE,
-      pivot: [side * 0.1, P.headY - 0.053, -P.headRz],
+      pivot: rim.pivot,
     });
-    acc.add(disc(5), faceDecal(side * 0.205, -0.098, 0.115, 0.075), {
+    const fill = faceDecal(0, 0.615, 0.052, 0.029, 0.036);
+    acc.add(disc(6), fill.matrix, {
       motion: MOTION_HEAD,
       side: 0,
-      slot: SLOT_BLUSH,
+      slot: SLOT_MOUTH,
       collapse: COLLAPSE_NONE,
-      pivot: [side * 0.205, P.headY - 0.098, -P.headRz],
-    });
-  }
-  acc.add(disc(5), faceDecal(0, -0.09, 0.058, 0.042), {
-    motion: MOTION_HEAD,
-    side: 0,
-    slot: SLOT_MOUTH,
-    collapse: COLLAPSE_NONE,
-    pivot: [0, P.headY - 0.09, -P.headRz],
-  });
-
-  // Accessories (§10.2 rule 4). Never a bow tie.
-  acc.add(accGeo, place(0, CROWN_Y - 0.045, -0.01, 0.62, 0.26, 0.6), {
-    motion: MOTION_HEAD,
-    side: 0,
-    slot: SLOT_ACCESSORY,
-    collapse: COLLAPSE_HEADWEAR,
-    pivot: [0, CROWN_Y - 0.045, -0.01],
-  });
-  acc.add(accGeo, place(0, 0.855, 0, 0.58, 0.14, 0.54), {
-    motion: MOTION_TORSO,
-    side: 0,
-    slot: SLOT_ACCESSORY,
-    collapse: COLLAPSE_NECKWEAR,
-    pivot: [0, 0.855, 0],
-  });
-  acc.add(panelGeo, place(0, P.bodyY - 0.03, -P.bodyRz - 0.02, 0.42, 0.5, 1), {
-    motion: MOTION_TORSO,
-    side: 0,
-    slot: SLOT_ACCESSORY,
-    collapse: COLLAPSE_PANEL_FRONT,
-    pivot: [0, P.bodyY - 0.03, -P.bodyRz - 0.02],
-  });
-  const satchel = place(0, P.bodyY - 0.02, P.bodyRz + 0.03, 0.34, 0.3, 1);
-  satchel.multiply(new THREE.Matrix4().makeRotationY(Math.PI));
-  acc.add(panelGeo, satchel, {
-    motion: MOTION_TORSO,
-    side: 0,
-    slot: SLOT_ACCESSORY,
-    collapse: COLLAPSE_PANEL_BACK,
-    pivot: [0, P.bodyY - 0.02, P.bodyRz + 0.03],
-  });
-
-  for (const geometry of [bodyGeo, headGeo, earGeo, limbGeo, smallGeo, accGeo, panelGeo]) {
-    geometry.dispose();
-  }
-  return { geometry: acc.build('npc-lod0'), triangles: acc.triangles };
-}
-
-/** LOD1: 40-90 gu. Silhouette only — no face, no accessories, no outline. */
-function buildChibiLod1(): ChibiGeometry {
-  const acc = new PartAccumulator();
-  const bodyGeo = new THREE.SphereGeometry(0.5, 6, 4);
-  const headGeo = new THREE.SphereGeometry(0.5, 7, 4);
-  const earGeo = new THREE.SphereGeometry(0.5, 4, 3);
-  const limbGeo = new THREE.SphereGeometry(0.5, 4, 2);
-
-  acc.add(bodyGeo, place(0, P.bodyY, 0, P.bodyRx * 2, P.bodyRy * 2, P.bodyRz * 2), {
-    motion: MOTION_TORSO,
-    side: 0,
-    slot: SLOT_FUR,
-    collapse: COLLAPSE_NONE,
-    pivot: [0, P.bodyY, 0],
-  });
-  acc.add(headGeo, place(0, P.headY, 0, P.headRx * 2, P.headRy * 2, P.headRz * 2), {
-    motion: MOTION_HEAD,
-    side: 0,
-    slot: SLOT_FUR,
-    collapse: COLLAPSE_NONE,
-    pivot: [0, P.headY, 0],
-  });
-  for (const side of [-1, 1] as const) {
-    acc.add(earGeo, place(side * P.earPivotX, P.earPivotY, 0, P.earD, P.earD, P.earD), {
-      motion: MOTION_EAR,
-      side,
-      slot: SLOT_FUR,
-      collapse: COLLAPSE_NONE,
-      pivot: [side * P.earPivotX, P.earPivotY, 0],
-    });
-    acc.add(
-      limbGeo,
-      place(side * P.armX, P.shoulderY - P.armLen * 0.42, 0.02, P.armR * 2, P.armLen, P.armR * 2),
-      {
-        motion: MOTION_ARM,
-        side,
-        slot: SLOT_FUR,
-        collapse: COLLAPSE_NONE,
-        pivot: [side * P.armX, P.shoulderY, 0],
-      },
-    );
-    acc.add(limbGeo, place(side * P.legX, P.hipY - P.legLen * 0.44, 0, P.legRx * 2, P.legLen, P.legRx * 2), {
-      motion: MOTION_LEG,
-      side,
-      slot: SLOT_FUR,
-      collapse: COLLAPSE_NONE,
-      pivot: [side * P.legX, P.hipY, 0],
+      pivot: fill.pivot,
     });
   }
 
-  for (const geometry of [bodyGeo, headGeo, earGeo, limbGeo]) geometry.dispose();
-  return { geometry: acc.build('npc-lod1'), triangles: acc.triangles };
+  // Accessories (§10.2 rule 4). Never a bow tie — that is Bubu's, reserved.
+  if (d.headwear) {
+    acc.add(sphere(6, 3), place(0, CROWN_Y - 0.07, -0.01, 0.9, 0.3, 0.82), {
+      motion: MOTION_HEAD,
+      side: 0,
+      slot: SLOT_ACCESSORY,
+      collapse: COLLAPSE_HEADWEAR,
+      pivot: [0, CROWN_Y - 0.07, -0.01],
+    });
+  }
+
+  if (d.trim) {
+    const panelGeo = own(new THREE.PlaneGeometry(1, 1));
+    acc.add(sphere(6, 3), place(0, BODY_TOP - 0.09, 0, 0.78, 0.17, 0.7), {
+      motion: MOTION_TORSO,
+      side: 0,
+      slot: SLOT_ACCESSORY,
+      collapse: COLLAPSE_NECKWEAR,
+      pivot: [0, BODY_TOP - 0.09, 0],
+    });
+    acc.add(panelGeo, place(0, P.bodyY - 0.02, -P.bodyRz - 0.035, 0.44, 0.46, 1), {
+      motion: MOTION_TORSO,
+      side: 0,
+      slot: SLOT_ACCESSORY,
+      collapse: COLLAPSE_PANEL_FRONT,
+      pivot: [0, P.bodyY - 0.02, -P.bodyRz - 0.035],
+    });
+    // Sits below the tail so the two can co-occur.
+    const satchel = place(0, P.bodyY - 0.09, P.bodyRz + 0.03, 0.34, 0.3, 1);
+    satchel.multiply(new THREE.Matrix4().makeRotationY(Math.PI));
+    acc.add(panelGeo, satchel, {
+      motion: MOTION_TORSO,
+      side: 0,
+      slot: SLOT_ACCESSORY,
+      collapse: COLLAPSE_PANEL_BACK,
+      pivot: [0, P.bodyY - 0.09, P.bodyRz + 0.03],
+    });
+  }
+
+  for (const geometry of trash) geometry.dispose();
+  return { geometry: acc.build(d.label), triangles: acc.triangles };
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +759,16 @@ const MAX_STRIDE = 2.1;
 // Shader
 // ---------------------------------------------------------------------------
 
+/**
+ * `ChibiRig`'s arm swing axis, `(-armAxis.y, armAxis.x, 0)`, with the per-side
+ * factor left to the shader. Rotating a shoulder about world X barely moves an
+ * arm that hangs 42 degrees out to the side — almost no moment arm; the axis
+ * perpendicular to the arm within the xy plane gives the full arc and sweeps
+ * the mitten cleanly fore/aft on both sides.
+ */
+const ARM_SWING_AXIS_X = (-ARM_AXIS_Y).toFixed(6);
+const ARM_SWING_AXIS_Y = ARM_AXIS_X.toFixed(6);
+
 const NPC_VERTEX_HEADER = /* glsl */ `
 attribute vec4 aPart;      // motion, side, colourSlot, collapseGroup
 attribute vec3 aPivot;
@@ -552,6 +783,7 @@ uniform float uOutline;
 uniform float uLinearize;
 uniform float uOutlineWidthPx;
 uniform float uPixelScale;
+uniform float uHeroLine;
 
 varying vec3 vNpcColor;
 varying float vNpcUnlit;
@@ -585,6 +817,13 @@ vec3 npcRotZ( vec3 p, float a ) {
   float s = sin( a );
   float c = cos( a );
   return vec3( c * p.x - s * p.y, s * p.x + c * p.y, p.z );
+}
+
+// Rodrigues, for the splayed arm axis. \`axis\` must be unit length.
+vec3 npcRotAxis( vec3 p, vec3 axis, float a ) {
+  float s = sin( a );
+  float c = cos( a );
+  return p * c + cross( axis, p ) * s + axis * dot( axis, p ) * ( 1.0 - c );
 }
 
 void npcTransform( out vec3 outPos, out vec3 outNormal ) {
@@ -623,10 +862,12 @@ void npcTransform( out vec3 outPos, out vec3 outNormal ) {
     p = npcRotZ( p, tilt );
     n = npcRotZ( n, tilt );
   } else if ( motion > 2.5 && motion < 3.5 ) {
-    // radians( 1.6 + stride * 24 ), plus the NPC arm's own resting droop.
-    float a = -swing * side * ( 0.0279 + stride * 0.4189 ) + breath * 0.05 - 0.10;
-    p = npcRotX( p, a );
-    n = npcRotX( n, a );
+    // radians( 1.6 + stride * 24 ). The resting droop this used to add is gone:
+    // the 42-degree splay is baked into the geometry now, as the heroes have it.
+    float a = -swing * side * ( 0.0279 + stride * 0.4189 ) + breath * 0.05;
+    vec3 armAxis = vec3( ${ARM_SWING_AXIS_X}, side * ${ARM_SWING_AXIS_Y}, 0.0 );
+    p = npcRotAxis( p, armAxis, a );
+    n = npcRotAxis( n, armAxis, a );
   } else if ( motion > 3.5 ) {
     // radians( 0.8 + stride * 26 ).
     float a = swing * side * ( 0.0140 + stride * 0.4538 );
@@ -703,9 +944,14 @@ npcTransform( transformed, npcNormal_ );
 `;
 
 /**
- * ART_BIBLE §4.4: inverted hull on the SAME BufferGeometry, BackSide, inflated
- * along the normal by `uWidthPx * pixelScale * -mv.z` so the line holds a constant
- * screen weight. The clamp stops a very near NPC growing a halo.
+ * ART_BIBLE §4.4: inverted hull on the SAME BufferGeometry, BackSide.
+ *
+ * The floor is `CharacterRig`'s own `LINE` (0.02 world units, ~0.02 x head width),
+ * NOT a screen-space minimum: up close a townsperson must be inked with literally
+ * the same stroke as Bubu and Dudu, and a screen-constant 0.8 px works out ~4x
+ * thinner than the heroes' at the follow distance. Past ~18 gu the screen-space
+ * term takes over so distant silhouettes keep a readable edge, and the ceiling
+ * stops a far NPC growing a halo.
  */
 const OUTLINE_PROJECT_PATCH = /* glsl */ `
 vec4 mvPosition = vec4( transformed, 1.0 );
@@ -716,7 +962,7 @@ vec4 mvPosition = vec4( transformed, 1.0 );
 mvPosition = modelViewMatrix * mvPosition;
 vec3 npcViewNormal = normalize( normalMatrix * npcNormal_ );
 float npcDepth = max( -mvPosition.z, 0.05 );
-mvPosition.xyz += npcViewNormal * clamp( uOutlineWidthPx * uPixelScale * npcDepth, 0.004, 0.05 );
+mvPosition.xyz += npcViewNormal * clamp( uOutlineWidthPx * uPixelScale * npcDepth, uHeroLine, 0.05 );
 gl_Position = projectionMatrix * mvPosition;
 `;
 
@@ -732,6 +978,7 @@ interface NpcUniforms {
   uLinearize: { value: number };
   uOutlineWidthPx: { value: number };
   uPixelScale: { value: number };
+  uHeroLine: { value: number };
 }
 
 function createUniforms(outline: boolean): NpcUniforms {
@@ -740,8 +987,11 @@ function createUniforms(outline: boolean): NpcUniforms {
     uTorsoPivot: { value: new THREE.Vector3(...P.torsoPivot) },
     uOutline: { value: outline ? 1 : 0 },
     uLinearize: { value: THREE.ColorManagement.enabled ? 1 : 0 },
-    uOutlineWidthPx: { value: 2.2 },
+    // The far-field weight, matching the world line (OutlineMaterial.ts's
+    // DEFAULT_OUTLINE_WIDTH_PX); `uHeroLine` governs everything closer.
+    uOutlineWidthPx: { value: 0.8 },
     uPixelScale: { value: pixelScaleFor(52, 720) },
+    uHeroLine: { value: HERO_LINE },
   };
 }
 
@@ -891,11 +1141,15 @@ function featureBits(a: NpcAppearance): number {
   return bits;
 }
 
+/**
+ * Per-instance muzzle scale (x, z) against the flat base patch. `round` stays
+ * nearly flat — a protruding round muzzle reads as a snout on every species.
+ */
 const MUZZLE_SHAPE: Record<string, readonly [number, number]> = {
   none: [1, 1],
-  round: [1, 1],
-  bill: [1.55, 1.6],
-  snout: [0.72, 1.5],
+  round: [1, 0.34],
+  bill: [1.35, 1.3],
+  snout: [0.78, 1],
 };
 
 // ---------------------------------------------------------------------------
@@ -926,8 +1180,13 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
 
   // §7.3 population: <=34 rendered desktop, <=16 mobile.
   let renderBudget = options.renderBudget ?? (mobile ? 16 : 34);
-  const lod0Capacity = mobile ? 10 : 18;
-  const lod1Capacity = mobile ? 8 : 18;
+  // Three tiers, three LODs: detail is spent where the player actually looks.
+  // T0 (<12 gu) is a handful of agents and gets the full plushie; T1 (12-40 gu)
+  // is most of what is on screen and keeps eyes, muzzle, hat and its outline;
+  // T2 (40-90 gu) is silhouette only.
+  const lod0Capacity = mobile ? 4 : 8;
+  const lod1Capacity = mobile ? 10 : 16;
+  const lod2Capacity = mobile ? 8 : 18;
 
   const group = new THREE.Group();
   group.name = 'npcs';
@@ -935,13 +1194,13 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
   group.updateMatrix();
 
   const ramp = createToonRamp();
-  const lod0Source = buildChibiLod0();
-  const lod1Source = buildChibiLod1();
-  const lod0 = createBatch(lod0Source, lod0Capacity, ramp, !mobile, 'npc-lod0');
-  const lod1 = createBatch(lod1Source, lod1Capacity, ramp, false, 'npc-lod1');
-  group.add(lod0.mesh);
-  if (lod0.outline) group.add(lod0.outline);
-  group.add(lod1.mesh);
+  const lod0 = createBatch(buildChibi(0), lod0Capacity, ramp, !mobile, 'npc-lod0');
+  const lod1 = createBatch(buildChibi(1), lod1Capacity, ramp, !mobile, 'npc-lod1');
+  const lod2 = createBatch(buildChibi(2), lod2Capacity, ramp, false, 'npc-lod2');
+  for (const batch of [lod0, lod1, lod2]) {
+    group.add(batch.mesh);
+    if (batch.outline) group.add(batch.outline);
+  }
   options.scene.add(group);
 
   const agents: Npc[] = [];
@@ -1213,6 +1472,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
   }
 
   const nearCandidates: number[] = [];
+  const midCandidates: number[] = [];
   const farCandidates: number[] = [];
 
   function update(ctx: NpcFrameContext): void {
@@ -1230,6 +1490,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     tierCounts[2] = 0;
     tierCounts[3] = 0;
     nearCandidates.length = 0;
+    midCandidates.length = 0;
     farCandidates.length = 0;
     activeIndices.length = 0;
 
@@ -1293,7 +1554,8 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
         npc.breathPhase += delta * 2.3;
       }
 
-      if (tier <= 1) nearCandidates.push(i);
+      if (tier === 0) nearCandidates.push(i);
+      else if (tier === 1) midCandidates.push(i);
       else if (tier === 2) farCandidates.push(i);
     }
 
@@ -1305,28 +1567,47 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     }
 
     nearCandidates.sort((a, b) => agents[a].distanceToCamera - agents[b].distanceToCamera);
+    midCandidates.sort((a, b) => agents[a].distanceToCamera - agents[b].distanceToCamera);
     farCandidates.sort((a, b) => agents[a].distanceToCamera - agents[b].distanceToCamera);
 
     const nearCount = Math.min(nearCandidates.length, lod0.capacity, renderBudget);
-    const farCount = Math.min(farCandidates.length, lod1.capacity, Math.max(0, renderBudget - nearCount));
+    const midCount = Math.min(midCandidates.length, lod1.capacity, Math.max(0, renderBudget - nearCount));
+    const farCount = Math.min(
+      farCandidates.length,
+      lod2.capacity,
+      Math.max(0, renderBudget - nearCount - midCount),
+    );
 
     for (let slot = 0; slot < nearCount; slot += 1) {
       const npc = agents[nearCandidates[slot]];
       npc.slot = slot;
       writeInstance(lod0, slot, npc, reducedMotion);
     }
-    for (let slot = 0; slot < farCount; slot += 1) {
-      const npc = agents[farCandidates[slot]];
+    for (let slot = 0; slot < midCount; slot += 1) {
+      const npc = agents[midCandidates[slot]];
       npc.slot = slot;
       writeInstance(lod1, slot, npc, reducedMotion);
     }
+    for (let slot = 0; slot < farCount; slot += 1) {
+      const npc = agents[farCandidates[slot]];
+      npc.slot = slot;
+      writeInstance(lod2, slot, npc, reducedMotion);
+    }
     commit(lod0, nearCount);
-    commit(lod1, farCount);
+    commit(lod1, midCount);
+    commit(lod2, farCount);
 
-    const drawCalls = (nearCount > 0 ? 1 : 0) + (nearCount > 0 && lod0.outline ? 1 : 0) + (farCount > 0 ? 1 : 0);
-    const triangles =
-      nearCount * lod0.trianglesPerInstance * (lod0.outline ? 2 : 1) +
-      farCount * lod1.trianglesPerInstance;
+    let drawCalls = 0;
+    let triangles = 0;
+    for (const [batch, count] of [
+      [lod0, nearCount],
+      [lod1, midCount],
+      [lod2, farCount],
+    ] as const) {
+      if (count === 0) continue;
+      drawCalls += batch.outline ? 2 : 1;
+      triangles += count * batch.trianglesPerInstance * (batch.outline ? 2 : 1);
+    }
 
     let waiting = 0;
     for (const npc of agents) {
@@ -1335,7 +1616,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
 
     diagnostics = {
       simulated: agents.length,
-      rendered: nearCount + farCount,
+      rendered: nearCount + midCount + farCount,
       drawCalls,
       triangles,
       tierCounts: [tierCounts[0], tierCounts[1], tierCounts[2], tierCounts[3]],
@@ -1346,14 +1627,15 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
 
   function dispose(): void {
     group.removeFromParent();
-    lod0.mesh.geometry.dispose();
-    lod1.mesh.geometry.dispose();
-    (lod0.mesh.material as THREE.Material).dispose();
-    (lod1.mesh.material as THREE.Material).dispose();
-    if (lod0.outline) (lod0.outline.material as THREE.Material).dispose();
-    lod0.mesh.dispose();
-    lod1.mesh.dispose();
-    lod0.outline?.dispose();
+    for (const batch of [lod0, lod1, lod2]) {
+      batch.mesh.geometry.dispose();
+      (batch.mesh.material as THREE.Material).dispose();
+      batch.mesh.dispose();
+      if (batch.outline) {
+        (batch.outline.material as THREE.Material).dispose();
+        batch.outline.dispose();
+      }
+    }
     ramp.dispose();
     agents.length = 0;
   }
@@ -1377,11 +1659,9 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
 }
 
 /** Exposed for the inspector: how many triangles one townsperson costs per LOD. */
-export function npcGeometryCost(): { lod0: number; lod1: number } {
-  const lod0 = buildChibiLod0();
-  const lod1 = buildChibiLod1();
-  const cost = { lod0: lod0.triangles, lod1: lod1.triangles };
-  lod0.geometry.dispose();
-  lod1.geometry.dispose();
+export function npcGeometryCost(): { lod0: number; lod1: number; lod2: number } {
+  const levels = ([0, 1, 2] as const).map((level) => buildChibi(level));
+  const cost = { lod0: levels[0].triangles, lod1: levels[1].triangles, lod2: levels[2].triangles };
+  for (const level of levels) level.geometry.dispose();
   return cost;
 }

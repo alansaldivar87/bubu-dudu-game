@@ -20,6 +20,11 @@ Compass convention: **north = −z, west = −x** (so "north → south" is ascen
 They cross at **(−102, −112)** — the town centre. Every signalised
 intersection in the game is on one of these two.
 
+The game **spawns you downtown**, at `(−94.3, −94)` on the east walkway of Boba
+Boulevard, 18 units south of the Custard crossing, facing north up the boulevard
+through the signal. `Game.SPAWN` derives that from `CITY.*` and the through-zone
+offset, so it follows the lattice if the district moves.
+
 ## Avenues (north–south lattice lines, west → east)
 
 | Name | Centre line | Route id |
@@ -50,7 +55,7 @@ All streets run `x −246 … 42`.
 
 | Name | Route id | Path | Serves |
 |---|---|---|---|
-| Meadow Highway | `hwy:0` | `(−126,−112) → (120,76)` | T-merges into Custard Blvd mid-block, climbs `x = −126` crossing Toffee & Gingersnap at 90°, then arcs east across the north meadow to the farm belt; spawn `(−8, 30)` sits ~20 units south of the arc |
+| Meadow Highway | `hwy:0` | `(−126,−112) → (120,76)` | T-merges into Custard Blvd mid-block, climbs `x = −126` crossing Toffee & Gingersnap at 90°, then arcs east across the north meadow to the farm belt; the `meadow` vantage `(−8, 30)` sits ~20 units south of the arc |
 | Prairie Highway | `hwy:1` | `(−16,54) → (−6,184)` | branches off the Meadow Hwy arc toward the northern prairie |
 | Ridgeline Highway | `hwy:2` | `(88,44) → (160,−96)` | branches off Meadow Hwy at the farm-belt fork along the southeast ridge |
 

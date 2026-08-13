@@ -26,18 +26,22 @@
         </div>
         <div id="status-line">Collect relays</div>
       </section>
+      <!-- Gamepad layout: move stick left, and on the right the action buttons
+           sit right beside the camera stick the way a controller's face buttons
+           sit beside its right stick. The buttons themselves are BUILT by
+           InputController from the binding table in src/core/actions.ts — the
+           keycap printed in each circle is the key that is actually bound, so
+           the legend cannot drift. Do not hand-author buttons here. -->
       <div id="touch-controls">
         <div id="touch-stick" class="stick" role="application" aria-label="Move">
           <div id="touch-knob" class="stick-knob"></div>
-          <span class="stick-label">Move</span>
+          <span class="stick-label">Move <kbd>W A S D</kbd></span>
         </div>
         <div id="right-cluster">
-          <button id="punch-button" type="button">Punch</button>
-          <button id="jump-button" type="button">Jump</button>
-          <button id="dash-button" type="button">Run</button>
+          <div id="action-cluster" role="group" aria-label="Actions"></div>
           <div id="look-stick" class="stick" role="application" aria-label="Camera">
             <div id="look-knob" class="stick-knob"></div>
-            <span class="stick-label">Camera</span>
+            <span class="stick-label">Camera <kbd>Q E R F</kbd></span>
           </div>
         </div>
       </div>

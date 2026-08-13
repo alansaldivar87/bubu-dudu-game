@@ -248,7 +248,7 @@ duplicating geometry** — a `BackSide` hull on the 64-merge `ScatterField` chun
 | Rule | Value |
 |---|---|
 | Technique | second `Mesh` reusing the *same* `BufferGeometry`, `side: BackSide`, normal-inflating vertex shader |
-| Width | `n * uWidth * 0.0016 * -mv.z` → pixel-constant, **1.5–2.5 px at 1080p** |
+| Width | `n * uWidth * 0.0016 * -mv.z` → pixel-constant. `uWidth = 0.8` px, calibrated so the line matches `CharacterRig`'s fixed 0.02-world-unit hull at the hero camera's follow distance — **not** an independent 1.5–2.5 px target, which drew world geometry at roughly 3x Bubu and Dudu's own line weight |
 | Colour | Espresso `#332621` for world geometry; per-object it may be the base albedo darkened 45% and hue-shifted warm. **Never `#000000`** |
 | Range | enabled per chunk only inside **40 gu** of the camera. Off entirely on mobile |
 | Excluded | terrain, roads, sidewalks, grass, sky. Outlining the ground makes a colouring book, not a world |
@@ -641,14 +641,22 @@ designs**. This is both an art requirement and the IP firewall (§11).
 
 ### 10.1 The shared family rules (what makes them siblings)
 
+These are **measured off the shipping rig**, not aspirational. Where this table
+once carried invented numbers (2.2–2.6 head-heights, a 1.05 : 1 head, 0.11–0.14
+eyes) the heroes never matched them, and building the crowd to the table instead
+of to `ChibiRig` is exactly what made the townsfolk read as a different game.
+`BUBU_SPEC` / `DUDU_SPEC` in [src/characters/CharacterRig.ts](../src/characters/CharacterRig.ts)
+are the source of truth; this table is their summary.
+
 | Rule | Value |
 |---|---|
-| Total height | 2.2–2.6 head-heights |
-| Head | **width ≥ height**, ratio 1.05 : 1. Single ovoid body, no waist, no neck |
-| Eyes | tiny dots, diameter **0.11–0.14 × head width**, centres **55–60% down** the head, spaced ~2.2 eye-widths |
+| Total height | **1.58 head-heights** (Bubu, Dudu and every townsperson, by construction) |
+| Head | **width ≥ height**, ratio **1.18–1.25 : 1** (Bubu 1.20, Dudu 1.25, NPCs 1.18). Single ovoid body, no waist, no neck |
+| Silhouette | head and body are `createPlushieGeometry` blobs — seeded lumps, a cheek/hip bulge, a flattened chin and a beanbag floor. **Never a bare `SphereGeometry`**: a faceted head beside a lumpy one is the loudest family break there is |
+| Eyes | tiny dots, diameter **0.075–0.095 × head width**, centres **59–60% down** the head, spaced 3.5–4.3 eye-widths |
 | Face coverage | eyes + mouth occupy **< 20% of face area**. The empty cheek space *is* the cuteness |
-| Nose | a dot, or absent |
-| Limbs | stubs ≤ 0.45 head-heights, **no elbow or knee joints**, mitten hands, nub feet, attached at the ovoid's widest latitude |
+| Nose | a dot, or absent. A muzzle is a **flat accent patch**, not a snout, unless the species is a bill |
+| Limbs | stubs ≤ 0.35 head-heights, **no elbow or knee joints**, mitten hands, nub feet (no separate foot mesh). Arms splay **42° out-and-down** from the shoulder line, 28% down the body from its top; hips sit on the **centreline** so the swing is a clean fore/aft arc |
 | Line | Espresso `#332621`, the same espresso as the heroes |
 | Material | `MeshToonMaterial` on the shared 3-step ramp; `MeshBasicMaterial` faces |
 | Blush | every character has cheek blush |

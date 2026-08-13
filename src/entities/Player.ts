@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createHeroRig, type CharacterRig } from '../characters/CharacterRig';
+import { createHeroRig, type CharacterRig, type RigAction } from '../characters/CharacterRig';
 import {
   FixedStepper,
   PLAYER_MOTOR,
@@ -147,8 +147,17 @@ export class Player {
    * already mid-action (the cooldown — callers treat 0 as "refused").
    */
   punch(): number {
+    return this.perform('punch');
+  }
+
+  /**
+   * Play a cosmetic one-shot on the rig (punch, wave, talk). Returns its
+   * duration in seconds, or 0 if the rig is already mid-action — the rig IS the
+   * cooldown, and callers treat 0 as "refused".
+   */
+  perform(action: RigAction): number {
     if (this.rig.actionActive) return 0;
-    return this.rig.playAction('punch');
+    return this.rig.playAction(action);
   }
 
   /** Unit facing direction on the ground plane (rigs are modeled facing -Z). */

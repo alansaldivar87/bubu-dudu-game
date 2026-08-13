@@ -601,13 +601,16 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
   const butterflyShape = buildButterfly();
   const groundShape = buildGroundCritter();
 
-  const birdBatch = createBatch(birdShape, birdCap, makeBody(), mobile ? null : makeOutline(1.6), 'birds');
+  // Widths scaled down from their old 1.6 / 1.9 by the same factor as
+  // DEFAULT_OUTLINE_WIDTH_PX (OutlineMaterial.ts), so critters keep the ratio
+  // they had to the world line while both now match Bubu and Dudu's own ink.
+  const birdBatch = createBatch(birdShape, birdCap, makeBody(), mobile ? null : makeOutline(0.6), 'birds');
   const butterflyBatch = createBatch(butterflyShape, butterflyCap, makeBody(), null, 'butterflies');
   const groundBatch = createBatch(
     groundShape,
     groundCap,
     makeBody(),
-    mobile ? null : makeOutline(1.9),
+    mobile ? null : makeOutline(0.7),
     'ground-critters',
   );
 

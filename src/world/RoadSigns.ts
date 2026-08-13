@@ -448,10 +448,11 @@ export function buildRoadSigns(
       const axis: 0 | 1 = Math.abs(facing.x) >= Math.abs(facing.z) ? 0 : 1;
 
       if (intersection.control === 'signal') {
-        // The mast stands on the +normal corner so its arm reaches back across
-        // this leg's own carriageway: 5.40 + 0.60 setback minus 6.40 of reach
-        // leaves the head 0.40 past the centre line, over the approach lanes.
-        const base = cornerPoint(intersection, leg, leg.halfWidth + SIGNAL_SETBACK, 0.4);
+        // The mast stands on the -normal corner (driver's right, same side as
+        // stop signs below) so its arm reaches back across this leg's own
+        // carriageway: 5.40 + 0.60 setback minus 6.40 of reach leaves the head
+        // 0.40 past the centre line, over the approach lanes.
+        const base = cornerPoint(intersection, leg, -(leg.halfWidth + SIGNAL_SETBACK), 0.4);
         buildSignalMast(
           chunkFor(base.x, base.z),
           glow,

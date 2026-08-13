@@ -69,6 +69,19 @@ The `threejs-game-director` skill (and its 8 siblings, in `~/.claude/skills/`) o
 game work — use it for feature builds, graphics passes, and release checks. The dev server
 launches via the Browser pane (`bubu-dudu-dev` in `.claude/launch.json`), not raw Bash.
 
+Twelve **design specialists** live in `.claude/agents/` (districts, venues, economy,
+gamification, jobs, RPG systems, dialogue, NPC casting, UI, map, audio, and the blocking
+`kids-ux-guardian`). They produce specs and data; the §7.5 code owners land them.
+
+## Game design
+
+[docs/GAME_DESIGN.md](docs/GAME_DESIGN.md) is normative for content and systems design —
+audience, core loop, the eight themed districts, economy, dialogue, jobs, and the safety
+charter. **The player is a girl aged 5–9 who already plays Roblox**; that drives every
+design call. Two constraints from it that bind all agents: **no free-text chat or UGC, ever**,
+and **the "popular Bubu and Dudu audios" cannot be used** — they are copyrighted recordings
+tied to the same IP as the characters (§11).
+
 ## Commands
 
 - `npm run dev` — dev server on 127.0.0.1:5188

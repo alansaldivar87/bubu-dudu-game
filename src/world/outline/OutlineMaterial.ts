@@ -8,8 +8,16 @@ import { OUTLINE_NORMAL_ATTRIBUTE, OUTLINE_SCALE_ATTRIBUTE } from './outlineNorm
  */
 export const OUTLINE_COLOR = 0x332621;
 
-/** Line weight in CSS pixels. ART_BIBLE 4.4 asks for 1.5 - 2.5 px at 1080p. */
-export const DEFAULT_OUTLINE_WIDTH_PX = 2.2;
+/**
+ * Line weight in CSS pixels. `CharacterRig`'s hull is a fixed 0.02-world-unit
+ * offset (`LINE` in CharacterRig.ts), not a screen-space one, so it only reads
+ * as one ink with the world at a single reference distance. That reference is
+ * the hero camera's own follow distance (`Game.ts` offset `(0, 8.5, 17)` ≈ 19
+ * world units): `0.02 / (pixelScaleFor(52, 720) * 19) ≈ 0.8`. ART_BIBLE 4.4's
+ * old "1.5-2.5 px" figure was tuned in isolation and drew world geometry and
+ * NPCs at roughly 3x Bubu and Dudu's own line weight.
+ */
+export const DEFAULT_OUTLINE_WIDTH_PX = 0.8;
 
 export type OutlineMaterialOptions = {
   color?: THREE.ColorRepresentation;

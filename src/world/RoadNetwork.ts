@@ -450,7 +450,8 @@ export function roadProfile(cls: RoadClass): RoadProfile {
 type Polyline = readonly (readonly [number, number])[];
 
 /**
- * Highways linking city -> spawn meadow -> farm belt. Spawn sits ~20 units off
+ * Highways linking city -> north meadow -> farm belt. The meadow vantage
+ * (-8, 30) — the spawn point before it moved downtown — sits ~20 units off
  * the main road.
  *
  * Routing rules (learned the hard way — the old skew diagonal produced trims

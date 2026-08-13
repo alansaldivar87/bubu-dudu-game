@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { createPlushieGeometry } from './plushieGeometry';
 
 /** Cosmetic one-shot overlays a rig can perform on top of its gait. */
-export type RigAction = 'punch';
+export type RigAction = 'punch' | 'wave' | 'talk';
 
 /**
  * The swappable character seam.
@@ -76,8 +76,18 @@ type ChibiSpec = {
   seed: number;
 };
 
-/** One punch: windup (0–30%), whip forward (30–55%), settle back (55–100%). */
-const PUNCH_DURATION = 0.35;
+/**
+ * One-shot overlay lengths, seconds.
+ *
+ * - punch: windup (0–30%), whip forward (30–55%), settle back (55–100%).
+ * - wave: long enough for three flaps to read at a glance from the chase camera.
+ * - talk: one short burst of nods, matched to a babble syllable (~0.5–0.8 s).
+ */
+const ACTION_DURATION: Record<RigAction, number> = {
+  punch: 0.35,
+  wave: 0.95,
+  talk: 0.7,
+};
 
 const OUTLINE = '#332621';
 /** Face marks share the outline's espresso — the stickers never use pure black. */
@@ -162,6 +172,7 @@ export class ChibiRig implements CharacterRig {
   /** Hand-tip anchor inside the punch arm's pivot; held items parent here. */
   private readonly handAnchor = new THREE.Group();
   private heldItem: THREE.Object3D | null = null;
+  private action: RigAction | null = null;
   private actionElapsed = 0;
   private actionDuration = 0;
 
@@ -472,12 +483,12 @@ export class ChibiRig implements CharacterRig {
 
   playAction(action: RigAction): number {
     if (this.actionDuration > 0) return 0;
-    if (action === 'punch') {
-      this.actionDuration = PUNCH_DURATION;
-      this.actionElapsed = 0;
-      return PUNCH_DURATION;
-    }
-    return 0;
+    const duration = ACTION_DURATION[action];
+    if (!duration) return 0;
+    this.action = action;
+    this.actionDuration = duration;
+    this.actionElapsed = 0;
+    return duration;
   }
 
   get actionActive(): boolean {
@@ -498,6 +509,7 @@ export class ChibiRig implements CharacterRig {
       if (this.actionElapsed >= this.actionDuration) {
         this.actionDuration = 0;
         this.actionElapsed = 0;
+        this.action = null;
       }
     }
     // Gait runs off an INTEGRATED phase rather than `elapsed * frequency`, so
@@ -530,9 +542,9 @@ export class ChibiRig implements CharacterRig {
     // Both keep a sliver of motion at rest so the idle pose never freezes.
     const armSwing = THREE.MathUtils.degToRad(1.6 + stride * 24);
     const legSwing = THREE.MathUtils.degToRad(0.8 + stride * 26);
-    const punchOverlay = this.punchOverlayAngle();
+    const armOverlay = this.armOverlayAngle();
     for (const arm of this.arms) {
-      const overlay = arm === this.punchArm ? punchOverlay : 0;
+      const overlay = arm === this.punchArm ? armOverlay : 0;
       arm.pivot.quaternion.setFromAxisAngle(
         arm.axis,
         -step * arm.side * armSwing + breath * 0.05 + overlay,
@@ -557,11 +569,16 @@ export class ChibiRig implements CharacterRig {
     // One bob per gait CYCLE, not per footfall: the cadence is now high enough
     // that per-footfall would strobe, and the head is most of the silhouette.
     const wobble = Math.min(speed / 60, 0.02);
+    const nod = this.talkNodAngle();
     this.head.position.y =
       this.headBaseY + this.bodyTop * breath * 0.01 + Math.sin(this.gaitPhase) * wobble;
     this.head.rotation.z = step * gait * THREE.MathUtils.degToRad(1.1);
-    // Ears trail the bob slightly for a springy plush feel.
-    const flop = Math.sin(this.gaitPhase + 0.6) * wobble * 0.45;
+    // Written every frame, not only while talking: an overlay that is merely
+    // stopped rather than zeroed leaves the head frozen at its last nod angle.
+    this.head.rotation.x = nod;
+    // Ears trail the bob slightly for a springy plush feel — and a nod flings
+    // them, which is most of what sells the babble at chase-camera distance.
+    const flop = Math.sin(this.gaitPhase + 0.6) * wobble * 0.45 - nod * 0.05;
     for (const [index, ear] of this.ears.entries()) {
       ear.pivot.position.y = ear.baseY + flop * (index === 0 ? 1 : 0.85);
     }
@@ -577,16 +594,41 @@ export class ChibiRig implements CharacterRig {
   }
 
   /**
-   * Punch pose as an additive angle on the punch arm's swing axis (+ = hand
-   * forward). Cartoon anticipation curve: pull back, whip well past the walk's
-   * maximum arc, then ease home.
+   * The current action's pose as an additive angle on the punch arm's swing
+   * axis (+ = hand forward). One arm carries both gestures, so they can never
+   * play at once and never need blending.
    */
-  private punchOverlayAngle(): number {
+  private armOverlayAngle(): number {
     if (this.actionDuration <= 0) return 0;
     const t = this.actionElapsed / this.actionDuration;
-    if (t < 0.3) return -0.7 * (t / 0.3);
-    if (t < 0.55) return -0.7 + 2.6 * ((t - 0.3) / 0.25);
-    return 1.9 * (1 - (t - 0.55) / 0.45);
+    // Punch: cartoon anticipation — pull back, whip well past the walk's maximum
+    // arc, then ease home.
+    if (this.action === 'punch') {
+      if (t < 0.3) return -0.7 * (t / 0.3);
+      if (t < 0.55) return -0.7 + 2.6 * ((t - 0.3) / 0.25);
+      return 1.9 * (1 - (t - 0.55) / 0.45);
+    }
+    // Wave: raise the mitten high, flap it three times, put it down. The sine
+    // envelope does the raise AND the lower, so the arm never snaps back to the
+    // gait pose — and it scales the flap too, so the wiggle grows and fades with
+    // the raise instead of jittering an arm that is still on its way up.
+    if (this.action === 'wave') {
+      const envelope = Math.sin(Math.PI * t) ** 0.6;
+      return envelope * (2.05 + 0.42 * Math.sin(t * Math.PI * 6));
+    }
+    return 0;
+  }
+
+  /**
+   * Talk pose: a run of small nods on the head's pitch axis, enveloped so the
+   * first and last are gentler than the middle ones. Small on purpose — the head
+   * is most of the silhouette, so what reads as a nod on a body reads as a
+   * whole-character lurch here.
+   */
+  private talkNodAngle(): number {
+    if (this.actionDuration <= 0 || this.action !== 'talk') return 0;
+    const t = this.actionElapsed / this.actionDuration;
+    return Math.sin(Math.PI * t) * 0.17 * Math.sin(t * Math.PI * 5);
   }
 
   private track<T extends THREE.BufferGeometry>(geometry: T): T {
