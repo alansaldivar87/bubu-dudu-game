@@ -55,6 +55,10 @@ import { createSeededRandom } from '../utils/random';
 const CRITTER_STREAM_OFFSET = 15715;
 const BIRD_STREAM_OFFSET = 19919;
 
+/** Fraction of the §7.4 critter cap kept in fully rural ground. See `ruralScale`. */
+const RURAL_DENSITY_FLOOR = 0.4;
+const RURAL_PROBE_COUNT = 12;
+
 const ESPRESSO = '#332621';
 /** Fallback if a hand-picked wildlife colour ever drifts into a hero palette. */
 const SAFE_WILDLIFE = '#8fcbf0';
@@ -768,6 +772,34 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
     }
   }
 
+  /**
+   * How much of the §7.4 critter cap this spot is allowed to fill.
+   *
+   * Ground critters and butterflies are grass-only placements, so the cap behaves
+   * very differently either side of the city line. Out in the meadow every
+   * placement attempt succeeds and the full cap lands inside 30 gu — eighteen
+   * rabbits and forty butterflies, which reads as an infestation rather than
+   * countryside. In town most attempts hit pavement, so a verge or a park ends up
+   * with a handful, which is exactly right and was never the complaint.
+   *
+   * So the cap is scaled DOWN with grass coverage rather than cut globally: rural
+   * thins out, the few animals in town keep their numbers. Birds are untouched —
+   * they fly over both and are budgeted separately (`spawnFlocks`).
+   *
+   * Probes are fixed angles, not `spawnRng` draws, so this cannot drift a
+   * `--freeze` capture.
+   */
+  function ruralScale(centerX: number, centerZ: number): number {
+    let grassy = 0;
+    for (let i = 0; i < RURAL_PROBE_COUNT; i += 1) {
+      const angle = (i / RURAL_PROBE_COUNT) * Math.PI * 2;
+      const radius = SPAWN_INNER + ((i % 3) / 2) * (SPAWN_OUTER - SPAWN_INNER);
+      groundWeightsAt(centerX + Math.cos(angle) * radius, centerZ + Math.sin(angle) * radius, scratchWeights);
+      if (scratchWeights.grass >= 0.62) grassy += 1;
+    }
+    return 1 - (grassy / RURAL_PROBE_COUNT) * (1 - RURAL_DENSITY_FLOOR);
+  }
+
   function spawnCritter(critter: Critter, profile: CritterProfile, centerX: number, centerZ: number): void {
     const point: [number, number] = [0, 0];
     // Butterflies keep their own tighter band: they are the smallest thing in the
@@ -802,8 +834,22 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
 
   function spawnAll(centerX: number, centerZ: number): void {
     spawnFlocks(centerX, centerZ);
-    for (const butterfly of butterflies) spawnCritter(butterfly, CRITTER_PROFILES.butterfly, centerX, centerZ);
+
+    const rural = ruralScale(centerX, centerZ);
+    // Floors keep the countryside inhabited rather than sterile: a meadow should
+    // read as "a few animals live here", not "the animals left".
+    const butterflyLimit = Math.max(6, Math.round(butterflies.length * rural));
+    const groundLimit = Math.max(3, Math.round(groundCritters.length * rural));
+
+    for (let i = 0; i < butterflies.length; i += 1) {
+      if (i < butterflyLimit) spawnCritter(butterflies[i], CRITTER_PROFILES.butterfly, centerX, centerZ);
+      else butterflies[i].alive = false;
+    }
     for (let i = 0; i < groundCritters.length; i += 1) {
+      if (i >= groundLimit) {
+        groundCritters[i].alive = false;
+        continue;
+      }
       const kind = GROUND_KINDS[Math.floor(spawnRng() * GROUND_KINDS.length) % GROUND_KINDS.length];
       spawnCritter(groundCritters[i], CRITTER_PROFILES[kind], centerX, centerZ);
     }

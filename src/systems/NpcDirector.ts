@@ -49,6 +49,7 @@ import {
   applySeparation,
   avoidPoint,
   createSidewalkNav,
+  decelerate,
   faceVelocity,
   stepAlongPath,
 } from './Steering';
@@ -522,13 +523,25 @@ function buildChibiLod1(): ChibiGeometry {
 }
 
 // ---------------------------------------------------------------------------
+// Gait
+//
+// These three numbers are `ChibiRig.animate`'s, verbatim. NPCs and heroes walk the
+// same street, so they walk the same cycle: one footfall per STEP_LENGTH covered,
+// and a limb amplitude driven by speed / STRIDE_NORMALISER.
+// ---------------------------------------------------------------------------
+
+const STEP_LENGTH = 2;
+const STRIDE_NORMALISER = 12;
+const MAX_STRIDE = 2.1;
+
+// ---------------------------------------------------------------------------
 // Shader
 // ---------------------------------------------------------------------------
 
 const NPC_VERTEX_HEADER = /* glsl */ `
 attribute vec4 aPart;      // motion, side, colourSlot, collapseGroup
 attribute vec3 aPivot;
-attribute vec4 aAnim;      // gaitPhase, speed01, breathPhase, gaitScale
+attribute vec4 aAnim;      // gaitPhase, stride (speed/12), sin(breathPhase), cadenceScale
 attribute vec4 aColorPack;  // fur, accent, accessory, blush (packed sRGB bytes)
 attribute vec4 aEar;       // scaleX, scaleY, scaleZ, tiltRadians
 attribute vec4 aFlags;     // featureBits, muzzleScaleX, muzzleScaleZ, spare
@@ -588,27 +601,41 @@ void npcTransform( out vec3 outPos, out vec3 outNormal ) {
   vec3 p = position - aPivot;
   vec3 n = normal;
 
+  // Every constant below is ChibiRig.animate transcribed to GLSL. The NPCs and the
+  // heroes share a street, so they have to share a walk cycle; the old amplitudes
+  // here were ~3.5x the hero's and read as a goose-step next to Bubu.
   float phase = aAnim.x;
-  float stride = clamp( aAnim.y, 0.0, 1.4 ) * aAnim.w;
+  float stride = clamp( aAnim.y, 0.0, 2.1 );
+  float gait = min( stride, 1.0 );
   float breath = aAnim.z;
   float swing = sin( phase );
+  // Hero: min( speed / 60, 0.02 ), and stride is speed / 12.
+  float wobble = min( stride * 0.2, 0.02 );
 
   if ( motion > 1.5 && motion < 2.5 ) {
-    // Ear: the single strongest species cue, and a pure per-instance affine.
+    // Ear: the single strongest species cue, and a pure per-instance affine. The
+    // tilt is the SHAPE, not the animation — the hero flops its ears vertically
+    // (below), it does not swing them out from the skull.
     vec3 s = max( aEar.xyz, vec3( 1e-4 ) );
-    float tilt = aEar.w * side + sin( phase * 2.0 + 0.8 ) * 0.16 * stride * side;
+    float tilt = aEar.w * side;
     p *= s;
     n = normalize( n / s );
     p = npcRotZ( p, tilt );
     n = npcRotZ( n, tilt );
   } else if ( motion > 2.5 && motion < 3.5 ) {
-    float a = -swing * side * 0.55 * stride - 0.10;
+    // radians( 1.6 + stride * 24 ), plus the NPC arm's own resting droop.
+    float a = -swing * side * ( 0.0279 + stride * 0.4189 ) + breath * 0.05 - 0.10;
     p = npcRotX( p, a );
     n = npcRotX( n, a );
   } else if ( motion > 3.5 ) {
-    float a = swing * side * 0.62 * stride;
+    // radians( 0.8 + stride * 26 ).
+    float a = swing * side * ( 0.0140 + stride * 0.4538 );
     p = npcRotX( p, a );
     n = npcRotX( n, a );
+    // Swinging a leg about the hip lifts the foot at BOTH ends of the arc, so the
+    // planted foot would hover and skate. Drop the leg by exactly that arc height;
+    // the deliberate lift then only touches the forward foot.
+    p.y += max( 0.0, swing * side ) * stride * 0.05 - aPivot.y * ( 1.0 - cos( a ) );
   } else if ( collapse > 0.5 && collapse < 1.5 ) {
     vec3 s = vec3( max( aFlags.y, 1e-3 ), 1.0, max( aFlags.z, 1e-3 ) );
     p *= s;
@@ -618,23 +645,30 @@ void npcTransform( out vec3 outPos, out vec3 outNormal ) {
   p += aPivot;
 
   if ( motion > 0.5 && motion < 2.5 ) {
-    float tilt = swing * 0.05 * stride;
+    // Head chain (head + ears): radians( 1.1 ) of roll, and ONE bob per gait cycle
+    // — the doubled frequency here was a jitter the heroes never had.
+    float tilt = swing * gait * 0.0192;
     vec3 h = p - uHeadPivot;
     h = npcRotZ( h, tilt );
     n = npcRotZ( n, tilt );
     p = h + uHeadPivot;
-    p.y += sin( phase * 2.0 ) * 0.012 * stride;
+    p.y += swing * wobble;
+    // Ears trail the head bob, which is what sells the plush.
+    if ( motion > 1.5 ) p.y += sin( phase + 0.6 ) * wobble * 0.45;
   } else if ( motion < 0.5 ) {
-    float swell = 1.0 + breath * 0.018;
-    float sway = swing * 0.035 * stride;
+    float swell = 1.0 + breath * 0.016;
     vec3 t = p - uTorsoPivot;
     t *= vec3( swell, 1.0 + breath * 0.010, swell );
-    t = npcRotZ( t, sway );
-    n = npcRotZ( n, sway );
     p = t + uTorsoPivot;
   }
 
-  p.y += sin( phase * 2.0 + 1.2 ) * 0.014 * stride;
+  // Waddle. The hero rolls its ENTIRE group about the feet, so this is a final
+  // whole-body rotation and not the torso-only sway it replaces. The global
+  // vertical bounce that used to live here is gone: the heroes have no such term,
+  // and at 2x gait frequency it was the "hopping" half of the weird walk.
+  float roll = swing * min( stride, 1.6 ) * 0.0209;
+  p = npcRotZ( p, roll );
+  n = npcRotZ( n, roll );
 
   outPos = mix( aPivot, p, keep );
   outNormal = n;
@@ -1002,7 +1036,11 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
       npc.heading = rng() * Math.PI * 2;
       // A freeze-frame capture shows whatever pose the spawn left behind, so the
       // population starts mid-stride at speed rather than standing to attention.
+      // Velocity is seeded too, now that the motor accelerates rather than
+      // assigning speed — otherwise the whole town visibly ramps up on frame one.
       npc.speed = npc.spec.walkSpeed;
+      npc.velocityX = -Math.sin(npc.heading) * npc.speed;
+      npc.velocityZ = -Math.cos(npc.heading) * npc.speed;
       npc.activity = 'walk';
       agents.push(npc);
       brains.push(createSeededRandom((NPC_STREAM_OFFSET + i * 7919) >>> 0));
@@ -1079,9 +1117,9 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
 
     if (npc.activityTimer > 0) {
       npc.activityTimer -= delta;
-      npc.speed = 0;
-      npc.velocityX = 0;
-      npc.velocityZ = 0;
+      // Ease to a halt rather than assigning zero: `npc.speed` drives the legs, so
+      // a hard zero freezes them mid-stride the instant somebody stops to chat.
+      decelerate(npc, delta);
       if (npc.activityTimer > 0) return;
       assignDestination(npc, rng, hour);
     }
@@ -1116,10 +1154,15 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
 
     const anim = batch.anim.array as Float32Array;
     anim[slot * 4] = npc.gaitPhase;
-    anim[slot * 4 + 1] = reducedMotion
-      ? Math.min(1.4, npc.spec.walkSpeed / 1.8)
-      : Math.min(1.4, npc.speed / 1.8);
+    // `ChibiRig.animate`'s stride: speed / 12, capped at 2.1. The old normaliser
+    // (speed / 1.8) saturated at a walk and drove ~3.5x the hero's limb swing.
+    anim[slot * 4 + 1] = Math.min(
+      (reducedMotion ? npc.spec.walkSpeed : npc.speed) / STRIDE_NORMALISER,
+      MAX_STRIDE,
+    );
     anim[slot * 4 + 2] = Math.sin(npc.breathPhase);
+    // Cadence variation is applied to `gaitPhase` on the CPU; kept here so the
+    // attribute layout stays documented and stable for the outline pass.
     anim[slot * 4 + 3] = a.gait;
 
     const colors = batch.colors.array as Float32Array;
@@ -1205,27 +1248,48 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
       npc.tier = tier;
       tierCounts[tier] += 1;
 
-      // §7.3 brain rates: 60 / 10 / 2 / 0.5 Hz. Accumulated as debt so a T3 agent
-      // takes one honest half-second step rather than 30 tiny ones.
+      // §7.3's 60/10/2/0.5 Hz are DECISION rates, and this used to integrate motion
+      // at them too. That was the main reason the crowd walked wrong: a T1 agent —
+      // 12..40 gu, i.e. most of what is on screen — advanced its position ten times
+      // a second in 0.18 gu jumps while its legs cycled smoothly every frame, so
+      // the body slid and stuttered underneath a clean gait.
+      //
+      // Motion now runs every frame for anything renderable (tier <= 2) and the
+      // brain rides along, which is nearly free: `tickBrain` only re-plans on an
+      // event (path exhausted, activity timer expired) and routing is A*-cached, so
+      // a per-frame tick costs one locomotion substep, not a pathfind. T3 is
+      // off-screen and unrendered, so it keeps the cheap coarse step.
       if (delta > 0) {
-        npc.brainDebt += delta;
-        const interval = tier === 0 ? 0 : tier === 1 ? 0.1 : tier === 2 ? 0.5 : 2;
-        if (npc.brainDebt >= interval) {
-          const step = npc.brainDebt;
-          npc.brainDebt = 0;
-          tickBrain(i, step, ctx.elapsed, hour);
-          faceVelocity(npc, step);
+        if (tier <= 2) {
+          tickBrain(i, delta, ctx.elapsed, hour);
+          faceVelocity(npc, delta);
           npc.y = ground(npc.x, npc.z) + 0.06;
           if (tier <= 1) activeIndices.push(i);
+        } else {
+          npc.brainDebt += delta;
+          if (npc.brainDebt >= 2) {
+            const step = npc.brainDebt;
+            npc.brainDebt = 0;
+            tickBrain(i, step, ctx.elapsed, hour);
+            faceVelocity(npc, step);
+            npc.y = ground(npc.x, npc.z) + 0.06;
+          }
         }
       }
 
       if (delta > 0 && !reducedMotion) {
-        // Distance-locked cadence, floored so an idler keeps a slow pulse — the
-        // same rule `CharacterRig.animate` uses, so a townsperson and a hero
-        // never walk on visibly different clocks.
+        // Distance-locked cadence: one step per STEP_LENGTH of ground covered, with
+        // the same floor and ceiling `CharacterRig.animate` uses, so a townsperson
+        // and a hero never walk on visibly different clocks. `appearance.gait`
+        // (0.86..1.14) is the only deviation — it de-syncs the crowd so ninety
+        // people do not march in lockstep.
         npc.gaitPhase +=
-          delta * THREE.MathUtils.clamp((npc.speed / 2) * Math.PI * npc.appearance.gait, 2.2, 30);
+          delta *
+          THREE.MathUtils.clamp(
+            (npc.speed / STEP_LENGTH) * Math.PI * npc.appearance.gait,
+            3,
+            30,
+          );
         npc.breathPhase += delta * 2.3;
       }
 

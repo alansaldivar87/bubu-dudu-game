@@ -5,6 +5,8 @@ const MIN_PITCH = THREE.MathUtils.degToRad(6);
 const MAX_PITCH = THREE.MathUtils.degToRad(72);
 /** How far past the player the camera aims, so the road ahead stays framed. */
 const LOOK_AHEAD = 1.2;
+/** Impact-shake length. Short and quadratic-decayed — a thump, not an earthquake. */
+const SHAKE_DURATION = 0.28;
 
 /**
  * Third-person orbit camera. The follow offset is stored in polar form
@@ -21,6 +23,8 @@ export class CameraRig {
   private pitch = 0;
   /** Horizontal length of `offset`, cached for the look-ahead direction. */
   private horizontal = 1;
+  private shakeRemaining = 0;
+  private shakeAmplitude = 0;
 
   constructor(
     private readonly camera: THREE.PerspectiveCamera,
@@ -51,7 +55,19 @@ export class CameraRig {
     this.applyOffset();
   }
 
+  /**
+   * Impact screenshake: `strength` is the world-unit jitter amplitude. The
+   * caller gates on reduced motion; the rig just plays what it's told.
+   */
+  impulse(strength: number): void {
+    this.shakeRemaining = SHAKE_DURATION;
+    this.shakeAmplitude = Math.max(this.shakeAmplitude, strength);
+  }
+
   snapTo(target: THREE.Vector3): void {
+    // Snaps are for captures — a mid-shake camera would wobble the baseline.
+    this.shakeRemaining = 0;
+    this.shakeAmplitude = 0;
     this.desiredPosition.copy(target).add(this.offset);
     this.camera.position.copy(this.desiredPosition);
     this.lookTarget.copy(target).add(new THREE.Vector3(0, 0.4, 0));
@@ -71,6 +87,18 @@ export class CameraRig {
       target.z - this.offset.z * lead,
     );
     this.camera.lookAt(this.lookTarget);
+
+    // Impact shake, applied AFTER lookAt so it jitters the frame, not the aim.
+    // Deterministic (time-based sines, no rng); quadratic decay dies cleanly.
+    if (this.shakeRemaining > 0) {
+      this.shakeRemaining = Math.max(0, this.shakeRemaining - delta);
+      const decay = this.shakeRemaining / SHAKE_DURATION;
+      const amp = this.shakeAmplitude * decay * decay;
+      const t = (SHAKE_DURATION - this.shakeRemaining) * 43;
+      this.camera.position.x += Math.sin(t) * amp;
+      this.camera.position.y += Math.sin(t * 1.31 + 1.7) * amp * 0.6;
+      if (this.shakeRemaining === 0) this.shakeAmplitude = 0;
+    }
   }
 
   private applyOffset(): void {

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { createSeededRandom } from '../utils/random';
 import { AssetLibrary, GeometryBatch, ModelAsset } from './AssetLibrary';
+import type { HittableKind, HittablePlacement } from './HittableProps';
 import { clamp01, createFbm, smoothstep } from './noise';
 import {
   FIELDS,
@@ -174,6 +175,33 @@ type Layer = {
   colliderRadius?: (footprintRadius: number) => number;
 };
 
+/**
+ * Fraction of tree / deadwood slots diverted from the static chunk bake into
+ * the live punchable layer (`HittableProps`). InstancedMesh draws every
+ * instance every frame — no per-instance frustum culling — so these fractions
+ * are the knob that keeps the live layer inside the mobile triangle budget
+ * (~39k units of headroom at the time of writing).
+ */
+const LIVE_TREE_FRACTION = 0.15;
+const LIVE_DEADWOOD_FRACTION = 0.5;
+
+/**
+ * The live layer draws once per distinct model, so live slots collapse onto one
+ * canonical model per family. Chosen to preserve the slot's silhouette class:
+ * conifer stays a pine, autumn stays orange, everything else becomes the
+ * classic broadleaf; deadwood keeps mushroom / stump / log apart.
+ */
+function canonicalLiveModel(layerId: string, modelId: string): string {
+  if (layerId === 'trees') {
+    if ((TREE_CONIFER as readonly string[]).includes(modelId)) return 'tree_pineDefaultA';
+    if ((TREE_AUTUMN as readonly string[]).includes(modelId)) return 'tree_default_fall';
+    return 'tree_default';
+  }
+  if (modelId.startsWith('mushroom')) return 'mushroom_red';
+  if (modelId.startsWith('stump')) return 'stump_round';
+  return 'log';
+}
+
 const clusterNoise = createFbm(WORLD.seed + 4001, 3);
 const scrubNoise = createFbm(WORLD.seed + 5003, 3);
 const rockNoise = createFbm(WORLD.seed + 6007, 2);
@@ -312,15 +340,17 @@ const LAYERS: readonly Layer[] = [
   },
   {
     id: 'deadwood',
-    spacing: 19,
+    spacing: 14,
     seed: 149,
     size: { fit: 'scale', min: 2.4, max: 3.6 },
     tilt: 0.14,
     models: [...DEADWOOD],
     weight: (c) => {
       if (c.city > 0.05 || c.field > 0.2 || c.roadDistance < 8) return 0;
-      // Forest floor litter: only where the woodland is thick.
-      return smoothstep(0.6, 0.9, woodlandDensity(c.x, c.z)) * 0.55;
+      // Forest floor litter wherever woodland takes hold. (The old 0.6–0.9
+      // band never overlapped an accepted roll — the layer placed ZERO props
+      // world-wide, which also starved the live breakable pool.)
+      return smoothstep(0.42, 0.72, woodlandDensity(c.x, c.z)) * 0.6;
     },
   },
 ];
@@ -355,6 +385,8 @@ export type ScatterOutput = {
   colliders: ScatterCollider[];
   triangles: number;
   props: number;
+  /** Slots diverted to the live punchable layer instead of the chunk bake. */
+  hittables: HittablePlacement[];
 };
 
 type Chunk = { batch: GeometryBatch; centerX: number; centerZ: number };
@@ -395,6 +427,7 @@ export function buildScatter(library: AssetLibrary, density = 1): ScatterOutput 
   }
 
   const colliders: ScatterCollider[] = [];
+  const hittables: HittablePlacement[] = [];
   const matrix = new THREE.Matrix4();
   const quaternion = new THREE.Quaternion();
   const euler = new THREE.Euler();
@@ -483,25 +516,55 @@ export function buildScatter(library: AssetLibrary, density = 1): ScatterOutput 
         const asset = library.get('nature', modelId);
         if (!asset) continue;
 
+        // Some slots go live (punchable) instead of into the static bake. The
+        // selection reuses bits of scaleRoll rather than drawing a fresh roll —
+        // an extra random() here would re-layout the entire layer.
+        const liveRoll = (scaleRoll * 4096) % 1;
+        const liveFraction =
+          layer.id === 'trees'
+            ? LIVE_TREE_FRACTION
+            : layer.id === 'deadwood'
+              ? LIVE_DEADWOOD_FRACTION
+              : 0;
+        const liveAsset =
+          liveRoll < liveFraction
+            ? library.get('nature', canonicalLiveModel(layer.id, modelId))
+            : null;
+
+        // Size and sink against whichever asset actually gets placed, so live
+        // props stand exactly as tall as the baked prop they replaced would.
+        const chosen = liveAsset ?? asset;
         const target = layer.size.min + scaleRoll * (layer.size.max - layer.size.min);
-        const scale = layer.size.fit === 'height' ? scaleForHeight(asset, target) : target;
+        const scale = layer.size.fit === 'height' ? scaleForHeight(chosen, target) : target;
 
         // Sink slightly so props never float over a triangle's low corner. Tied
         // to the prop's own height so a flower is not buried by a tree's offset.
-        const y = heightAt(px, pz) - Math.min(0.12, asset.size.y * scale * 0.05);
-        placeAsset(
-          asset,
-          px,
-          pz,
-          y,
-          scale,
-          yawRoll * Math.PI * 2,
-          tiltRollX * layer.tilt,
-          tiltRollZ * layer.tilt,
-        );
+        const y = heightAt(px, pz) - Math.min(0.12, chosen.size.y * scale * 0.05);
+        const yaw = yawRoll * Math.PI * 2;
+        const tiltX = tiltRollX * layer.tilt;
+        const tiltZ = tiltRollZ * layer.tilt;
+
+        if (liveAsset) {
+          const kind: HittableKind = layer.id === 'trees' ? 'tree' : 'breakable';
+          hittables.push({
+            kind,
+            model: liveAsset.id,
+            x: px,
+            y,
+            z: pz,
+            scale,
+            yaw,
+            tiltX,
+            tiltZ,
+            height: liveAsset.size.y * scale,
+          });
+          props += 1;
+        } else {
+          placeAsset(asset, px, pz, y, scale, yaw, tiltX, tiltZ);
+        }
 
         if (layer.colliderRadius) {
-          const footprint = Math.max(asset.size.x, asset.size.z) * scale * 0.5;
+          const footprint = Math.max(chosen.size.x, chosen.size.z) * scale * 0.5;
           colliders.push({ x: px, z: pz, radius: layer.colliderRadius(footprint) });
         }
       }
@@ -531,7 +594,7 @@ export function buildScatter(library: AssetLibrary, density = 1): ScatterOutput 
     triangles += chunks[i].batch.triangles;
   }
 
-  return { group, meshes, colliders, triangles, props };
+  return { group, meshes, colliders, triangles, props, hittables };
 }
 
 /**

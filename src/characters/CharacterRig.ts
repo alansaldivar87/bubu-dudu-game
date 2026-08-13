@@ -1,6 +1,9 @@
 import * as THREE from 'three';
 import { createPlushieGeometry } from './plushieGeometry';
 
+/** Cosmetic one-shot overlays a rig can perform on top of its gait. */
+export type RigAction = 'punch';
+
 /**
  * The swappable character seam.
  *
@@ -13,6 +16,15 @@ export interface CharacterRig {
   readonly group: THREE.Group;
   /** Per-frame cosmetic animation. `speed` is the owner's current velocity length. */
   animate(delta: number, elapsed: number, speed: number): void;
+  /**
+   * Start a one-shot action overlay. Returns its duration in seconds, or 0 if
+   * an action is already playing (the caller treats 0 as "swing refused").
+   */
+  playAction(action: RigAction): number;
+  /** True while an action overlay is still playing — the cooldown gate. */
+  readonly actionActive: boolean;
+  /** Put an item in the character's hand (null clears). Rig owns the anchor. */
+  holdItem(item: THREE.Object3D | null): void;
   dispose(): void;
 }
 
@@ -63,6 +75,9 @@ type ChibiSpec = {
   /** Deterministic lump seed — a different silhouette per character. */
   seed: number;
 };
+
+/** One punch: windup (0–30%), whip forward (30–55%), settle back (55–100%). */
+const PUNCH_DURATION = 0.35;
 
 const OUTLINE = '#332621';
 /** Face marks share the outline's espresso — the stickers never use pure black. */
@@ -142,6 +157,13 @@ export class ChibiRig implements CharacterRig {
   private readonly arms: { pivot: THREE.Group; side: number; axis: THREE.Vector3 }[] = [];
   private readonly legs: { pivot: THREE.Group; side: number; baseY: number }[] = [];
   private gaitPhase: number;
+  /** The right (side === +1) arm — the one that throws punches. */
+  private punchArm!: { pivot: THREE.Group; side: number; axis: THREE.Vector3 };
+  /** Hand-tip anchor inside the punch arm's pivot; held items parent here. */
+  private readonly handAnchor = new THREE.Group();
+  private heldItem: THREE.Object3D | null = null;
+  private actionElapsed = 0;
+  private actionDuration = 0;
 
   constructor(spec: ChibiSpec) {
     // Quantized 3-step toon ramp: flat sticker bands instead of a continuous
@@ -219,11 +241,18 @@ export class ChibiRig implements CharacterRig {
       // hangs 42° out to the side — almost no moment arm. The axis perpendicular
       // to the arm WITHIN the xy plane gives the full arc, and sweeps the hand
       // cleanly fore/aft (+angle = forward) on both sides.
-      this.arms.push({
+      const armEntry = {
         pivot: shoulder,
         side,
         axis: new THREE.Vector3(-armAxis.y, armAxis.x, 0),
-      });
+      };
+      this.arms.push(armEntry);
+      if (side === 1) {
+        this.punchArm = armEntry;
+        // Anchor at the mitten tip: the full arm length out along the arm axis.
+        this.handAnchor.position.copy(armAxis).multiplyScalar(spec.arm.length);
+        shoulder.add(this.handAnchor);
+      }
 
       const arm = new THREE.Mesh(armGeometry, fur);
       arm.position.copy(armAxis).multiplyScalar(spec.arm.length / 2);
@@ -441,7 +470,36 @@ export class ChibiRig implements CharacterRig {
     this.group.scale.setScalar(spec.scale);
   }
 
+  playAction(action: RigAction): number {
+    if (this.actionDuration > 0) return 0;
+    if (action === 'punch') {
+      this.actionDuration = PUNCH_DURATION;
+      this.actionElapsed = 0;
+      return PUNCH_DURATION;
+    }
+    return 0;
+  }
+
+  get actionActive(): boolean {
+    return this.actionDuration > 0;
+  }
+
+  holdItem(item: THREE.Object3D | null): void {
+    if (this.heldItem) this.handAnchor.remove(this.heldItem);
+    this.heldItem = item;
+    if (item) this.handAnchor.add(item);
+  }
+
   animate(delta: number, elapsed: number, speed: number): void {
+    // One-shot action clock (punch). Runs on real delta so reduced motion
+    // (delta 0) freezes it mid-pose for stable captures.
+    if (this.actionDuration > 0) {
+      this.actionElapsed += delta;
+      if (this.actionElapsed >= this.actionDuration) {
+        this.actionDuration = 0;
+        this.actionElapsed = 0;
+      }
+    }
     // Gait runs off an INTEGRATED phase rather than `elapsed * frequency`, so
     // speeding up or stopping changes cadence without snapping the cycle to a
     // new phase — that snap is what makes procedural walks look mechanical.
@@ -472,10 +530,12 @@ export class ChibiRig implements CharacterRig {
     // Both keep a sliver of motion at rest so the idle pose never freezes.
     const armSwing = THREE.MathUtils.degToRad(1.6 + stride * 24);
     const legSwing = THREE.MathUtils.degToRad(0.8 + stride * 26);
+    const punchOverlay = this.punchOverlayAngle();
     for (const arm of this.arms) {
+      const overlay = arm === this.punchArm ? punchOverlay : 0;
       arm.pivot.quaternion.setFromAxisAngle(
         arm.axis,
-        -step * arm.side * armSwing + breath * 0.05,
+        -step * arm.side * armSwing + breath * 0.05 + overlay,
       );
     }
     for (const leg of this.legs) {
@@ -514,6 +574,19 @@ export class ChibiRig implements CharacterRig {
     for (const geometry of this.geometries) geometry.dispose();
     for (const material of this.materials) material.dispose();
     this.gradientMap.dispose();
+  }
+
+  /**
+   * Punch pose as an additive angle on the punch arm's swing axis (+ = hand
+   * forward). Cartoon anticipation curve: pull back, whip well past the walk's
+   * maximum arc, then ease home.
+   */
+  private punchOverlayAngle(): number {
+    if (this.actionDuration <= 0) return 0;
+    const t = this.actionElapsed / this.actionDuration;
+    if (t < 0.3) return -0.7 * (t / 0.3);
+    if (t < 0.55) return -0.7 + 2.6 * ((t - 0.3) / 0.25);
+    return 1.9 * (1 - (t - 0.55) / 0.45);
   }
 
   private track<T extends THREE.BufferGeometry>(geometry: T): T {

@@ -9,8 +9,10 @@ import {
 } from '../physics/ColliderWorld';
 import { createCritterSystem, type CritterSystem } from '../systems/CritterSystem';
 import { createNpcSystem, type NpcSystem } from '../systems/NpcDirector';
+import { ParticleFx } from '../systems/ParticleFx';
 import { createTrafficSystem, type TrafficSystem } from '../systems/TrafficSystem';
 import { AssetLibrary } from './AssetLibrary';
+import { HittableProps, type HittableKind, type PunchResult } from './HittableProps';
 import { COMMERCIAL_MODELS, SUBURBAN_MODELS, buildCity, type CityDiagnostics } from './CityDistrict';
 import { buildFarmsteads } from './FarmStructures';
 import { NATURE_MODELS, buildScatter } from './ScatterField';
@@ -19,6 +21,7 @@ import { Terrain } from './Terrain';
 import { WorldOutlines, markNoOutline } from './outline';
 import { buildRoadMesh, type RoadMeshOutput } from './RoadMesh';
 import { buildRoadNetwork, signalStateAt, type RoadNetwork, type SignalState } from './RoadNetwork';
+import { createRoadSurfaceSampler, type RoadSurfaceSample, type RoadSurfaceSampler } from './RoadSurface';
 import { buildRoadSigns, type RoadSignsOutput } from './RoadSigns';
 import { createTrafficControl, type TrafficControl } from './TrafficControl';
 import type { PlacedBuilding, VenueRegistry } from './VenueCatalogue';
@@ -70,6 +73,8 @@ export type WorldSubsystemStats = {
   outlines: ReturnType<WorldOutlines['diagnostics']>;
   npcs: ReturnType<NpcSystem['diagnostics']> | null;
   critters: ReturnType<CritterSystem['diagnostics']> | null;
+  hittables: ReturnType<HittableProps['diagnostics']> | null;
+  particles: ReturnType<ParticleFx['diagnostics']>;
   vehicles: ReturnType<TrafficSystem['diagnostics']> | null;
 };
 
@@ -95,6 +100,8 @@ export class World {
   readonly outlines: WorldOutlines;
   /** Road graph — the sidewalk network NPCs walk and the lattice the city sits on. */
   readonly roads: RoadNetwork;
+  /** Analytic paved-surface heights (kerbs, slabs, decks) layered over `heightAt`. */
+  readonly roadSurface: RoadSurfaceSampler;
   /**
    * §7.3 right-of-way seam for vehicles: "may I enter node N from edge E at t?".
    * Pure queries over `roads` — owns no state, safe to call from anywhere.
@@ -114,9 +121,19 @@ export class World {
   private cityDiagnostics: CityDiagnostics | null = null;
   private npcs: NpcSystem | null = null;
   private critters: CritterSystem | null = null;
-  private traffic: TrafficSystem | null = null;
+  /** Live punchable trees / breakables; null until the scatter lands. */
+  private hittables: HittableProps | null = null;
+  /** One pooled burst cloud shared by every hit effect in the world. */
+  private readonly particles: ParticleFx;
+  /**
+   * The vehicle fleet (§7.3). Named `fleet`, not `traffic` — `traffic` is the
+   * readonly TrafficControl right-of-way seam above, and the two collided when
+   * PRs #4 and #5 auto-merged.
+   */
+  private fleet: TrafficSystem | null = null;
 
   private readonly library: AssetLibrary;
+  private readonly surfaceScratch: RoadSurfaceSample = { delta: 0, kind: null };
   private readonly pendingColliders: Collider[] = [];
   private readonly stats: WorldStats = {
     props: 0,
@@ -161,21 +178,35 @@ export class World {
     scene.add(this.group);
 
     this.sky = new SkySystem(scene, renderer, loadingManager);
-    this.physics = createColliderWorld((x, z) => this.heightAt(x, z));
-    this.outlines = new WorldOutlines(
-      this.mobile ? { camera, enabled: true, range: 22, maxMeshes: 6, triangleBudget: 40000 } : { camera },
-    );
-    this.group.add(this.outlines.group);
 
     // Built before the kits are awaited so streets are in the very first frame.
     // Both are procedural and default `ground` to `worldMap.heightAt` — the same
     // sampler the terrain mesh is built from, so the ribbon lands parallel to the
     // ground rather than merely near it.
     this.roads = buildRoadNetwork();
+    // Analytic twin of the road mesh's height law, so kerbs, sidewalk slabs and
+    // intersection decks are WALKABLE ground, not scenery you sink through.
+    this.roadSurface = createRoadSurfaceSampler(this.roads);
     this.traffic = createTrafficControl(this.roads);
     this.centreNode = this.roads.nodes.findIndex(
       (node) => Math.abs(node.x - CITY.centerX) < 0.5 && Math.abs(node.z - CITY.centerZ) < 0.5,
     );
+    this.physics = createColliderWorld(
+      (x, z) => this.walkHeightAt(x, z),
+      (x, z) => {
+        const kind = this.roadSurface.sampleAt(x, z, this.surfaceScratch).kind;
+        return kind === 'asphalt' ? 'road' : kind === 'sidewalk' ? 'sidewalk' : 'terrain';
+      },
+    );
+    this.outlines = new WorldOutlines(
+      this.mobile ? { camera, enabled: true, range: 22, maxMeshes: 6, triangleBudget: 40000 } : { camera },
+    );
+    this.group.add(this.outlines.group);
+
+    this.particles = new ParticleFx(WORLD_SEED + 77);
+    this.group.add(this.particles.points);
+
+
     this.library = new AssetLibrary(loadingManager);
     this.ready = this.populate();
   }
@@ -183,6 +214,16 @@ export class World {
   /** Authoritative ground height — the same function the terrain mesh is built from. */
   heightAt(x: number, z: number): number {
     return heightAt(x, z);
+  }
+
+  /**
+   * Walkable ground height: terrain PLUS any paved surface (road deck, kerb,
+   * sidewalk slab) drawn over it. This is what feet stand on; `heightAt` is what
+   * the dirt is. Anything that walks — player, companion, NPCs, critters —
+   * samples this one.
+   */
+  walkHeightAt(x: number, z: number): number {
+    return heightAt(x, z) + this.roadSurface.deltaAt(x, z);
   }
 
   getStats(): Readonly<WorldStats> {
@@ -221,8 +262,32 @@ export class World {
       outlines: this.outlines.diagnostics(),
       npcs: this.npcs ? this.npcs.diagnostics() : null,
       critters: this.critters ? this.critters.diagnostics() : null,
-      vehicles: this.traffic ? this.traffic.diagnostics() : null,
+      hittables: this.hittables ? this.hittables.diagnostics() : null,
+      particles: this.particles.diagnostics(),
+      vehicles: this.fleet ? this.fleet.diagnostics() : null,
     };
+  }
+
+  /**
+   * Resolve a punch swing against the live props. Direction is the puncher's
+   * facing; only props in that half-plane within `radius` of (x, z) react.
+   */
+  punchAt(
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    radius: number,
+    strength: number,
+  ): PunchResult {
+    if (!this.hittables) return { hits: 0, trees: 0, broken: 0 };
+    return this.hittables.punch(x, z, dirX, dirZ, radius, strength);
+  }
+
+  /** Nearest live unbroken hittable of `kind` — test-hook seam (probes can't
+   *  know scattered live-slot positions a priori). Null until populate(). */
+  nearestHittable(x: number, z: number, kind: HittableKind): { x: number; z: number } | null {
+    return this.hittables?.nearest(x, z, kind) ?? null;
   }
 
   /** Live NPC agents, for interaction passes. Empty until the world is ready. */
@@ -260,6 +325,8 @@ export class World {
     // same elapsed value reproduces the same lens states exactly.
     this.signalElapsed = ctx.elapsed;
     this.roadSigns?.update(ctx.elapsed);
+    this.hittables?.update(dt);
+    this.particles.update(dt);
   }
 
   /**
@@ -276,7 +343,7 @@ export class World {
     this.interiors?.update(ctx.playerX, ctx.playerZ);
     this.npcs?.update(ctx);
     this.critters?.update(ctx);
-    this.traffic?.update(ctx);
+    this.fleet?.update(ctx);
 
     // The world streams ~5k props in over several seconds, so one scan at startup
     // adopts almost nothing. `register` is idempotent and skips meshes it already
@@ -302,7 +369,9 @@ export class World {
     this.pendingColliders.length = 0;
     this.npcs?.dispose();
     this.critters?.dispose();
-    this.traffic?.dispose();
+    this.hittables?.dispose();
+    this.particles.dispose();
+    this.fleet?.dispose();
     this.interiors?.dispose();
     this.outlines.dispose();
     this.terrain.dispose();
@@ -336,6 +405,16 @@ export class World {
     this.stats.props = scatter.props;
     this.stats.propTriangles = scatter.triangles;
     this.stats.chunks = scatter.meshes.length;
+
+    // The live (punchable) slice of the scatter. Its colliders were already
+    // pushed by buildScatter alongside the baked ones.
+    if (scatter.hittables.length > 0) {
+      this.hittables = new HittableProps(this.library, scatter.hittables, this.particles);
+      this.adopt(this.hittables.group, []);
+      // The outline pass can't hull an InstancedMesh per instance — one hull
+      // would ink all of them at the first instance's transform.
+      markNoOutline(this.hittables.group);
+    }
     await nextFrame();
     if (this.disposed) return;
 
@@ -371,7 +450,9 @@ export class World {
   }
 
   private populateInhabitants(): void {
-    const ground = (x: number, z: number): number => this.heightAt(x, z);
+    // Walk height, not bare terrain: NPCs spend their lives on sidewalk slabs
+    // 0.18 above the dirt, and critters cross the odd path.
+    const ground = (x: number, z: number): number => this.walkHeightAt(x, z);
     this.npcs = createNpcSystem({
       scene: this.group,
       roads: this.roads,
@@ -388,7 +469,7 @@ export class World {
     // The fleet reads the SAME live agent array the NPC director simulates, so a
     // pedestrian stepping onto a crosswalk is seen by cars on the same frame.
     const npcs = this.npcs;
-    this.traffic = createTrafficSystem({
+    this.fleet = createTrafficSystem({
       scene: this.group,
       roads: this.roads,
       ground,
@@ -405,7 +486,7 @@ export class World {
     // toon look already reads without ink at toy-car scale.
     markNoOutline(this.npcs.group);
     markNoOutline(this.critters.group);
-    markNoOutline(this.traffic.group);
+    markNoOutline(this.fleet.group);
   }
 
   /**
@@ -414,10 +495,10 @@ export class World {
    * never silently no-op (CLAUDE.md).
    */
   stageTrafficDemo(x: number, z: number): { x: number; z: number } {
-    if (!this.traffic) {
+    if (!this.fleet) {
       throw new Error("Test state 'traffic-demo' needs the fleet; await world.ready before setState");
     }
-    return this.traffic.stageDemo(x, z);
+    return this.fleet.stageDemo(x, z);
   }
 
   private adopt(group: THREE.Object3D, colliders: readonly Collider[]): void {
