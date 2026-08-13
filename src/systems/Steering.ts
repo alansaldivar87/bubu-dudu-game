@@ -18,6 +18,7 @@
 
 import type { RoadNetwork, SidewalkGraph } from '../world/RoadNetwork';
 import type { Npc } from '../entities/Npc';
+import { NPC_MOTOR } from '../physics/CharacterController';
 
 export type Rng = () => number;
 export interface Vec2 {
@@ -33,6 +34,19 @@ const TURN_RATE = 7.5;
 const SEPARATION_GAIN = 2.6;
 /** Probe phase guaranteed to be inside the red interval (§2.6: walk = first 8 s of 19). */
 const RED_PHASE_PROBE = 0.9;
+/**
+ * Locomotion substep, in seconds.
+ *
+ * The brain hands us its own tier interval (§7.3) — up to 2 s for a T3 agent. Two
+ * things break if we integrate that in one go: acceleration over a 2 s step is not
+ * the curve the player gets at 1/120 s, and a 0.9 gu position update is a teleport
+ * rather than a walk. Slicing the step means an agent's trajectory has the same
+ * SHAPE at every tier, so promoting it from T2 to T0 as the camera nears does not
+ * change how it moves — it only changes how often it decides.
+ */
+const LOCOMOTION_DT = 1 / 30;
+/** Backstop for a pathological delta (tab restored after a minute in the background). */
+const MAX_LOCOMOTION_SUBSTEPS = 96;
 
 // ---------------------------------------------------------------------------
 // Nav
@@ -188,14 +202,120 @@ export interface StepResult {
   readonly waiting: boolean;
 }
 
+/** Move `current` toward `target` by at most `maxDelta`. Same law as `CharacterController`. */
+function approach(current: number, target: number, maxDelta: number): number {
+  const delta = target - current;
+  if (delta > maxDelta) return current + maxDelta;
+  if (delta < -maxDelta) return current - maxDelta;
+  return target;
+}
+
+/**
+ * Come to a stop on the motor's own decel curve.
+ *
+ * Assigning `speed = 0` is what made a townsperson stop like a paused video: the
+ * legs are driven by `npc.speed`, so a hard zero snaps mid-stride. At 34 gu/s^2
+ * from walking pace the whole stop costs ~5 cm of drift and two frames of easing
+ * limbs — which is exactly what the player does.
+ */
+export function decelerate(npc: Npc, delta: number): void {
+  if (delta <= 0) return;
+  // Substepped for the same reason `stepAlongPath` is, and for one more: this is
+  // also called with a whole T3 brain interval. Integrating 2 s at the entry
+  // velocity would slide a standing agent several gu across the pavement.
+  let remaining = Math.min(delta, LOCOMOTION_DT * MAX_LOCOMOTION_SUBSTEPS);
+  while (remaining > 1e-5) {
+    const dt = Math.min(remaining, LOCOMOTION_DT);
+    remaining -= dt;
+    const step = NPC_MOTOR.groundDecel * dt;
+    npc.velocityX = approach(npc.velocityX, 0, step);
+    npc.velocityZ = approach(npc.velocityZ, 0, step);
+    npc.x += npc.velocityX * dt;
+    npc.z += npc.velocityZ * dt;
+    // Stopped is stopped; the remaining interval costs nothing.
+    if (npc.velocityX === 0 && npc.velocityZ === 0) break;
+  }
+  npc.speed = Math.hypot(npc.velocityX, npc.velocityZ);
+}
+
+/** One locomotion substep: consume reached nodes, accelerate toward the next, integrate. */
+function locomote(
+  npc: Npc,
+  nav: SidewalkNav,
+  dt: number,
+  elapsed: number,
+  speedScale: number,
+): StepResult {
+  // Consume every node already inside the arrival radius before moving. This is
+  // pure lookahead and costs no time, so a corner built from three close nodes is
+  // taken as one arc instead of three stutters.
+  let guard = 0;
+  while (npc.hasPath && guard < 32) {
+    guard += 1;
+    resolveTarget(nav, npc, scratchTarget);
+    const dx = scratchTarget.x - npc.x;
+    const dz = scratchTarget.z - npc.z;
+    if (dx * dx + dz * dz >= ARRIVE_RADIUS * ARRIVE_RADIUS) break;
+
+    npc.pathIndex += 1;
+    if (!npc.hasPath) break;
+    // Kerb check happens on ARRIVAL at the node before a crossing, which is
+    // exactly where a pedestrian stops. Checking mid-step would leave them
+    // frozen in the middle of the carriageway.
+    const from = npc.path[npc.pathIndex - 1];
+    const to = npc.path[npc.pathIndex];
+    npc.crossing = nav.isCrossing(from, to);
+    if (!npc.crossing) continue;
+    const wait = nav.crossingDelay(from, to, elapsed);
+    if (wait > 0) {
+      npc.crossingWait = wait;
+      decelerate(npc, dt);
+      return { active: true, waiting: true };
+    }
+  }
+
+  if (!npc.hasPath) {
+    decelerate(npc, dt);
+    return { active: false, waiting: false };
+  }
+
+  resolveTarget(nav, npc, scratchTarget);
+  const dx = scratchTarget.x - npc.x;
+  const dz = scratchTarget.z - npc.z;
+  const distance = Math.hypot(dx, dz);
+  const inverse = distance > 1e-4 ? 1 / distance : 0;
+  const cruise = npc.spec.walkSpeed * speedScale;
+
+  // Velocity chases the desired heading*speed instead of being assigned it, so a
+  // townsperson leans into a turn and ramps up from a standstill exactly like the
+  // player motor. Accel when there is somewhere to be, decel when there is not.
+  const rate = cruise > 1e-4 ? NPC_MOTOR.groundAccel : NPC_MOTOR.groundDecel;
+  const step = rate * dt;
+  npc.velocityX = approach(npc.velocityX, dx * inverse * cruise, step);
+  npc.velocityZ = approach(npc.velocityZ, dz * inverse * cruise, step);
+
+  let travelX = npc.velocityX * dt;
+  let travelZ = npc.velocityZ * dt;
+  const travel = Math.hypot(travelX, travelZ);
+  if (travel > distance && travel > 1e-6) {
+    // Never step past the node being steered at, or the agent corkscrews around it.
+    const clamp = distance / travel;
+    travelX *= clamp;
+    travelZ *= clamp;
+  }
+  npc.x += travelX;
+  npc.z += travelZ;
+  npc.speed = Math.hypot(npc.velocityX, npc.velocityZ);
+  return { active: true, waiting: false };
+}
+
 /**
  * Advance one NPC along its path for `delta` seconds.
  *
- * `delta` is the NPC's own brain interval, not the frame delta — a T2 agent
- * thinks at 2 Hz and moves half a second at a time. Everything here is therefore
- * written to be correct at large steps: no per-frame easing, no assumption that
- * `delta` is small enough to miss a node (the arrival test is a distance test, and
- * the position is clamped to the target when the step would overshoot it).
+ * `delta` is whatever the director hands over — a frame for a near agent, a whole
+ * brain interval for a far one. Either way it is sliced into `LOCOMOTION_DT`
+ * substeps, so the motion law is identical at every tier and matches the player's
+ * accelerate/decelerate feel rather than snapping between 0 and full speed.
  */
 export function stepAlongPath(
   npc: Npc,
@@ -206,70 +326,28 @@ export function stepAlongPath(
 ): StepResult {
   if (delta <= 0) return { active: npc.hasPath, waiting: npc.crossingWait > 0 };
 
-  if (npc.crossingWait > 0) {
-    npc.crossingWait -= delta;
-    npc.speed = 0;
-    npc.velocityX = 0;
-    npc.velocityZ = 0;
-    if (npc.crossingWait > 0) return { active: true, waiting: true };
-  }
-
-  if (!npc.hasPath) {
-    npc.speed = 0;
-    npc.velocityX = 0;
-    npc.velocityZ = 0;
-    return { active: false, waiting: false };
-  }
-
   let remaining = delta;
-  let guard = 0;
-  while (remaining > 1e-4 && npc.hasPath && guard < 32) {
-    guard += 1;
-    resolveTarget(nav, npc, scratchTarget);
-    const dx = scratchTarget.x - npc.x;
-    const dz = scratchTarget.z - npc.z;
-    const distance = Math.hypot(dx, dz);
+  let substeps = 0;
+  let result: StepResult = { active: npc.hasPath, waiting: npc.crossingWait > 0 };
 
-    if (distance < ARRIVE_RADIUS) {
-      npc.pathIndex += 1;
-      if (!npc.hasPath) break;
-      // Kerb check happens on ARRIVAL at the node before a crossing, which is
-      // exactly where a pedestrian stops. Checking mid-step would leave them
-      // frozen in the middle of the carriageway.
-      const from = npc.path[npc.pathIndex - 1];
-      const to = npc.path[npc.pathIndex];
-      npc.crossing = nav.isCrossing(from, to);
-      if (npc.crossing) {
-        const wait = nav.crossingDelay(from, to, elapsed);
-        if (wait > 0) {
-          npc.crossingWait = wait;
-          npc.speed = 0;
-          npc.velocityX = 0;
-          npc.velocityZ = 0;
-          return { active: true, waiting: true };
-        }
-      }
+  while (remaining > 1e-5 && substeps < MAX_LOCOMOTION_SUBSTEPS) {
+    const dt = Math.min(remaining, LOCOMOTION_DT);
+    remaining -= dt;
+    substeps += 1;
+
+    if (npc.crossingWait > 0) {
+      npc.crossingWait -= dt;
+      decelerate(npc, dt);
+      result = { active: true, waiting: npc.crossingWait > 0 };
       continue;
     }
-
-    const speed = npc.spec.walkSpeed * speedScale;
-    const travel = Math.min(speed * remaining, distance);
-    const inverse = 1 / distance;
-    npc.x += dx * inverse * travel;
-    npc.z += dz * inverse * travel;
-    npc.velocityX = dx * inverse * speed;
-    npc.velocityZ = dz * inverse * speed;
-    npc.speed = speed;
-    remaining -= travel / Math.max(speed, 1e-3);
+    result = locomote(npc, nav, dt, elapsed, speedScale);
+    // Path exhausted: hand control back so the director can pick a new goal this
+    // tick rather than burning the rest of the step standing still.
+    if (!result.active) break;
   }
 
-  if (!npc.hasPath) {
-    npc.speed = 0;
-    npc.velocityX = 0;
-    npc.velocityZ = 0;
-    return { active: false, waiting: false };
-  }
-  return { active: true, waiting: false };
+  return result;
 }
 
 /** Ease the visual heading toward the velocity. Modelled facing -Z, like the rigs. */
