@@ -17,7 +17,7 @@ import { createSeededRandom } from '../utils/random';
 import type { VenueKind } from '../world/VenueCatalogue';
 import { World } from '../world/World';
 import { streetAt } from '../world/streetNames';
-import { CITY, WORLD } from '../world/worldMap';
+import { CITY, WORLD, surfaceAt } from '../world/worldMap';
 
 /** The whole heightfield is walkable; only the terrain edge is out of bounds. */
 const ARENA: ArenaBounds = {
@@ -650,6 +650,17 @@ export class Game {
       setNpcCount: (count: number) => {
         this.world.setNpcRenderBudget(count);
       },
+      // Whole population, not the render budget: an NPC stranded in a traffic
+      // lane is stranded whether or not it survived the LOD cull this frame.
+      npcCensus: () =>
+        this.world.agents.map((npc) => ({
+          x: npc.x,
+          z: npc.z,
+          activity: npc.activity,
+          speed: npc.speed,
+          crossing: npc.crossing,
+          surface: surfaceAt(npc.x, npc.z) ?? 'offroad',
+        })),
       setPausedForScreenshot: (paused: boolean) => {
         this.pausedForScreenshot = paused;
       },

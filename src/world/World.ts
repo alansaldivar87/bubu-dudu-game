@@ -9,6 +9,7 @@ import {
 } from '../physics/ColliderWorld';
 import { createCritterSystem, type CritterSystem } from '../systems/CritterSystem';
 import { createNpcSystem, type NpcSystem } from '../systems/NpcDirector';
+import type { Npc } from '../entities/Npc';
 import { ParticleFx } from '../systems/ParticleFx';
 import { createTrafficSystem, type TrafficSystem } from '../systems/TrafficSystem';
 import { AssetLibrary } from './AssetLibrary';
@@ -291,7 +292,7 @@ export class World {
   }
 
   /** Live NPC agents, for interaction passes. Empty until the world is ready. */
-  get agents(): readonly unknown[] {
+  get agents(): readonly Npc[] {
     return this.npcs ? this.npcs.agents : [];
   }
 

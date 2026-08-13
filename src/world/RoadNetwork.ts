@@ -207,7 +207,17 @@ export interface IntersectionLeg {
   readonly t: number;
   /** Unit direction the carriageway leaves the node in. */
   readonly direction: Vec2;
-  /** Left-hand normal of `direction` (`(-d.z, d.x)`). */
+  /**
+   * `(-d.z, d.x)`. In this Y-up right-handed frame that is the RIGHT of
+   * `direction` (check: direction (1,0) = east gives (0,1) = +z = south, and
+   * south is on your right facing east). It was long documented as the
+   * "left-hand normal", which is what put every signal mast on the wrong kerb.
+   *
+   * `direction` LEAVES the node, so a driver approaching has travel direction
+   * `-direction` and their right is `-normal`. Near-side devices (stop signs)
+   * therefore use `-normal`; far-side devices (signal masts, which serve the
+   * driver travelling `+direction`) use `+normal`.
+   */
   readonly normal: Vec2;
   readonly halfWidth: number;
   readonly sidewalkWidth: number;
@@ -1211,6 +1221,110 @@ export function streetDistanceAt(x: number, z: number): number {
 }
 
 /**
+ * Narrowest sidewalk that may give up its kerbside strip to planting. A street's
+ * 3.60 band is all through-zone once a chibi and a pram pass each other, so it
+ * gets nothing; an arterial's 5.00 can spare PLANTING_STRIP_WIDTH and still walk
+ * two abreast.
+ */
+const PLANTING_STRIP_MIN = 4.5;
+const PLANTING_STRIP_WIDTH = 1.5;
+
+/** The band covering `lateral` (distance from the centre line), or null past the RoW. */
+function bandAt(
+  profile: RoadProfile,
+  lateral: number,
+): { kind: BandKind; inner: number; outer: number } | null {
+  const bands = profile.bands;
+  const n = bands.length;
+  let inner = 0;
+  let first = n / 2;
+  // Profiles are symmetric about the centre line, so only the outward half is
+  // walked. An odd count means a band straddles the centre (arterial's median):
+  // it contributes half its width before the walk proper starts.
+  if (n % 2 === 1) {
+    const mid = (n - 1) / 2;
+    inner = bands[mid].width / 2;
+    if (lateral <= inner) return { kind: bands[mid].kind, inner: 0, outer: inner };
+    first = mid + 1;
+  }
+  for (let i = first; i < n; i += 1) {
+    const outer = inner + bands[i].width;
+    if (lateral <= outer) return { kind: bands[i].kind, inner, outer };
+    inner = outer;
+  }
+  return null;
+}
+
+/** The nearest road to (x, z), and how far off its centre line the point sits. */
+function nearestRoad(x: number, z: number): { cls: RoadClass; lateral: number } {
+  const roads = graph();
+  let lateral = nearestDistance(x, z, roads.highwaySegments);
+  let cls: RoadClass = 'highway';
+  // Streets only exist inside the city mask, so outside it the highway network is
+  // the whole answer and the second nearest-distance sweep is skipped.
+  if (cityMaskAt(x, z) >= 0.02) {
+    const street = nearestDistance(x, z, roads.streetSegments);
+    if (street < lateral) {
+      lateral = street;
+      cls = 'street';
+    }
+  }
+  return { cls, lateral };
+}
+
+/**
+ * Which part of the street cross-section covers (x, z), or null past the right
+ * of way (open ground, lots, parks).
+ *
+ * This is the one honest answer to "what am I standing on". Every caller that
+ * used to compare a distance-to-centre-line against a hand-tuned scalar was
+ * really asking this, and could only ever be right for one profile at a time.
+ */
+export function surfaceAt(x: number, z: number): BandKind | null {
+  const { cls, lateral } = nearestRoad(x, z);
+  return bandAt(PROFILES[cls], lateral)?.kind ?? null;
+}
+
+/**
+ * Is (x, z) on a surface a pedestrian belongs on when standing still?
+ *
+ * Sidewalks and verges yes; open ground past the right of way yes. Travel lanes,
+ * parking, shoulders, medians, gutters and the curb face itself, no — those are
+ * where a townsperson gets run over, or looks like they are about to be.
+ *
+ * A CROSSING is not exempt and is not meant to be: a crossing is a place to walk
+ * across, never a place to stop, so the carriageway reads as off-limits here even
+ * where it is painted with zebra stripes.
+ */
+export function pedestrianSafeAt(x: number, z: number): boolean {
+  const kind = surfaceAt(x, z);
+  return kind === null || kind === 'sidewalk' || kind === 'verge';
+}
+
+/**
+ * May vegetation stand at (x, z)?
+ *
+ * Scatter used to gate on a scalar distance-to-centre-line, which cannot be
+ * correct for more than one profile at once: 9.0 clears a street's sidewalk
+ * (which ends at exactly 9.0) but sits inside an arterial's, and the 4.5 the
+ * ground cover used was on the carriageway of both. Hence a band lookup.
+ *
+ * A plant may stand past the right of way, on a grass verge (that is what a
+ * verge is FOR), or in the kerbside strip of a sidewalk wide enough to carry
+ * one. Never on travel, parking, shoulder, median, gutter or curb, and never in
+ * a narrow sidewalk, which is through-zone end to end.
+ */
+export function plantableAt(x: number, z: number): boolean {
+  const { cls, lateral } = nearestRoad(x, z);
+  const band = bandAt(PROFILES[cls], lateral);
+  if (!band) return true;
+  if (band.kind === 'verge') return true;
+  if (band.kind !== 'sidewalk') return false;
+  if (band.outer - band.inner < PLANTING_STRIP_MIN) return false;
+  return lateral <= band.inner + PLANTING_STRIP_WIDTH;
+}
+
+/**
  * The painted half-width the analytic mask uses. Both classes now agree with
  * `profile(cls).carriageway / 2` = 5.40 (`CITY.streetHalfWidth` moved to 5.40 with
  * landing R), so the splat, the graph and the ribbon are the same width.
@@ -1256,7 +1370,11 @@ function sampleEdge(edge: number, t: number, out: Vec2): { tangentX: number; tan
 
 function offsetPoint(edge: number, t: number, lateral: number, out: Vec2): void {
   const tangent = sampleEdge(edge, t, out);
-  // Right-hand normal: +lateral is to the right of the direction of travel.
+  // `(t.z, -t.x)` is the LEFT of the t-increasing direction (check: eastbound
+  // tangent (1,0) offsets to -z = north, which is your left facing east), so
+  // +lateral goes LEFT. This was documented backwards as a right-hand normal;
+  // TrafficSystem already compensates with a negated lateral for right-hand
+  // traffic (see the handedness note where lanes are built).
   out.x += tangent.tangentZ * lateral;
   out.z += -tangent.tangentX * lateral;
 }

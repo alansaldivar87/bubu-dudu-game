@@ -11,6 +11,7 @@ import {
   fieldMaskAt,
   fieldPlotAt,
   heightAt,
+  plantableAt,
   roadDistanceAt,
   slopeAt,
 } from './worldMap';
@@ -504,6 +505,13 @@ export function buildScatter(library: AssetLibrary, density = 1): ScatterOutput 
           field: fieldMaskAt(px, pz),
           roadDistance: roadDistanceAt(px, pz),
         };
+        // Hard paving gate, applied centrally rather than per layer: a layer's
+        // `roadDistance` threshold is an AESTHETIC spacing preference, and no
+        // single scalar can express "off the pavement" for every profile at
+        // once, which is how bushes ended up planted in the sidewalk. Placed
+        // after every roll is drawn, so rejecting here cannot re-phase the
+        // sequence and shift the rest of the layer.
+        if (!plantableAt(px, pz)) continue;
         if (roll > layer.weight(context)) continue;
 
         // `pick` draws more than once; hand it the two rolls already reserved

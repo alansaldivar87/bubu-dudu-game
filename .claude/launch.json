@@ -23,6 +23,20 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev"],
       "port": 5188
+    },
+    {
+      // Worktree server on a side port. Use when 5188 is occupied by a server
+      // for a DIFFERENT checkout (e.g. the main clone, while you are working in
+      // .claude/worktrees/*) -- attaching there would verify the wrong code.
+      //
+      // `--port` on the CLI overrides vite.config.ts's 5188; strictPort stays on,
+      // so this still fails loudly rather than drifting to a random port. Pass
+      // the matching --url to the canvas inspector:
+      //   npm run inspect:canvas -- --url http://127.0.0.1:5189
+      "name": "bubu-dudu-worktree",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev", "--", "--port", "5189"],
+      "port": 5189
     }
   ]
 }
