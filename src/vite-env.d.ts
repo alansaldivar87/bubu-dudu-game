@@ -96,6 +96,24 @@ interface ThreeGameTestHooks {
   teleport(x: number, z: number): void;
   /** Cap the townsfolk instanced batch. Simulation is unaffected. */
   setNpcCount(count: number): void;
+  /**
+   * Where every simulated townsperson is standing and what they are doing.
+   *
+   * Covers the WHOLE population, not the render budget, because the bug this
+   * exists to police -- somebody idling in a live traffic lane -- is a
+   * simulation fact and stays true whether or not that agent is drawn this
+   * frame. `surface` is the road band under their feet from
+   * `surfaceAt`, so a probe can assert "no stationary NPC on a carriageway"
+   * without re-deriving the road cross-section.
+   */
+  npcCensus(): {
+    x: number;
+    z: number;
+    activity: string;
+    speed: number;
+    crossing: boolean;
+    surface: string;
+  }[];
   /** Freeze the simulation while continuing to render the current frame. */
   setPausedForScreenshot(paused: boolean): void;
   /** Freeze ambient/idle animation time so screenshots are stable. */

@@ -142,6 +142,22 @@ const OFFSET_BIN = 0.5;
 const OFFSET_HYDRANT = 0.35;
 
 /**
+ * PLACEMENT clearance radii — deliberately NOT the `RoadCollider` radii pushed
+ * alongside them. Those are physics: growing them would grow the invisible walls
+ * the player bumps into. These only decide whether a §3 furniture station may be
+ * built, and they cover the parts of a sign that overhang its post.
+ *
+ * A post carrying crossed street-name blades sweeps BLADE_LENGTH / 2 = 0.80 out
+ * from its centre at head height, which is why a lamp could stand "next to" a
+ * stop sign on the ground and still spear its blades.
+ */
+const CLEAR_SIGNAL = 1.1;
+const CLEAR_STOP = 0.9;
+const CLEAR_BLADED = BLADE_LENGTH / 2 + 0.9;
+/** Kerb-tangent nudges tried, in order, before a station gives up. */
+const NUDGE_ALONG = [0, 1.6, -1.6, 3.2, -3.2];
+
+/**
  * Chunking: a 120-unit cell has an 85-unit half-diagonal, which is the largest
  * cell that still clears `WorldOutlines`' 90-unit `maxSourceRadius` once the
  * 6-unit prop height is folded in. Bigger cells would silently lose the ink.
@@ -381,6 +397,23 @@ export function buildRoadSigns(
   const glow = new PropBatch();
   const lenses: LensRecord[] = [];
   const colliders: RoadCollider[] = [];
+  /**
+   * Placement-only occupancy (see the CLEAR_* notes). Signs and masts are built
+   * before the §3 furniture cadence, so furniture yields to them and never the
+   * other way round — the legally-legible street devices own their corner.
+   */
+  const reserved: RoadCollider[] = [];
+
+  /** True when a prop of `radius` at (x, z) touches nothing already reserved. */
+  const isClear = (x: number, z: number, radius: number): boolean => {
+    for (const other of reserved) {
+      const dx = x - other.x;
+      const dz = z - other.z;
+      const reach = radius + other.radius;
+      if (dx * dx + dz * dz < reach * reach) return false;
+    }
+    return true;
+  };
 
   const chunkFor = (x: number, z: number): PropBatch => {
     const key = `${Math.floor(x / CHUNK_SIZE)}:${Math.floor(z / CHUNK_SIZE)}`;
@@ -448,11 +481,21 @@ export function buildRoadSigns(
       const axis: 0 | 1 = Math.abs(facing.x) >= Math.abs(facing.z) ? 0 : 1;
 
       if (intersection.control === 'signal') {
-        // The mast stands on the -normal corner (driver's right, same side as
-        // stop signs below) so its arm reaches back across this leg's own
-        // carriageway: 5.40 + 0.60 setback minus 6.40 of reach leaves the head
-        // 0.40 past the centre line, over the approach lanes.
-        const base = cornerPoint(intersection, leg, -(leg.halfWidth + SIGNAL_SETBACK), 0.4);
+        // A mast is a FAR-SIDE device: its lenses face local -Z, so the driver it
+        // serves is the one travelling +direction, reading it from across the
+        // junction — NOT the driver on the leg it physically stands on.
+        //
+        // That driver's right is +normal, so the base belongs on the +normal
+        // corner. It used to sit at -normal, which is the served driver's LEFT;
+        // worse, the arm runs along frame-local +X (= UP x facing = -normal), so
+        // base offset and arm reach ADDED instead of opposing and the head ended
+        // up 12.2 from the centre line — past the 9.0 outer sidewalk edge,
+        // hanging over the lots behind the kerb.
+        //
+        // From +normal the arm reaches back across the carriageway as intended:
+        // 5.40 half-width + 0.60 setback minus 6.20 to the head leaves it 0.20
+        // past the centre line, over the approach lanes it controls.
+        const base = cornerPoint(intersection, leg, leg.halfWidth + SIGNAL_SETBACK, 0.4);
         buildSignalMast(
           chunkFor(base.x, base.z),
           glow,
@@ -465,9 +508,17 @@ export function buildRoadSigns(
           i === 0 ? intersection : null,
         );
         colliders.push({ x: base.x, z: base.z, radius: 0.34 });
+        reserved.push({
+          x: base.x,
+          z: base.z,
+          radius: i === 0 ? CLEAR_BLADED : CLEAR_SIGNAL,
+        });
         signalCount += 1;
       } else {
-        // Stop signs go on the driver's right, so they sit on the -normal corner.
+        // A stop sign is a NEAR-SIDE device, unlike the mast above: it faces
+        // +direction to address the driver approaching along -direction, whose
+        // right is -normal. So -normal is correct here and the opposite sign to
+        // the signal base is deliberate — do not "align" the two.
         const base = cornerPoint(intersection, leg, -(leg.halfWidth + SIGNAL_SETBACK), 0.4);
         const batch = chunkFor(base.x, base.z);
         const place = frame(base.x, walkY(base.x, base.z), base.z, facing);
@@ -487,6 +538,11 @@ export function buildRoadSigns(
         );
         if (i === 0) buildBlades(batch, place, put, translate, intersection);
         colliders.push({ x: base.x, z: base.z, radius: 0.28 });
+        reserved.push({
+          x: base.x,
+          z: base.z,
+          radius: i === 0 ? CLEAR_BLADED : CLEAR_STOP,
+        });
         stopCount += 1;
       }
     }
@@ -530,37 +586,68 @@ export function buildRoadSigns(
     const kind = isLamp ? 0 : 1 + (station % 5);
     const jitter = (rng() - 0.5) * 0.18;
 
-    const place = (lateral: number): THREE.Matrix4 => {
-      const x = geom.centre.x + geom.outward.x * (geom.halfWidth + lateral);
-      const z = geom.centre.z + geom.outward.z * (geom.halfWidth + lateral);
+    // Kerb tangent, so a blocked station can slide ALONG the curb instead of
+    // being dropped: a quarter turn off `outward` moves the prop while holding
+    // it at its own §3 lateral.
+    const tangentX = -geom.outward.z;
+    const tangentZ = geom.outward.x;
+
+    const pointAt = (lateral: number, along: number): Vec2 => ({
+      x: geom.centre.x + geom.outward.x * (geom.halfWidth + lateral) + tangentX * along,
+      z: geom.centre.z + geom.outward.z * (geom.halfWidth + lateral) + tangentZ * along,
+    });
+
+    const place = (lateral: number, along: number): THREE.Matrix4 => {
+      const p = pointAt(lateral, along);
       const facing = { x: -geom.outward.x, z: -geom.outward.z };
-      const m = frame(x, walkY(x, z), z, facing);
+      const m = frame(p.x, walkY(p.x, p.z), p.z, facing);
       m.multiply(new THREE.Matrix4().makeRotationY(jitter));
       return m;
     };
 
+    /**
+     * The first nudge at which a prop of `radius` clears everything already
+     * reserved, or null when the station is too crowded to use at all. Signs are
+     * reserved before this loop runs, so this is what stops a lamp being driven
+     * through a stop sign's street-name blades.
+     */
+    const settle = (lateral: number, radius: number): THREE.Matrix4 | null => {
+      for (const along of NUDGE_ALONG) {
+        const p = pointAt(lateral, along);
+        if (!isClear(p.x, p.z, radius)) continue;
+        reserved.push({ x: p.x, z: p.z, radius });
+        return place(lateral, along);
+      }
+      return null;
+    };
+
     if (kind === 0) {
-      const at = place(OFFSET_LAMP);
+      const at = settle(OFFSET_LAMP, 0.26);
+      if (!at) continue;
       const p = positionOf(at);
       buildLamp(chunkFor(p.x, p.z), glow, at, put, translate);
       colliders.push({ x: p.x, z: p.z, radius: 0.26 });
     } else if (kind === 1 || kind === 4) {
-      const at = place(OFFSET_PLANTER);
+      const at = settle(OFFSET_PLANTER, 0.72);
+      if (!at) continue;
       const p = positionOf(at);
       buildPlanter(chunkFor(p.x, p.z), at, put, translate, rng);
       colliders.push({ x: p.x, z: p.z, radius: 0.72 });
     } else if (kind === 2) {
-      const at = place(OFFSET_BENCH);
+      const at = settle(OFFSET_BENCH, 0.8);
+      if (!at) continue;
       const p = positionOf(at);
       buildBench(chunkFor(p.x, p.z), at, put, translate);
       colliders.push({ x: p.x, z: p.z, radius: 0.8 });
     } else if (rng() < 0.6) {
-      const at = place(OFFSET_BIN);
+      const at = settle(OFFSET_BIN, 0.34);
+      if (!at) continue;
       const p = positionOf(at);
       buildBin(chunkFor(p.x, p.z), at, put, translate);
       colliders.push({ x: p.x, z: p.z, radius: 0.34 });
     } else {
-      const at = place(OFFSET_HYDRANT);
+      const at = settle(OFFSET_HYDRANT, 0.28);
+      if (!at) continue;
       const p = positionOf(at);
       buildHydrant(chunkFor(p.x, p.z), at, put, translate);
       colliders.push({ x: p.x, z: p.z, radius: 0.28 });
@@ -759,13 +846,16 @@ function buildSignalMast(
   // The three pieces share one tangent at each joint, so §7.1's "no mitres" rule
   // is satisfied by construction rather than by hiding the corner.
   //
-  // ORIENTATION. The pole stands on the far-right corner of its approach, so the
-  // carriageway it serves is on the frame's +X side (frame(): +X = UP x facing)
-  // and the whole assembly — elbow, arm, head, lenses — extends along +X, back
-  // over the street. The served driver travels +facing (local +Z) toward the
-  // node, reading this head from across the junction, so every lens and visor
-  // faces local -Z. This mast used to be built down -X with +Z lenses: the head
-  // hung ~6 units out over the sidewalk, lit side turned away from everyone.
+  // ORIENTATION. The pole stands on the +normal corner, which is the right-hand
+  // kerb of the driver this head serves — the one travelling +facing, reading it
+  // from across the junction (a mast is a far-side device). frame() makes local
+  // +X = UP x facing = -normal, so from that corner the whole assembly — elbow,
+  // arm, head, lenses — extends along +X back OVER the carriageway, and every
+  // lens and visor faces local -Z, into that driver's eyes.
+  //
+  // Both signs matter and they are coupled: build the arm along +X from a -normal
+  // base and the two offsets add instead of opposing, which parked every head
+  // 12.2 out — beyond the sidewalk, over the lots. See the base's own note.
   const bendStart = SIGNAL_POLE_HEIGHT - MAST_ELBOW;
   // Open: foot buried, head taken by the elbow (0.0946 top vs 0.09 tube).
   put(batch, post(SIGNAL_POLE_RADIUS, bendStart, 0.86, 6, true), place, null, IRON);

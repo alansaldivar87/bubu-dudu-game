@@ -17,6 +17,7 @@
  */
 
 import type { RoadNetwork, SidewalkGraph } from '../world/RoadNetwork';
+import { pedestrianSafeAt } from '../world/RoadNetwork';
 import type { Npc } from '../entities/Npc';
 import { NPC_MOTOR } from '../physics/CharacterController';
 
@@ -65,6 +66,26 @@ export interface SidewalkNav {
   crossingDelay(from: number, to: number, elapsed: number): number;
   /** True when the step from `from` to `to` cuts a carriageway. */
   isCrossing(from: number, to: number): boolean;
+  /**
+   * May an NPC come to REST on this node? Walking through it is always fine.
+   *
+   * A quarter of the graph's nodes are not on a sidewalk: a run does not stop at
+   * the kerb, it continues straight across the mouth of every intersecting
+   * street, and those in-between nodes land on parking and travel bands. That is
+   * correct — they are the crossing — but they are places to walk across, never
+   * places to stand, and a destination that lands on one strands a townsperson in
+   * live traffic.
+   */
+  isStandable(node: number): boolean;
+  /**
+   * `node` if it is standable, else the closest standable node by hop count.
+   *
+   * Breadth-first over the adjacency rather than by distance, because the node
+   * one hop back along the run is the kerb the pedestrian just left, which is
+   * exactly where they should have stopped. Returns `node` unchanged if the whole
+   * connected run is unstandable (which no real run is).
+   */
+  nearestStandable(node: number): number;
 }
 
 export function createSidewalkNav(roads: RoadNetwork): SidewalkNav {
@@ -119,6 +140,48 @@ export function createSidewalkNav(roads: RoadNetwork): SidewalkNav {
     return slot >= 0 && graph.isCrossing(slot);
   };
 
+  // Standability is a pure function of the road cross-section, so it is settled
+  // once here rather than re-queried per arrival. One byte a node; at the current
+  // 1584 nodes the whole table is smaller than a single path buffer.
+  const standable = new Uint8Array(nodeCount);
+  for (let i = 0; i < nodeCount; i += 1) {
+    standable[i] = pedestrianSafeAt(graph.nodes[i * 2], graph.nodes[i * 2 + 1]) ? 1 : 0;
+  }
+
+  // Memoised BFS. Every unstandable node is at most two hops from a kerb (a
+  // street's 10.80 carriageway is three 4.00 node steps), so this terminates
+  // immediately in practice and the cache makes repeat lookups free.
+  const standableCache = new Int32Array(nodeCount).fill(-1);
+  const bfsQueue: number[] = [];
+  const bfsSeen = new Int32Array(nodeCount).fill(-1);
+  let bfsStamp = 0;
+
+  const nearestStandable = (node: number): number => {
+    if (node < 0 || node >= nodeCount || standable[node]) return node;
+    const cached = standableCache[node];
+    if (cached >= 0) return cached;
+
+    bfsStamp += 1;
+    bfsQueue.length = 0;
+    bfsQueue.push(node);
+    bfsSeen[node] = bfsStamp;
+    for (let head = 0; head < bfsQueue.length; head += 1) {
+      const current = bfsQueue[head];
+      for (let k = graph.offsets[current]; k < graph.offsets[current + 1]; k += 1) {
+        const next = graph.edges[k];
+        if (bfsSeen[next] === bfsStamp) continue;
+        bfsSeen[next] = bfsStamp;
+        if (standable[next]) {
+          standableCache[node] = next;
+          return next;
+        }
+        bfsQueue.push(next);
+      }
+    }
+    standableCache[node] = node;
+    return node;
+  };
+
   return {
     graph,
     nodeCount,
@@ -126,6 +189,8 @@ export function createSidewalkNav(roads: RoadNetwork): SidewalkNav {
     nearestNode: (x, z) => graph.nearestNode(x, z),
     route: (from, to, out) => graph.path(from, to, out),
     isCrossing,
+    isStandable: (node) => node >= 0 && node < nodeCount && standable[node] === 1,
+    nearestStandable,
     crossingDelay(from, to, elapsed) {
       const slot = slotOf(from, to);
       if (slot < 0 || !graph.isCrossing(slot)) return 0;
@@ -152,7 +217,14 @@ export function createSidewalkNav(roads: RoadNetwork): SidewalkNav {
       // and more evenly spread than filtering the whole node list every time.
       const angle = rng() * Math.PI * 2;
       const distance = radius * (0.45 + rng() * 0.55);
-      return graph.nearestNode(x + Math.cos(angle) * distance, z + Math.sin(angle) * distance);
+      const node = graph.nearestNode(
+        x + Math.cos(angle) * distance,
+        z + Math.sin(angle) * distance,
+      );
+      // A wander target is somewhere to ARRIVE, and arriving is a full stop —
+      // so it is snapped off the carriageway here, at the single point every
+      // caller shares, rather than in each of them.
+      return nearestStandable(node);
     },
   };
 }
@@ -187,6 +259,30 @@ function resolveTarget(nav: SidewalkNav, npc: Npc, out: Vec2): void {
   if (length < 1e-4) return;
   out.x += (-dz / length) * npc.lateral;
   out.z += (dx / length) * npc.lateral;
+}
+
+/**
+ * The hold this pedestrian owes before committing to the road ahead of it.
+ *
+ * Scans forward over the run of nodes that are not safe to stand on -- the whole
+ * width of the carriageway, gutter to gutter -- and returns the first real signal
+ * delay found in it.
+ *
+ * Testing only the immediate edge was wrong for 83% of crossings (155 of 186).
+ * A run of graph nodes does not stop at the kerb; it continues straight across
+ * the mouth of the intersecting street at the same 4.00 spacing, so most edges
+ * flagged `isCrossing` START in a travel lane. A red light on one of those
+ * halted the pedestrian mid-carriageway -- the townsperson standing in the road
+ * that this whole pass exists to remove.
+ */
+function crossingWaitAhead(npc: Npc, nav: SidewalkNav, elapsed: number): number {
+  for (let i = npc.pathIndex; i < npc.pathLength; i += 1) {
+    const wait = nav.crossingDelay(npc.path[i - 1], npc.path[i], elapsed);
+    if (wait > 0) return wait;
+    // Reached the far kerb without meeting a signal: nothing to wait for.
+    if (nav.isStandable(npc.path[i])) return 0;
+  }
+  return 0;
 }
 
 export interface StepResult {
@@ -252,14 +348,20 @@ function locomote(
 
     npc.pathIndex += 1;
     if (!npc.hasPath) break;
-    // Kerb check happens on ARRIVAL at the node before a crossing, which is
-    // exactly where a pedestrian stops. Checking mid-step would leave them
-    // frozen in the middle of the carriageway.
     const from = npc.path[npc.pathIndex - 1];
     const to = npc.path[npc.pathIndex];
-    npc.crossing = nav.isCrossing(from, to);
+    // "Crossing" is the whole committed stretch off the kerb, not just an edge
+    // the graph flagged: it also suppresses the lateral offset (`resolveTarget`),
+    // and drifting 1.15 gu sideways while in a traffic lane is exactly as wrong
+    // there as on a painted zebra.
+    npc.crossing = nav.isCrossing(from, to) || !nav.isStandable(to);
     if (!npc.crossing) continue;
-    const wait = nav.crossingDelay(from, to, elapsed);
+    // A pedestrian commits at the kerb and does not stop again until the far
+    // side. If `from` is already off the pavement we are mid-carriageway and
+    // committed, so the signal is not consulted -- walking on is both what a
+    // person does and the only option that does not end in a freeze.
+    if (!nav.isStandable(from)) continue;
+    const wait = crossingWaitAhead(npc, nav, elapsed);
     if (wait > 0) {
       npc.crossingWait = wait;
       decelerate(npc, dt);

@@ -57,7 +57,7 @@ import {
   stepAlongPath,
 } from './Steering';
 import type { RoadNetwork } from '../world/RoadNetwork';
-import { CITY, heightAt } from '../world/worldMap';
+import { CITY, heightAt, pedestrianSafeAt } from '../world/worldMap';
 import { createSeededRandom } from '../utils/random';
 
 // ---------------------------------------------------------------------------
@@ -1253,6 +1253,11 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
         continue;
       }
       travelled += step;
+      // Distance still accumulates across an unstandable node — skipping it must
+      // not reset the cadence, only veto this one as a spawn point. A run walks
+      // straight over the mouth of every side street, and those nodes are in the
+      // carriageway; the population would otherwise start the game in traffic.
+      if (!nav.isStandable(node)) continue;
 
       const main =
         Math.abs(x - CITY.centerX) < 9.5 || Math.abs(z - CITY.centerZ) < 9.5;
@@ -1332,6 +1337,11 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     }
     if (goal < 0) goal = nav.wanderTarget(npc.x, npc.z, 45, rng);
 
+    // Last line of defence for the goal. `wanderTarget` already snaps, but `home`,
+    // `work` and an anchor's nearest node all arrive here unfiltered, and a path
+    // that ENDS on a crossing node ends with a townsperson standing in the road.
+    goal = nav.nearestStandable(goal);
+
     const from = nav.nearestNode(npc.x, npc.z);
     if (from === goal) {
       goal = nav.wanderTarget(npc.x, npc.z, 40, rng);
@@ -1342,12 +1352,38 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     npc.crossing = false;
     npc.crossingWait = 0;
     if (written === 0) {
-      // Unreachable (disconnected run); loiter instead of freezing.
+      // Unreachable (disconnected run); loiter instead of freezing — but only
+      // where loitering is safe. Mid-carriageway this would park somebody in a
+      // travel lane indefinitely, so there we walk to the kerb instead and let
+      // the next arrival re-roll.
+      if (retreatToKerb(npc)) return;
       npc.activity = 'idle';
       npc.activityTimer = 2 + rng() * 4;
     } else {
       npc.activity = entry.activity === 'sit' ? 'idle' : 'walk';
     }
+  }
+
+  /**
+   * If `npc` is standing on a carriageway, send it to the nearest kerb and return
+   * true. Otherwise leave it alone and return false.
+   *
+   * Tested on the NPC's POSITION, not on its nearest node: `npc.lateral` offsets
+   * it by up to 1.15 gu off the centre line and it can halt part-way along an
+   * edge, so the node it is nearest to can be standable while the agent itself is
+   * over the asphalt.
+   */
+  function retreatToKerb(npc: Npc): boolean {
+    if (pedestrianSafeAt(npc.x, npc.z)) return false;
+    const kerb = nav.nearestStandable(nav.nearestNode(npc.x, npc.z));
+    const written = nav.route(nav.nearestNode(npc.x, npc.z), kerb, npc.path);
+    npc.setPath(written);
+    npc.goalNode = kerb;
+    npc.crossing = false;
+    npc.crossingWait = 0;
+    npc.activityTimer = 0;
+    npc.activity = 'walk';
+    return written > 0;
   }
 
   /** Prefer a real anchor (bench, stall, plaza rim) when one has been registered. */
@@ -1358,7 +1394,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     const found = registry.query('social', npc.x, npc.z, 80, anchorScratch);
     if (found <= 0) return nav.wanderTarget(npc.x, npc.z, 60, rng);
     const handle = anchorScratch[Math.floor(rng() * found) % found];
-    return nav.nearestNode(handle.x, handle.z);
+    return nav.nearestStandable(nav.nearestNode(handle.x, handle.z));
   }
 
   const SPEED_SCALE: Record<string, number> = {
@@ -1387,11 +1423,16 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     if (!result.active) {
       // Arrived. Most of the crowd turns straight around: a town where everyone
       // stops on arrival empties out within a minute of the capture.
+      //
+      // The roll is drawn UNCONDITIONALLY, before the safety test, so that
+      // vetoing a stop cannot re-phase this agent's rng stream and change every
+      // later decision it makes. Same discipline as the scatter gate.
       const roll = rng();
-      if (roll < 0.22) {
+      const linger = 3 + rng() * 7;
+      if (roll < 0.22 && !retreatToKerb(npc)) {
         npc.activity = roll < 0.1 ? 'chat' : 'browse';
-        npc.activityTimer = 3 + rng() * 7;
-      } else {
+        npc.activityTimer = linger;
+      } else if (roll >= 0.22) {
         assignDestination(npc, rng, hour);
       }
     }

@@ -124,6 +124,7 @@ export const FARMSTEADS = [
  */
 export { CITY_STREETS } from './RoadNetwork';
 export { highwayDistanceAt, roadDistanceAt, roadMaskAt };
+export { plantableAt, pedestrianSafeAt, surfaceAt } from './RoadNetwork';
 
 // --- Noise fields -----------------------------------------------------------
 
