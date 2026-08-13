@@ -17,11 +17,12 @@ import { SkySystem } from './Sky';
 import { Terrain } from './Terrain';
 import { WorldOutlines, markNoOutline } from './outline';
 import { buildRoadMesh, type RoadMeshOutput } from './RoadMesh';
-import { buildRoadNetwork, type RoadNetwork } from './RoadNetwork';
+import { buildRoadNetwork, signalStateAt, type RoadNetwork, type SignalState } from './RoadNetwork';
 import { buildRoadSigns, type RoadSignsOutput } from './RoadSigns';
+import { createTrafficControl, type TrafficControl } from './TrafficControl';
 import type { PlacedBuilding, VenueRegistry } from './VenueCatalogue';
 import type { InteriorSystem } from './interior/InteriorKit';
-import { WORLD, heightAt } from './worldMap';
+import { CITY, WORLD, heightAt } from './worldMap';
 
 type Collider = { x: number; z: number; radius: number };
 
@@ -49,6 +50,17 @@ export type WorldSubsystemStats = {
     signals: number;
     stopSigns: number;
     props: number;
+    /**
+     * Live §2.6 state of the town-centre junction (Boba x Custard), from the
+     * same clock the lenses, the NPC gating and TrafficControl read. Lets a
+     * capture script wait for a known colour instead of guessing at phase.
+     */
+    centreSignal: {
+      node: number;
+      offsetSeconds: number;
+      eastWest: SignalState;
+      northSouth: SignalState;
+    } | null;
   } | null;
   city: CityDiagnostics | null;
   interiors: InteriorSystem['diagnostics'] | null;
@@ -81,6 +93,11 @@ export class World {
   readonly outlines: WorldOutlines;
   /** Road graph — the sidewalk network NPCs walk and the lattice the city sits on. */
   readonly roads: RoadNetwork;
+  /**
+   * §7.3 right-of-way seam for vehicles: "may I enter node N from edge E at t?".
+   * Pure queries over `roads` — owns no state, safe to call from anywhere.
+   */
+  readonly traffic: TrafficControl;
   /** Resolves once every prop has been placed; awaited by tests and captures. */
   readonly ready: Promise<void>;
   readonly mobile: boolean;
@@ -113,6 +130,10 @@ export class World {
 
   private readonly populated: THREE.Object3D[] = [];
   private disposed = false;
+  /** Simulation clock as of the last `update()`, for the signal diagnostics row. */
+  private signalElapsed = 0;
+  /** Road-node id of the town-centre junction, or -1 if the lattice moved. */
+  private readonly centreNode: number;
   /**
    * Wall clock, NOT a frame counter. Headless capture runs rAF at roughly 1 fps,
    * where `frame % 30` means "once every half minute" and the screenshot
@@ -148,6 +169,10 @@ export class World {
     // sampler the terrain mesh is built from, so the ribbon lands parallel to the
     // ground rather than merely near it.
     this.roads = buildRoadNetwork();
+    this.traffic = createTrafficControl(this.roads);
+    this.centreNode = this.roads.nodes.findIndex(
+      (node) => Math.abs(node.x - CITY.centerX) < 0.5 && Math.abs(node.z - CITY.centerZ) < 0.5,
+    );
     this.library = new AssetLibrary(loadingManager);
     this.ready = this.populate();
   }
@@ -162,6 +187,7 @@ export class World {
   }
 
   getSubsystemStats(): WorldSubsystemStats {
+    const centre = this.centreNode >= 0 ? this.roads.nodes[this.centreNode] : null;
     const roads =
       this.roadMesh && this.roadSigns
         ? {
@@ -173,6 +199,14 @@ export class World {
             signals: this.roadSigns.signals,
             stopSigns: this.roadSigns.stopSigns,
             props: this.roadSigns.props,
+            centreSignal: centre
+              ? {
+                  node: centre.id,
+                  offsetSeconds: centre.signalOffset,
+                  eastWest: signalStateAt(0, centre.signalOffset, this.signalElapsed),
+                  northSouth: signalStateAt(1, centre.signalOffset, this.signalElapsed),
+                }
+              : null,
           }
         : null;
     return {
@@ -220,6 +254,7 @@ export class World {
     this.terrain.update(focus, { elapsed: ctx.elapsed, reducedMotion: ctx.reducedMotion });
     // Deterministic function of total elapsed seconds, not a delta: replaying the
     // same elapsed value reproduces the same lens states exactly.
+    this.signalElapsed = ctx.elapsed;
     this.roadSigns?.update(ctx.elapsed);
   }
 
