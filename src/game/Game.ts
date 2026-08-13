@@ -25,8 +25,8 @@ const ARENA: ArenaBounds = {
 };
 
 /**
- * Where the world drops you: open meadow with the highway ~24 units south, so
- * the road reads as a landmark in the distance instead of underfoot.
+ * Where the world drops you: open meadow with the highway arc ~20 units north,
+ * so the road reads as a landmark in the distance instead of underfoot.
  */
 const SPAWN = { x: -8, z: 30 };
 

@@ -22,7 +22,14 @@ import {
   type VenueRegistry,
   type VenueSlot,
 } from './VenueCatalogue';
-import { CITY, CITY_STREETS, WORLD, heightAt, roadDistanceAt } from './worldMap';
+import {
+  CITY,
+  CITY_STREETS,
+  WORLD,
+  heightAt,
+  highwayDistanceAt,
+  roadDistanceAt,
+} from './worldMap';
 
 /**
  * The city district.
@@ -99,6 +106,12 @@ export const COMMERCIAL_MODELS: readonly string[] = [
 
 /** Street half-width plus pavement: the setback from a street centre-line. */
 const SETBACK = CITY.streetHalfWidth + CITY.sidewalkWidth;
+
+/**
+ * Half the highway right-of-way (§1.6: 16.8), measured from its centre-line —
+ * the keep-out band around the highway where it crosses the lattice.
+ */
+const HIGHWAY_PLOT_CLEARANCE = 8.4;
 
 /**
  * Target plot sizes (§1.7). A suburban cell of 15.00 swallows the widest house in
@@ -293,6 +306,15 @@ export function buildCity(library: AssetLibrary): CityOutput {
           // A cell in a subdivided block faces out of the block; a block that *is*
           // one cell faces the middle of town, so from the town square you are
           // looking at shopfronts and not at back walls.
+          // The highway climbs through the lattice on its way north (see
+          // HIGHWAYS in RoadNetwork.ts): a plot its right-of-way intrudes
+          // into stays a yard. Half the cell diagonal is the farthest any
+          // footprint corner can sit from the plot centre.
+          const halfDiagonal = Math.hypot(cellX, cellZ) / 2;
+          if (highwayDistanceAt(centreX, centreZ) < halfDiagonal + HIGHWAY_PLOT_CLEARANCE) {
+            diagnostics.plotsSkipped += 1;
+            continue;
+          }
           const yaw = single
             ? faceYaw(CITY.centerX - centreX, CITY.centerZ - centreZ)
             : faceYaw(centreX - blockCentreX, centreZ - blockCentreZ);
