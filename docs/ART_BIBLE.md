@@ -60,28 +60,17 @@ saturation, photographic specular, and photographic silhouette. See §4.
 
 ## 2. Identity ledger (read before writing any character art)
 
-There is an unresolved contradiction in the project. Record it, do not silently pick a side in
-code.
+**RESOLVED by Alan, 2026-08-12: "Bubu is the panda, period."** The canonical mapping is:
 
-| Source | Claim |
-|---|---|
-| `CLAUDE.md` | "Bubu = white panda, Dudu = tan bear" |
-| `src/characters/CharacterRig.ts` | `BUBU_SPEC` = cream fur `#fff8f0`, espresso ears, bow tie, shoes (a panda). `DUDU_SPEC` = tan fur `#c89878`, muzzle patch, no bow tie, `scale: 1.09` (a bear) |
-| Creator's own site + merch listings (style research) | **Bubu is the bear** (warm tan, soft blush). **Dudu is the panda** (cream body, solid black ears/hands/feet, permanent black bow tie). Bubu is slightly *bigger* than Dudu. |
+| Name | Species | Spec | Look |
+|---|---|---|---|
+| **Bubu** | panda | `BUBU_SPEC` | cream fur `#fff8f0`, espresso ears, bow tie, shoes |
+| **Dudu** | bear | `DUDU_SPEC` | tan fur `#c89878`, muzzle patch, `scale: 1.09` — the *bigger* one |
 
-The external evidence and the code agree on **everything except the two names**. The tan-bear
-spec already carries `scale: 1.09`, i.e. the bear is already the bigger of the two — which is
-exactly what the sources say about Bubu.
-
-**Normative call:** the canonical mapping is **Bubu = tan bear (bigger), Dudu = cream panda
-with bow tie.** The fix is a pure rename — swap the identifiers `BUBU_SPEC` and `DUDU_SPEC`
-and update `CLAUDE.md`. No geometry, no colour, no proportion changes.
-
-**Gate:** this rename is **blocked on Alan's explicit confirmation.** Until he confirms, agents
-must (a) not rename anything, and (b) write all new art, dialogue, signage and NPC copy against
-the *descriptions* — "the tan bear", "the cream panda" — never against the constant names, so
-the resolution costs one commit and never a re-authoring pass. Signage and venue names in this
-document that reference a hero by name assume the canonical mapping above.
+The code was right all along; **no rename, ever** — `BUBU_SPEC`/`DUDU_SPEC` stay as they are,
+matching `CLAUDE.md`. An earlier revision of this section read the style research as implying
+the opposite mapping and proposed a swap; that proposal is void. Alan's ruling outranks any
+external source. Write all art, dialogue, signage and NPC copy against this table.
 
 ---
 
@@ -95,8 +84,11 @@ design unit is head width = `1.00 gu`. Measured from the specs in `CharacterRig.
 
 | Character | Computation | Height |
 |---|---|---|
-| Bubu (tan bear) | `(0.23 leg + 0.82 body + 0.80 head − 0.176 overlap) × 1.09` | **1.83 gu** |
-| Dudu (cream panda) | `0.21 + 0.78 + 0.833 − 0.167` | **1.66 gu** |
+| Dudu (tan bear) | `(0.23 leg + 0.82 body + 0.80 head − 0.176 overlap) × 1.09` | **1.83 gu** |
+| Bubu (cream panda) | `0.21 + 0.78 + 0.833 − 0.167` | **1.66 gu** |
+
+> Note: these are hand-derived; the *measured* heights in `WORLD_STANDARDS.md` §1 (Bubu 1.37,
+> Dudu 1.49 via `Box3` on the instantiated rigs) are normative where the two disagree.
 
 **`H = 1.8 gu` is the hero-height design unit.** Every architectural number below carries an
 `×H` column; if a new number's `×H` looks wrong next to its neighbours, the number is wrong.
@@ -110,7 +102,7 @@ Corridors get much wider. Steps get shorter and deeper.
 
 | Quantity | Value (gu) | ×H | Note |
 |---|---:|---:|---|
-| Hero height (Bubu) | 1.83 | 1.00 | do not scale the rig; scale the world to it |
+| Hero height (Dudu, the taller) | 1.83 | 1.00 | do not scale the rig; scale the world to it |
 | Hero shoulder width | 1.05 | 0.58 | wide — all lateral clearances follow this |
 | Eye height (camera interest line) | 1.35 | 0.74 | signage and shop windows aim here |
 | Door clear opening | **2.80 h × 2.00 w** | 1.53 | storybook-generous, unmistakably a door |

@@ -1,18 +1,21 @@
 import * as THREE from 'three';
 import { InputController } from '../core/InputController';
 import { Loop } from '../core/Loop';
-import { createRenderer, resizeRenderer } from '../core/Renderer';
+import { EXPOSURE, createRenderer, resizeRenderer } from '../core/Renderer';
+import { isMobileViewport } from '../core/device';
+import type { FrameContext } from '../core/types';
 import { Companion } from '../entities/Companion';
 import { Pickup } from '../entities/Pickup';
 import { Player, type ArenaBounds } from '../entities/Player';
 import { AudioSystem } from '../systems/AudioSystem';
 import { CameraRig } from '../systems/CameraRig';
-import { CollisionSystem } from '../systems/CollisionSystem';
+import { COMPANION_ACTOR, CollisionSystem, PLAYER_ACTOR } from '../systems/CollisionSystem';
 import { DebugTools, type DebugTuning } from '../systems/DebugTools';
 import { Hud } from '../systems/Hud';
 import { createSeededRandom } from '../utils/random';
+import type { VenueKind } from '../world/VenueCatalogue';
 import { World } from '../world/World';
-import { WORLD } from '../world/worldMap';
+import { CITY, WORLD } from '../world/worldMap';
 
 /** The whole heightfield is walkable; only the terrain edge is out of bounds. */
 const ARENA: ArenaBounds = {
@@ -33,12 +36,51 @@ const LOOK_PITCH_RATE = 1.4;
 const DRAG_YAW_RATE = 0.005;
 const DRAG_PITCH_RATE = 0.003;
 
-/** Landmarks the test hooks can jump to, one per biome. */
+/**
+ * Half the right-of-way: carriageway edge (5.40) plus the footway (3.60). Used to
+ * derive the street vantages below from the lattice instead of hand-typing
+ * coordinates that silently rot when `CITY.blockSize` moves.
+ */
+const ROW_HALF = CITY.streetHalfWidth + CITY.sidewalkWidth;
+/** Centre of the footway slab: halfway between kerb face and building line. */
+const FOOTWAY_CENTRE = (CITY.streetHalfWidth + ROW_HALF) / 2;
+/** Zebra crossings sit just outside the junction box (§2: 1.20 setback, 3.60 deep). */
+const CROSSWALK_CENTRE = ROW_HALF + 1.2 + 3.6 / 2;
+
+/**
+ * Landmarks the test hooks can jump to. Every entry MUST visibly change the frame —
+ * a state that does not is a no-op hook and is banned by CLAUDE.md.
+ */
 const VANTAGES: Record<string, { x: number; z: number }> = {
   meadow: SPAWN,
   city: { x: -118, z: -112 },
   farm: { x: 88, z: 58 },
   prairie: { x: 150, z: 140 },
+  // Derived from the city lattice: (centerX, centerZ) is a four-way junction.
+  'street-corner': { x: CITY.centerX + FOOTWAY_CENTRE, z: CITY.centerZ + FOOTWAY_CENTRE },
+  crosswalk: { x: CITY.centerX, z: CITY.centerZ + CROSSWALK_CENTRE },
+  // Mid-block on the east-west highway, far enough from a junction that the
+  // centre line and lane dashes run uninterrupted through the frame.
+  arterial: { x: CITY.centerX - 72, z: CITY.centerZ },
+  // The footway beside the main street, where the sidewalk graph is busiest.
+  'npc-crowd': { x: CITY.centerX - 16, z: CITY.centerZ + FOOTWAY_CENTRE },
+  // Open meadow away from every road, so grass fills the near field.
+  'grass-closeup': { x: 20, z: 60 },
+  // Kerb, ramp and building wall in one frame (physics builder's demo state).
+  'physics-playground': { x: CITY.centerX - 12.8, z: CITY.centerZ },
+};
+
+/**
+ * States that resolve against the live venue registry rather than a fixed point,
+ * so they keep working when the district relayouts. `inside` puts the pair on the
+ * shop floor (the interior streams at build range 14); otherwise they land on the
+ * door apron facing the street.
+ */
+const VENUE_STATES: Record<string, { kind: VenueKind; inside: boolean }> = {
+  'bakery-interior': { kind: 'bakery', inside: true },
+  'clinic-interior': { kind: 'clinic', inside: true },
+  'school-interior': { kind: 'school', inside: true },
+  plaza: { kind: 'townhall', inside: false },
 };
 
 /** Pickups are spread one per landmark so the run crosses every biome. */
@@ -77,17 +119,21 @@ export class Game {
   );
 
   private readonly tuning: DebugTuning = {
-    // Arena pace (5.8) makes a 512-unit world feel like wading; this crosses a
-    // biome in a reasonable time while still reading as a stroll up close.
-    speed: 12,
-    dashMultiplier: 2.1,
+    // §4.2 walk speed. The old 12 was 8.8 body-heights/s against a 1.37 m Bubu,
+    // which is half of why the world read at the wrong scale; 4.20 is 3.07 b-h/s.
+    speed: 4.2,
+    // 4.20 * 1.667 = 7.00, the §4.2 run speed exactly.
+    dashMultiplier: 1.667,
     acceleration: 14,
     cameraLag: 0.16,
-    exposure: 1.05,
+    // Neutral tone mapping needs the brighter key; ACESFilmic's exposure would
+    // land this grade ~9% dark (ART_BIBLE §4.3).
+    exposure: EXPOSURE,
     maxDpr: 2,
   };
 
   private readonly debugTools: DebugTools;
+  private readonly mobile = isMobileViewport();
   private frame = 0;
   private score = 0;
   private elapsed = 0;
@@ -97,6 +143,9 @@ export class Game {
   private rng = createSeededRandom(1);
   private pausedForScreenshot = false;
   private reducedMotion = false;
+  private disposed = false;
+  /** Rising-edge latch so a held dash startles the wildlife once, not every frame. */
+  private wasDashing = false;
 
   constructor(private readonly canvas: HTMLCanvasElement) {
     this.renderer = createRenderer(canvas);
@@ -108,6 +157,7 @@ export class Game {
       lookStick: this.getElement('#look-stick'),
       lookKnob: this.getElement('#look-knob'),
       dashButton: this.getElement('#dash-button'),
+      jumpButton: document.getElementById('jump-button') ?? undefined,
       lookSurface: canvas,
     });
 
@@ -122,6 +172,7 @@ export class Game {
     resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
     this.installTestHooks();
     this.publishDiagnostics();
+    this.attachPhysicsWhenReady();
   }
 
   start(): void {
@@ -134,6 +185,7 @@ export class Game {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.loop.stop();
     this.input.dispose();
     this.audio.dispose();
@@ -147,66 +199,124 @@ export class Game {
     window.__THREE_GAME_TEST_HOOKS__ = undefined;
   }
 
+  /**
+   * The generators hand their colliders over during `populate()` and the grid is
+   * baked at the end of it, so the entities cannot be given the real world until
+   * `ready` resolves. Until then both motors run on their own terrain-only
+   * fallback world — they fall and follow the heightfield, they just do not
+   * collide with props yet.
+   */
+  private attachPhysicsWhenReady(): void {
+    void this.world.ready.then(() => {
+      if (this.disposed) return;
+      this.player.attachPhysics(this.world.physics);
+      this.companion.attachPhysics(this.world.physics);
+      this.collision.setTriggerWorld(this.world.physics);
+    });
+  }
+
   private update(delta: number, elapsed: number): void {
     this.frame += 1;
-    if (this.pausedForScreenshot) {
-      this.publishDiagnostics();
-      return;
-    }
-    if (!this.complete) this.elapsed += delta;
-
     resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
+    const paused = this.pausedForScreenshot;
     // Reduced motion freezes ambient animation time so screenshots are stable.
-    const animDelta = this.reducedMotion ? 0 : delta;
     const animElapsed = this.reducedMotion ? 0 : elapsed;
-    const ground = this.ground;
-    // Camera first: movement is resolved against the heading you can already see.
-    this.updateCameraLook(delta);
-    this.player.update(
-      delta,
-      animElapsed,
-      this.input,
-      this.tuning,
-      ARENA,
-      ground,
-      this.cameraRig.yaw,
-    );
-    // Push out of trees, rocks and buildings before anything reads the position.
-    this.world.resolveCollisions(this.player.group.position, 0.5);
-    this.companion.update(
-      delta,
-      animElapsed,
-      this.player.group.position,
-      this.player.velocity,
-      this.tuning.speed,
-      ARENA,
-      ground,
-    );
-    this.world.resolveCollisions(this.companion.group.position, 0.5);
+    const animDelta = this.reducedMotion ? 0 : delta;
 
-    for (const pickup of this.pickups) {
-      pickup.update(animDelta, animElapsed);
+    if (!paused) {
+      if (!this.complete) this.elapsed += delta;
+      const ground = this.ground;
+      // Camera first: movement is resolved against the heading you can already see.
+      this.updateCameraLook(delta);
+      this.player.update(
+        delta,
+        animElapsed,
+        this.input,
+        this.tuning,
+        ARENA,
+        ground,
+        this.cameraRig.yaw,
+      );
+      this.companion.update(
+        delta,
+        animElapsed,
+        this.player.group.position,
+        this.player.velocity,
+        this.tuning.speed,
+        ARENA,
+        ground,
+      );
+
+      for (const pickup of this.pickups) {
+        pickup.update(animDelta, animElapsed);
+      }
+
+      const collected = this.collision.collectPickups(
+        this.player.group.position,
+        this.pickups,
+        0.55,
+      );
+      for (const pickup of collected) {
+        this.score += 1;
+        this.audio.pickup(pickup.index);
+        this.hud.flashPickup();
+      }
+      // Dudu walks into venue and quest volumes too, not just Bubu.
+      this.collision.update(COMPANION_ACTOR, this.companion.group.position);
+
+      if (this.score >= this.pickups.length) {
+        this.complete = true;
+      }
+
+      this.updateDashStartle();
+      this.cameraRig.update(delta, this.player.group.position, this.tuning.cameraLag);
+      this.keepCameraAboveGround();
     }
 
-    const collected = this.collision.collectPickups(this.player.group.position, this.pickups, 0.55);
-    for (const pickup of collected) {
-      this.score += 1;
-      this.audio.pickup(pickup.index);
-      this.hud.flashPickup();
+    const ctx = this.frameContext(paused ? 0 : delta, animElapsed, paused);
+    if (!paused) {
+      this.world.update(this.player.group.position, ctx);
+      this.hud.update(this.score, this.pickups.length, this.elapsed, this.complete);
     }
-
-    if (this.score >= this.pickups.length) {
-      this.complete = true;
-    }
-
-    this.cameraRig.update(delta, this.player.group.position, this.tuning.cameraLag);
-    this.keepCameraAboveGround();
-    this.world.update(this.player.group.position);
-    this.hud.update(this.score, this.pickups.length, this.elapsed, this.complete);
+    // ALWAYS, including on a frozen frame. Outline hulls, NPC tiering and interior
+    // streaming key off player/camera position; the inspector jumps state and pauses
+    // in one synchronous block, so a presentation pass that only ran while unpaused
+    // would photograph systems still posed for the pre-jump vantage.
+    this.world.updatePresentation(ctx);
     this.publishDiagnostics();
   }
 
   private readonly ground = (x: number, z: number): number => this.world.heightAt(x, z);
+
+  /**
+   * One context object per frame, handed to every system (§7.2). Matrices are
+   * refreshed first because the NPC director and the outline pass both cull
+   * against `camera.matrixWorld`, and the renderer would not update it until
+   * after this runs.
+   */
+  private frameContext(delta: number, elapsed: number, paused: boolean): FrameContext {
+    this.camera.updateMatrixWorld();
+    return {
+      delta,
+      elapsed,
+      camera: this.camera,
+      playerX: this.player.group.position.x,
+      playerZ: this.player.group.position.z,
+      reducedMotion: this.reducedMotion,
+      paused,
+      mobile: this.mobile,
+    };
+  }
+
+  /** Breaking into a run scatters the birds and bolts the ground critters. */
+  private updateDashStartle(): void {
+    const dashing = this.input.isDashHeld();
+    if (dashing && !this.wasDashing) {
+      const position = this.player.group.position;
+      this.world.scareCritters(position.x, position.y, position.z, 14);
+    }
+    this.wasDashing = dashing;
+  }
 
   /**
    * Right stick (or a mouse drag on the canvas) orbits the chase camera:
@@ -229,16 +339,18 @@ export class Game {
 
   /** Teleports the pair to a world position and re-seats camera and companion. */
   private moveTo(x: number, z: number): void {
-    this.player.group.position.set(x, this.world.heightAt(x, z) + 0.06, z);
+    this.player.teleport(x, this.world.heightAt(x, z), z);
     this.player.velocity.set(0, 0, 0);
-    this.companion.snapBehind(this.player.group.position);
-    this.companion.group.position.y = this.world.heightAt(
-      this.companion.group.position.x,
-      this.companion.group.position.z,
-    );
+    this.companion.snapBehind(this.player.group.position, this.ground);
     this.cameraRig.snapTo(this.player.group.position);
     this.keepCameraAboveGround();
-    this.world.update(this.player.group.position);
+    // Trigger residency is positional; carrying it across a teleport would fire a
+    // spurious exit (or swallow a real enter) at the destination.
+    this.collision.clearActor(PLAYER_ACTOR);
+    this.collision.clearActor(COMPANION_ACTOR);
+    // Re-pose the presentation systems for the new vantage immediately: a capture
+    // pauses on the very next frame and would otherwise photograph the old one.
+    this.world.updatePresentation(this.frameContext(0, this.reducedMotion ? 0 : this.elapsed, true));
   }
 
   private render(): void {
@@ -248,7 +360,9 @@ export class Game {
   private createScene(): void {
     // World owns the ground, the daylight sky and every prop; it renders a lit
     // landscape on frame one and streams the Kenney kits in behind that.
-    this.world = new World(this.scene, this.renderer);
+    // The camera goes in because the outline pass range-gates and scales its ink
+    // against it every frame.
+    this.world = new World(this.scene, this.renderer, this.camera);
 
     this.scene.add(this.player.group);
     this.scene.add(this.companion.group);
@@ -265,6 +379,29 @@ export class Game {
     });
   }
 
+  /** Every state name the `setState` hook accepts. */
+  private stateNames(): string[] {
+    return ['active-play', 'complete', ...Object.keys(VANTAGES), ...Object.keys(VENUE_STATES)];
+  }
+
+  /**
+   * Resolve a venue-backed state against the live registry. Throws rather than
+   * silently landing you at the spawn point — a state that does not move the pair
+   * is a no-op hook, and no-op hooks produce flaky baselines (CLAUDE.md).
+   */
+  private applyVenueState(name: string, target: { kind: VenueKind; inside: boolean }): void {
+    const venues = this.world.venues;
+    if (!venues) {
+      throw new Error(`Test state '${name}' needs the city; await world.ready before setState`);
+    }
+    const venue = venues.nearest(CITY.centerX, CITY.centerZ, target.kind);
+    if (!venue) {
+      throw new Error(`Test state '${name}': no '${target.kind}' venue was placed in the district`);
+    }
+    const spot = target.inside ? venue.origin : venue.doorApron;
+    this.moveTo(spot.x, spot.z);
+  }
+
   private installTestHooks(): void {
     // Deterministic hooks consumed by tests/visual-regression.template.ts and
     // bot playtests. Keep these real when evolving the game: silent no-op hooks
@@ -274,14 +411,27 @@ export class Game {
         this.rng = createSeededRandom(value);
       },
       setState: (name: string) => {
-        // Every biome is reachable by name so captures never depend on walking
-        // there — silent no-op hooks produce flaky baselines (CLAUDE.md).
+        // Every biome, street feature and interior is reachable by name so captures
+        // never depend on walking there. Unknown names THROW (§5.2): console.warn
+        // does not fail a gate, so a typo used to silently capture the spawn point.
         if (name === 'active-play') this.resetRun();
         else if (name === 'complete') this.completeRun();
+        else if (name in VENUE_STATES) this.applyVenueState(name, VENUE_STATES[name]);
         else if (name in VANTAGES) {
           const vantage = VANTAGES[name];
           this.moveTo(vantage.x, vantage.z);
-        } else console.warn(`Unknown test state: ${name}`);
+        } else {
+          throw new Error(
+            `Unknown test state: '${name}'. Known states: ${this.stateNames().join(', ')}`,
+          );
+        }
+      },
+      states: () => this.stateNames(),
+      teleport: (x: number, z: number) => {
+        this.moveTo(x, z);
+      },
+      setNpcCount: (count: number) => {
+        this.world.setNpcRenderBudget(count);
       },
       setPausedForScreenshot: (paused: boolean) => {
         this.pausedForScreenshot = paused;
@@ -323,6 +473,8 @@ export class Game {
 
   private publishDiagnostics(): void {
     const info = this.renderer.info;
+    const motor = this.player.diagnostics();
+    const colliders = this.world.physics.diagnostics;
     window.__THREE_GAME_DIAGNOSTICS__ = {
       frame: this.frame,
       elapsed: this.elapsed,
@@ -350,7 +502,22 @@ export class Game {
         height: this.canvas.height,
         dpr: Math.min(window.devicePixelRatio || 1, this.tuning.maxDpr),
       },
-      world: this.world.getStats(),
+      // Stats and per-subsystem rows are one object so `world.ready` and
+      // `world.npcs.rendered` are read the same way (§5.3).
+      world: { ...this.world.getStats(), ...this.world.getSubsystemStats() },
+      physics: {
+        stepIndex: motor.stepIndex,
+        substepsLastFrame: motor.substepsLastFrame,
+        grounded: motor.grounded,
+        verticalVelocity: motor.verticalVelocity,
+        stepUps: motor.stepUps,
+        surface: motor.surface,
+        colliders: colliders.colliders,
+        triggers: colliders.triggers,
+        queries: colliders.queries,
+        baked: colliders.baked,
+        companionGrounded: this.companion.grounded,
+      },
     };
   }
 

@@ -44,6 +44,47 @@ async function sampleCanvas(page: import('@playwright/test').Page): Promise<Canv
   };
 }
 
+function readPlayerZ(page: import('@playwright/test').Page): Promise<number> {
+  return page.evaluate(() => window.__THREE_GAME_DIAGNOSTICS__?.player.position.z ?? 0);
+}
+
+/**
+ * Press "forward" (keyboard on desktop, the touch stick on mobile), run `while`
+ * it is held, and always release — even if `while` throws, so a failing
+ * assertion cannot leave the key stuck down for the rest of the run.
+ */
+async function holdMoveForward(
+  page: import('@playwright/test').Page,
+  mobile: boolean,
+  during: () => Promise<void>,
+): Promise<void> {
+  if (!mobile) {
+    await page.keyboard.down('KeyW');
+    try {
+      await during();
+    } finally {
+      await page.keyboard.up('KeyW');
+    }
+    return;
+  }
+
+  const stick = page.locator('#touch-stick');
+  await expect(stick).toBeVisible();
+  const box = await stick.boundingBox();
+  expect(box, 'touch stick must have a bounding box').not.toBeNull();
+  if (!box) return;
+
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  try {
+    // Deflect to the top of the pad: full forward on the virtual stick.
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.05, { steps: 6 });
+    await during();
+  } finally {
+    await page.mouse.up();
+  }
+}
+
 test('renders a nonblank interactive game canvas', async ({ page }, testInfo) => {
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
@@ -59,29 +100,28 @@ test('renders a nonblank interactive game canvas', async ({ page }, testInfo) =>
   const sample = await sampleCanvas(page);
   expect(sample, JSON.stringify(sample)).toMatchObject({ ok: true });
 
-  const before = await page.evaluate(() => window.__THREE_GAME_DIAGNOSTICS__?.player.position.z ?? 0);
+  const before = await readPlayerZ(page);
 
-  if (testInfo.project.name.includes('mobile')) {
-    const stick = page.locator('#touch-stick');
-    await expect(stick).toBeVisible();
-    const box = await stick.boundingBox();
-    expect(box).not.toBeNull();
-    if (box) {
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      await page.mouse.down();
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height * 0.05, { steps: 6 });
-      await page.waitForTimeout(450);
-      await page.mouse.up();
+  // Hold the input for the WHOLE wait instead of pressing for a fixed 450 ms and
+  // asserting afterwards. Game time is frame-coupled — `Loop` clamps delta to
+  // 0.05 s — so a fixed wall-clock press asserts on frame rate as much as on input
+  // handling. Measured on the CPU rasterizer this suite used to run: 1 fps, so a
+  // 450 ms press advanced ~0.05 s of game time and moved the player 0.02 units,
+  // and no amount of later polling could recover it because the key was already
+  // released and the character had decelerated to a stop.
+  let moved = before;
+  await holdMoveForward(page, testInfo.project.name.includes('mobile'), async () => {
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      moved = await readPlayerZ(page);
+      if (moved < before - 0.3) return;
+      await page.waitForTimeout(100);
     }
-  } else {
-    await page.keyboard.down('KeyW');
-    await page.waitForTimeout(450);
-    await page.keyboard.up('KeyW');
-  }
+  });
 
-  await expect
-    .poll(async () => page.evaluate(() => window.__THREE_GAME_DIAGNOSTICS__?.player.position.z ?? 0))
-    .toBeLessThan(before - 0.3);
+  expect(moved, `player z ${moved} should be < ${before - 0.3} after holding forward`).toBeLessThan(
+    before - 0.3,
+  );
 
   const screenshot = await page.screenshot({ fullPage: true });
   await testInfo.attach(`${testInfo.project.name}-game`, {

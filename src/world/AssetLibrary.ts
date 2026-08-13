@@ -46,6 +46,210 @@ function usesVertexColor(kit: KitId): boolean {
   return kit === 'nature';
 }
 
+// --- The shared cute grade ---------------------------------------------------
+
+/**
+ * ART_BIBLE 8.1: the anti-photoscan pass, as one `onBeforeCompile` chunk that
+ * every surface in the world runs.
+ *
+ * Five moves, in shading order:
+ *
+ * 1. **Hue** — anything already greenish is pulled toward one fresh green
+ *    (`#8CD264`, hue 0.263). Twelve slightly different olive-khakis is what a
+ *    photoscan library looks like; one green is what a cartoon looks like.
+ * 2. **Saturation** — boosted hard on vegetation, gently on everything else.
+ * 3. **Grey** — surfaces with almost no chroma get pushed warm rather than left
+ *    neutral. Dead grey is the "North Korea" note; nothing here is allowed to be
+ *    a colourless slab.
+ * 4. **Value** — crushed blacks are lifted so shadows read as coloured shade.
+ * 5. **Specular** — flattened on vegetation. A wet plastic sheen on leaves is the
+ *    single loudest photoscan tell, louder than the albedo itself.
+ *
+ * Then a three-band soft posterise on the direct term plus a cool rim, which is
+ * what actually makes it read as drawn rather than lit.
+ *
+ * ### One program, not one per material
+ *
+ * `customProgramCacheKey` is pinned to a *literal* so every material that shares
+ * a shader source also shares a compiled program, instead of three falling back
+ * to `onBeforeCompile.toString()` per material. It is deliberately **not** one
+ * single string for the whole world: the key three builds is
+ * `<base parameters> + customProgramCacheKey`, so two materials that agree on
+ * their base parameters and their key get handed the *same* program. Terrain and
+ * grass both have no map and no vertex colours, so a shared `'cuteGrade'` would
+ * hand the grass the terrain's splat shader. Each distinct *source* therefore
+ * gets its own literal — `cuteGrade`, `cuteGrade|terrain`, `cuteGrade|grass` —
+ * and materials sharing a source share a program.
+ */
+export type CuteGradeOptions = {
+  /** How far green-ish surfaces are pulled onto the one hero green. */
+  hueBias?: number;
+  satBoost?: number;
+  /** Strength of the three-band posterise on the direct light term. */
+  toonMix?: number;
+  /** Cool wrap light on silhouettes. Zero on the ground, which has no silhouette. */
+  rimStrength?: number;
+  rimColor?: number;
+  /** Roughness is remapped into this window: no mirrors, no chalk. */
+  roughRange?: readonly [number, number];
+  /** Program cache key literal — see the note above before changing it. */
+  key?: string;
+};
+
+const CUTE_GRADE_PARS = /* glsl */ `
+uniform float uCuteHueBias;
+uniform float uCuteSatBoost;
+uniform float uCuteToonMix;
+uniform float uCuteRimStrength;
+uniform vec3 uCuteRimColor;
+uniform vec2 uCuteRoughRange;
+
+// How much this fragment reads as living vegetation. Written by the albedo
+// grade and consumed by the specular flatten further down the shader.
+float gCuteNatural = 0.0;
+
+// Plain min/max form, deliberately NOT the popular branch-free
+// mix( vec4( c.bg, K.wz ), vec4( c.gb, K.xy ), step( c.b, c.g ) ) version.
+//
+// That version is miscompiled by ANGLE/D3D11 on Intel Arc: the two-component
+// swizzles inside the vec4 constructors get crossed, so the wrong branch's
+// K component lands in q.z and the function returns 1 - hue. Measured on the
+// live page, ground albedo rgb(30,27,3): the swizzle version reported
+// hsv(0.851, 0.894, 0.118) and round-tripped to rgb(30,3,27) -- an olive
+// meadow rendered violet, and every graded material in the world with it.
+// It only showed up in some programs, because whether the driver hits the bad
+// path depends on surrounding register pressure (dropping the fog chunk from
+// the same shader made it disappear), which is what made it look like a fog
+// bug for so long. Keep this arithmetic explicit.
+vec3 cuteRgbToHsv( vec3 c ) {
+  float cMax = max( c.r, max( c.g, c.b ) );
+  float cMin = min( c.r, min( c.g, c.b ) );
+  float d = cMax - cMin;
+
+  float h = 0.0;
+  if ( d > 1.0e-8 ) {
+    if ( cMax == c.r ) {
+      h = ( c.g - c.b ) / d;
+    } else if ( cMax == c.g ) {
+      h = ( c.b - c.r ) / d + 2.0;
+    } else {
+      h = ( c.r - c.g ) / d + 4.0;
+    }
+    h = fract( h / 6.0 );
+  }
+
+  return vec3( h, d / max( cMax, 1.0e-8 ), cMax );
+}
+
+vec3 cuteHsvToRgb( vec3 c ) {
+  vec4 K = vec4( 1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0 );
+  vec3 p = abs( fract( c.xxx + K.xyz ) * 6.0 - K.www );
+  return c.z * mix( K.xxx, clamp( p - K.xxx, 0.0, 1.0 ), c.y );
+}
+`;
+
+const CUTE_GRADE_ALBEDO = /* glsl */ `
+{
+  vec3 cuteHsv = cuteRgbToHsv( max( diffuseColor.rgb, vec3( 0.0 ) ) );
+
+  // Distance to the hero green, the short way round the wheel.
+  float cuteHueDist = abs( cuteHsv.x - 0.263 );
+  cuteHueDist = min( cuteHueDist, 1.0 - cuteHueDist );
+  gCuteNatural = smoothstep( 0.05, 0.30, cuteHsv.y ) * ( 1.0 - smoothstep( 0.07, 0.24, cuteHueDist ) );
+
+  float cuteDelta = 0.263 - cuteHsv.x;
+  cuteDelta -= floor( cuteDelta + 0.5 );
+  cuteHsv.x = fract( cuteHsv.x + cuteDelta * uCuteHueBias * gCuteNatural );
+
+  cuteHsv.y = clamp( cuteHsv.y * mix( 1.0, uCuteSatBoost, 0.30 + 0.70 * gCuteNatural ), 0.0, 0.94 );
+
+  // Nothing neutral: near-grey surfaces get a warm stone cast instead.
+  float cuteGrey = 1.0 - smoothstep( 0.02, 0.15, cuteHsv.y );
+  cuteHsv.x = mix( cuteHsv.x, 0.085, cuteGrey * 0.70 );
+  cuteHsv.y = max( cuteHsv.y, cuteGrey * 0.085 );
+
+  // Lift crushed blacks. Done on a gamma-ish curve so the lift is perceptual
+  // rather than a flat linear wash over the whole midtone range.
+  float cuteV = sqrt( max( cuteHsv.z, 0.0 ) );
+  cuteV = min( smoothstep( 0.02, 1.0, cuteV ) * 0.94 + 0.10, 1.0 );
+  cuteHsv.z = cuteV * cuteV;
+
+  diffuseColor.rgb = cuteHsvToRgb( cuteHsv );
+}
+`;
+
+const CUTE_GRADE_ROUGHNESS = /* glsl */ `
+roughnessFactor = mix( uCuteRoughRange.x, uCuteRoughRange.y, clamp( roughnessFactor, 0.0, 1.0 ) );
+`;
+
+const CUTE_GRADE_SPECULAR = /* glsl */ `
+material.specularColor *= mix( 1.0, 0.16, gCuteNatural );
+material.specularF90 *= mix( 1.0, 0.35, gCuteNatural );
+`;
+
+const CUTE_GRADE_LIGHT = /* glsl */ `
+{
+  float cuteLum = dot( reflectedLight.directDiffuse, vec3( 0.2126, 0.7152, 0.0722 ) );
+  float cuteT = clamp( cuteLum, 0.0, 1.0 );
+  float cuteBand =
+      smoothstep( 0.10, 0.26, cuteT ) * 0.36
+    + smoothstep( 0.34, 0.50, cuteT ) * 0.32
+    + smoothstep( 0.62, 0.80, cuteT ) * 0.32;
+  // Ratio form: the band is a target luminance, so highlights above the top
+  // band are left alone instead of being crushed by an absolute remap.
+  float cuteRatio = clamp( cuteBand / max( cuteT, 1.0e-3 ), 0.45, 1.55 );
+  reflectedLight.directDiffuse *= mix( 1.0, cuteRatio, uCuteToonMix );
+
+  float cuteRim = pow( clamp( 1.0 - dot( geometryNormal, geometryViewDir ), 0.0, 1.0 ), 3.0 );
+  reflectedLight.indirectDiffuse += uCuteRimColor * ( cuteRim * uCuteRimStrength );
+}
+`;
+
+/**
+ * Installs the grade on a standard material, composing with any patch the caller
+ * already set (terrain and grass both bring their own vertex/albedo work).
+ */
+export function applyCuteGrade(
+  material: THREE.MeshStandardMaterial,
+  options: CuteGradeOptions = {},
+): void {
+  const roughRange = options.roughRange ?? [0.55, 0.82];
+  const uniforms: Record<string, THREE.IUniform> = {
+    uCuteHueBias: { value: options.hueBias ?? 0.55 },
+    uCuteSatBoost: { value: options.satBoost ?? 1.45 },
+    uCuteToonMix: { value: options.toonMix ?? 0.55 },
+    uCuteRimStrength: { value: options.rimStrength ?? 0.35 },
+    uCuteRimColor: { value: new THREE.Color(options.rimColor ?? 0xbfe4ff) },
+    uCuteRoughRange: { value: new THREE.Vector2(roughRange[0], roughRange[1]) },
+  };
+
+  const previous = material.onBeforeCompile;
+  material.onBeforeCompile = (shader, renderer) => {
+    previous.call(material, shader, renderer);
+    Object.assign(shader.uniforms, uniforms);
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>\n${CUTE_GRADE_PARS}`)
+      .replace('#include <color_fragment>', `#include <color_fragment>\n${CUTE_GRADE_ALBEDO}`)
+      .replace(
+        '#include <metalnessmap_fragment>',
+        `#include <metalnessmap_fragment>\n${CUTE_GRADE_ROUGHNESS}`,
+      )
+      .replace(
+        '#include <lights_physical_fragment>',
+        `#include <lights_physical_fragment>\n${CUTE_GRADE_SPECULAR}`,
+      )
+      .replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>\n${CUTE_GRADE_LIGHT}`,
+      );
+  };
+
+  const key = options.key ?? 'cuteGrade';
+  material.customProgramCacheKey = () => key;
+  material.needsUpdate = true;
+}
+
 /**
  * Art-directed replacement for the Kenney nature palette, keyed by the kit's own
  * material names.
@@ -350,6 +554,15 @@ export class AssetLibrary {
           dithering: true,
         });
     material.name = `kit-${kit}`;
+    // Props and buildings speak the same language as the ground. Vegetation runs
+    // the full grade; the city kits keep a little more of their own roughness so
+    // brick and glass do not all read as the same matte plastic.
+    applyCuteGrade(
+      material,
+      usesVertexColor(kit)
+        ? { rimStrength: 0.35, roughRange: [0.58, 0.84] }
+        : { toonMix: 0.42, rimStrength: 0.26, satBoost: 1.28, roughRange: [0.42, 0.86] },
+    );
     this.materials.set(kit, material);
     return material;
   }

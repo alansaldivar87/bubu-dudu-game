@@ -79,6 +79,8 @@ export type InputElements = {
   lookStick: HTMLElement;
   lookKnob: HTMLElement;
   dashButton: HTMLElement;
+  /** Optional on-screen jump button (mobile). Keyboard jump works without it. */
+  jumpButton?: HTMLElement;
   /** Desktop mouse-look surface (the canvas): drag to swing the camera. */
   lookSurface?: HTMLElement;
 };
@@ -93,6 +95,9 @@ export class InputController {
   private lookDragPointer: number | null = null;
 
   private dashDown = false;
+  private jumpDown = false;
+  /** Latched on the rising edge, cleared by consumeJumpPressed(). */
+  private jumpPressed = false;
 
   // Some environments (soft keyboards, IMEs, synthetic events) send an empty
   // event.code; normalize event.key to the equivalent code so input still works.
@@ -105,20 +110,26 @@ export class InputController {
     return key; // ArrowUp etc. already match their code names.
   }
 
+  // Space USED to mean dash. It is now jump, and Shift alone is run/dash — the
+  // motor grew a real jump arc (§4.2) and one key cannot mean both.
   private readonly onKeyDown = (event: KeyboardEvent) => {
     const code = InputController.keyCode(event);
+    const repeat = this.keys.has(code);
     this.keys.add(code);
-    if (code === 'Space' || code === 'ShiftLeft' || code === 'ShiftRight') {
-      this.dashDown = true;
+    if (code === 'Space') {
+      // Rising edge only: holding Space must not re-trigger every frame.
+      if (!repeat && !event.repeat) this.jumpPressed = true;
+      this.jumpDown = true;
+      event.preventDefault(); // stop Space scrolling the page
     }
+    if (code === 'ShiftLeft' || code === 'ShiftRight') this.dashDown = true;
   };
 
   private readonly onKeyUp = (event: KeyboardEvent) => {
     const code = InputController.keyCode(event);
     this.keys.delete(code);
-    if (code === 'Space' || code === 'ShiftLeft' || code === 'ShiftRight') {
-      this.dashDown = false;
-    }
+    if (code === 'Space') this.jumpDown = false;
+    if (code === 'ShiftLeft' || code === 'ShiftRight') this.dashDown = false;
   };
 
   private readonly onDashDown = (event: PointerEvent) => {
@@ -129,6 +140,17 @@ export class InputController {
   private readonly onDashUp = (event: PointerEvent) => {
     event.preventDefault();
     this.dashDown = false;
+  };
+
+  private readonly onJumpDown = (event: PointerEvent) => {
+    event.preventDefault();
+    if (!this.jumpDown) this.jumpPressed = true;
+    this.jumpDown = true;
+  };
+
+  private readonly onJumpUp = (event: PointerEvent) => {
+    event.preventDefault();
+    this.jumpDown = false;
   };
 
   private readonly onLookDragDown = (event: PointerEvent) => {
@@ -161,6 +183,10 @@ export class InputController {
     elements.dashButton.addEventListener('pointerup', this.onDashUp);
     elements.dashButton.addEventListener('pointercancel', this.onDashUp);
     elements.dashButton.addEventListener('pointerleave', this.onDashUp);
+    elements.jumpButton?.addEventListener('pointerdown', this.onJumpDown);
+    elements.jumpButton?.addEventListener('pointerup', this.onJumpUp);
+    elements.jumpButton?.addEventListener('pointercancel', this.onJumpUp);
+    elements.jumpButton?.addEventListener('pointerleave', this.onJumpUp);
     elements.lookSurface?.addEventListener('pointerdown', this.onLookDragDown);
     elements.lookSurface?.addEventListener('pointermove', this.onLookDragMove);
     elements.lookSurface?.addEventListener('pointerup', this.onLookDragUp);
@@ -207,6 +233,17 @@ export class InputController {
     return this.dashDown;
   }
 
+  isJumpHeld(): boolean {
+    return this.jumpDown;
+  }
+
+  /** True once per press; reading it clears the latch (feeds the jump buffer). */
+  consumeJumpPressed(): boolean {
+    const pressed = this.jumpPressed;
+    this.jumpPressed = false;
+    return pressed;
+  }
+
   dispose(): void {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
@@ -216,6 +253,10 @@ export class InputController {
     this.elements.dashButton.removeEventListener('pointerup', this.onDashUp);
     this.elements.dashButton.removeEventListener('pointercancel', this.onDashUp);
     this.elements.dashButton.removeEventListener('pointerleave', this.onDashUp);
+    this.elements.jumpButton?.removeEventListener('pointerdown', this.onJumpDown);
+    this.elements.jumpButton?.removeEventListener('pointerup', this.onJumpUp);
+    this.elements.jumpButton?.removeEventListener('pointercancel', this.onJumpUp);
+    this.elements.jumpButton?.removeEventListener('pointerleave', this.onJumpUp);
     this.elements.lookSurface?.removeEventListener('pointerdown', this.onLookDragDown);
     this.elements.lookSurface?.removeEventListener('pointermove', this.onLookDragMove);
     this.elements.lookSurface?.removeEventListener('pointerup', this.onLookDragUp);

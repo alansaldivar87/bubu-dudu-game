@@ -230,9 +230,17 @@ const LAYERS: readonly Layer[] = [
   },
   {
     id: 'tufts',
-    // Tightened along with the size drop below: ground cover has to be dense to
-    // read as a meadow, and each tuft now covers ~3x less ground than it did.
-    spacing: 3.8,
+    /**
+     * Halved in pitch — a quarter of the density — now that `GrassField` covers
+     * rings 0 and 1 with real blades everywhere the player can stand
+     * (WORLD_STANDARDS 7.3: the kit tuft layer MUST drop to <= 25% where the
+     * grass field is active). Two ground-cover layers at full density is not
+     * twice as lush, it is z-fighting foliage and a doubled triangle bill for
+     * ground the blades already own. What survives is the *punctuation*: a
+     * coarser leaf silhouette every few metres that the uniform blade field
+     * cannot produce on its own.
+     */
+    spacing: 7.6,
     seed: 53,
     // Shin to knee. Previously up to 0.74 — half a character — which is why the
     // meadow read as overgrown rather than as ground the pair walk on.
@@ -247,7 +255,15 @@ const LAYERS: readonly Layer[] = [
   },
   {
     id: 'flowers',
-    spacing: 5.2,
+    /**
+     * Denser and much more widely spread than the tufts they replace. The
+     * density checklist (ART_BIBLE 9, check 5) wants >= 6 distinct hues on
+     * screen: the ground and the blades supply three greens and a straw, and
+     * this layer's six models are the only saturated hero colours out in the
+     * meadow. Under-scattering them is what left the open country reading as
+     * one green field.
+     */
+    spacing: 4.3,
     seed: 71,
     // Deliberately a little taller than the tufts around them — blossoms have to
     // clear the grass or the meadow loses its colour entirely.
@@ -255,9 +271,15 @@ const LAYERS: readonly Layer[] = [
     tilt: 0.12,
     models: [...FLOWERS],
     weight: (c) => {
-      if (c.city > 0.2 || c.field > 0.5 || c.roadDistance < 5.5 || c.slope > 0.35) return 0;
+      if (c.city > 0.2 || c.field > 0.5 || c.roadDistance < 4.5 || c.slope > 0.35) return 0;
+      // Two patch bands at different frequencies: the wide one decides which
+      // part of the meadow is in bloom, the tight one clusters the blossoms
+      // inside it. A single band gives evenly-sprinkled confetti, which reads as
+      // a texture rather than as flowers growing where flowers grow.
       const patch = clamp01(scrubNoise(c.x * 0.024 + 40, c.z * 0.024 - 15) * 0.5 + 0.5);
-      return clamp01(smoothstep(0.52, 0.86, patch) * smoothstep(0.55, -0.2, c.dryness));
+      const cluster = clamp01(scrubNoise(c.x * 0.14 - 12, c.z * 0.14 + 63) * 0.5 + 0.5);
+      const bloom = smoothstep(0.4, 0.74, patch) * (0.35 + 0.85 * smoothstep(0.42, 0.82, cluster));
+      return clamp01(bloom * smoothstep(0.72, -0.35, c.dryness));
     },
   },
   {

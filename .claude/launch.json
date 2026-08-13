@@ -2,6 +2,23 @@
   "version": "0.0.1",
   "configurations": [
     {
+      // Attach to a dev server that is ALREADY on 5188 (another chat, or a
+      // terminal running `npm run dev`). No command => nothing is spawned, so
+      // this never races for the port.
+      //
+      // Prefer this entry whenever 5188 is occupied by a server for THIS repo.
+      // The alternative the tooling suggests -- autoPort: true -- does not work
+      // here: vite.config.ts pins `port: 5188, strictPort: true`, so Vite
+      // ignores the assigned PORT and fails outright. 5188 is also baked into
+      // playwright.config.ts (baseURL), the canvas inspector's default --url,
+      // and CLAUDE.md, so the address is deliberately fixed rather than
+      // incidental.
+      "name": "bubu-dudu-attach",
+      "url": "http://127.0.0.1:5188",
+      "port": 5188
+    },
+    {
+      // Spawns the server. Use when 5188 is free.
       "name": "bubu-dudu-dev",
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev"],

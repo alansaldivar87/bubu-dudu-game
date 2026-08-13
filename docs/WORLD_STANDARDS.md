@@ -106,7 +106,8 @@ head penetrates every wall by 0.26 and the whole doorway analysis below becomes 
 The collision volume MUST match the silhouette the player sees.
 
 **Hard consequence:** the minimum passable gap anywhere in the world is
-`2 × 0.61 + 2 × 0.10 skin = 1.42`. Nothing enterable may be narrower.
+`2 × 0.61 (Dudu capsule radius) + 2 × 0.10 (walk clearance) = 1.42`. Nothing enterable may
+be narrower. (The 0.10 is *clearance*, not the collision `skin`, which is 0.02 — §4.2.)
 
 ### 1.6 The Scale Bible — canonical dimensions
 
@@ -994,6 +995,13 @@ export function buildRoadMesh(
 #### `src/world/RoadSigns.ts` — owner **R**
 
 ```ts
+import type * as THREE from 'three';
+import type { Vec2 } from '../core/types';
+import type { Collider } from '../physics/ColliderWorld';
+import type { AssetLibrary } from './AssetLibrary';
+import type { RoadNetwork } from './RoadNetwork';
+import type { RoadMeshOptions } from './RoadMesh';
+
 export interface SignalAssembly {
   readonly node: number;
   readonly approach: number;
@@ -1304,9 +1312,13 @@ export function createInteriorSystem(
 
 #### `src/systems/NpcDirector.ts` (+ `entities/Npc.ts`, `characters/NpcAppearance.ts`) — owner **N**
 
+> **Prerequisite edit (owner C, one line):** `ChibiSpec` is declared unexported at
+> `CharacterRig.ts:25`. It MUST become `export type ChibiSpec` — `NpcAppearance.ts` imports
+> it. This is the only change `N` needs inside `C`'s files; `C` lands it in L2.
+
 ```ts
 import type * as THREE from 'three';
-import type { Rng, VenueId, FrameContext, GameSystem } from '../core/types';
+import type { Rng, VenueId, GameSystem } from '../core/types';
 import type { SidewalkGraph, RoadNetwork } from '../world/RoadNetwork';
 import type { VenueRegistry, AnchorPoint } from '../world/VenueCatalogue';
 import type { ColliderWorld } from '../physics/ColliderWorld';
@@ -1407,7 +1419,8 @@ A unit test MUST assert zero reserved collisions over 2,000 seeds.
 #### `src/systems/CritterSystem.ts` — owner **N**
 
 ```ts
-import type { Rng, FrameContext, GameSystem } from '../core/types';
+import type * as THREE from 'three';
+import type { Rng, GameSystem } from '../core/types';
 
 export type CritterKind = 'songbird' | 'pigeon' | 'butterfly' | 'bee' | 'duck'
   | 'dragonfly' | 'cat' | 'bunny' | 'fish' | 'frog';

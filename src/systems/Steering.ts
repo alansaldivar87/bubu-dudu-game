@@ -1,0 +1,392 @@
+/**
+ * Sidewalk path following and local avoidance.
+ *
+ * WORLD_STANDARDS §7.3 (NPC seam) + §2.3/§2.5 (through zone, crossings).
+ *
+ * The nav layer is NOT built here. `RoadNetwork.sidewalkGraph()` already ships a
+ * CSR adjacency over the through-zone centre line, an LRU-cached A*, and a
+ * signal-aware `crosswalkPenalty`. This file is the consumer: it turns that graph
+ * into "walks on the sidewalk, stops at the kerb, crosses on the walk interval,
+ * does not walk through the person in front of it".
+ *
+ * The one thing worth knowing about the graph: its node runs sit at
+ * `throughZoneOffset(profile)` = 7.70 gu from a street centre line, and the city
+ * building setback is 8.00 gu, so a townsperson following it is inside the
+ * concrete band and outside every façade by construction. Nobody clips a wall
+ * because nobody is ever asked to.
+ */
+
+import type { RoadNetwork, SidewalkGraph } from '../world/RoadNetwork';
+import type { Npc } from '../entities/Npc';
+
+export type Rng = () => number;
+export interface Vec2 {
+  x: number;
+  z: number;
+}
+
+/** Arrival radius on a path node. Below one stride, or the walk stutters. */
+const ARRIVE_RADIUS = 1.15;
+/** Radians per second. A chibi pivots fast but not instantly. */
+const TURN_RATE = 7.5;
+/** How hard neighbours push each other apart, in m/s per metre of overlap. */
+const SEPARATION_GAIN = 2.6;
+/** Probe phase guaranteed to be inside the red interval (§2.6: walk = first 8 s of 19). */
+const RED_PHASE_PROBE = 0.9;
+
+// ---------------------------------------------------------------------------
+// Nav
+// ---------------------------------------------------------------------------
+
+export interface SidewalkNav {
+  readonly graph: SidewalkGraph;
+  readonly nodeCount: number;
+  nodePosition(node: number, out: Vec2): Vec2;
+  nearestNode(x: number, z: number): number;
+  /** Number of node ids written into `npc.path`. */
+  route(from: number, to: number, out: Int32Array): number;
+  /** A node roughly `radius` away from (x,z), chosen deterministically from `rng`. */
+  wanderTarget(x: number, z: number, radius: number, rng: Rng): number;
+  /** All nodes within `radius`, appended to `out`. Returns the count written. */
+  nodesWithin(x: number, z: number, radius: number, out: number[]): number;
+  /** Seconds an NPC must wait before stepping from `from` into `to`. 0 = go. */
+  crossingDelay(from: number, to: number, elapsed: number): number;
+  /** True when the step from `from` to `to` cuts a carriageway. */
+  isCrossing(from: number, to: number): boolean;
+}
+
+export function createSidewalkNav(roads: RoadNetwork): SidewalkNav {
+  const graph = roads.sidewalkGraph();
+  const nodeCount = graph.nodes.length / 2;
+
+  // CSR slot lookup, memoised: `path()` gives node ids, but `crosswalkPenalty()`
+  // is indexed by adjacency slot, so every step needs the translation.
+  const slotCache = new Map<number, number>();
+  const slotOf = (from: number, to: number): number => {
+    const key = from * nodeCount + to;
+    const hit = slotCache.get(key);
+    if (hit !== undefined) return hit;
+    let slot = -1;
+    for (let k = graph.offsets[from]; k < graph.offsets[from + 1]; k += 1) {
+      if (graph.edges[k] === to) {
+        slot = k;
+        break;
+      }
+    }
+    if (slotCache.size < 4096) slotCache.set(key, slot);
+    return slot;
+  };
+
+  // Which road node controls a given crossing. Resolved lazily and cached: only
+  // the handful of adjacency slots that actually cross a carriageway need it.
+  const signalNodeCache = new Map<number, number>();
+  const signalNodeFor = (slot: number, midX: number, midZ: number): number => {
+    const hit = signalNodeCache.get(slot);
+    if (hit !== undefined) return hit;
+    let best = 0;
+    let bestDistance = Infinity;
+    for (const node of roads.nodes) {
+      const distance = (node.x - midX) ** 2 + (node.z - midZ) ** 2;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = node.id;
+      }
+    }
+    signalNodeCache.set(slot, best);
+    return best;
+  };
+
+  const nodePosition = (node: number, out: Vec2): Vec2 => {
+    out.x = graph.nodes[node * 2];
+    out.z = graph.nodes[node * 2 + 1];
+    return out;
+  };
+
+  const isCrossing = (from: number, to: number): boolean => {
+    const slot = slotOf(from, to);
+    if (slot < 0) return false;
+    // `crosswalkPenalty` returns 0 for a non-crossing slot at ANY phase, and a
+    // positive wait for a crossing slot during red. Probing at a known-red phase
+    // is therefore an exact crossing test through the public API.
+    return graph.crosswalkPenalty(slot, RED_PHASE_PROBE) > 0;
+  };
+
+  return {
+    graph,
+    nodeCount,
+    nodePosition,
+    nearestNode: (x, z) => graph.nearestNode(x, z),
+    route: (from, to, out) => graph.path(from, to, out),
+    isCrossing,
+    crossingDelay(from, to, elapsed) {
+      const slot = slotOf(from, to);
+      if (slot < 0) return 0;
+      if (graph.crosswalkPenalty(slot, RED_PHASE_PROBE) <= 0) return 0;
+      const midX = (graph.nodes[from * 2] + graph.nodes[to * 2]) * 0.5;
+      const midZ = (graph.nodes[from * 2 + 1] + graph.nodes[to * 2 + 1]) * 0.5;
+      const node = signalNodeFor(slot, midX, midZ);
+      return graph.crosswalkPenalty(slot, roads.signalPhase(node, elapsed));
+    },
+    nodesWithin(x, z, radius, out) {
+      const radiusSq = radius * radius;
+      let written = 0;
+      for (let i = 0; i < nodeCount; i += 1) {
+        const dx = graph.nodes[i * 2] - x;
+        const dz = graph.nodes[i * 2 + 1] - z;
+        if (dx * dx + dz * dz <= radiusSq) {
+          out.push(i);
+          written += 1;
+        }
+      }
+      return written;
+    },
+    wanderTarget(x, z, radius, rng) {
+      // Sample an angle and a distance, then snap to the nearest node. Cheaper
+      // and more evenly spread than filtering the whole node list every time.
+      const angle = rng() * Math.PI * 2;
+      const distance = radius * (0.45 + rng() * 0.55);
+      return graph.nearestNode(x + Math.cos(angle) * distance, z + Math.sin(angle) * distance);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Path following
+// ---------------------------------------------------------------------------
+
+const scratchTarget: Vec2 = { x: 0, z: 0 };
+const scratchNode: Vec2 = { x: 0, z: 0 };
+const scratchPrev: Vec2 = { x: 0, z: 0 };
+
+/**
+ * Where on the sidewalk this NPC is actually heading.
+ *
+ * The path node sits on the through-zone CENTRE line. Walking exactly on it turns
+ * a busy street into a single-file queue, so each NPC carries a fixed lateral
+ * offset (`npc.lateral`, |offset| <= 1.15 so it stays inside the 2.60 through
+ * zone) applied perpendicular to the segment it is currently walking.
+ */
+function resolveTarget(nav: SidewalkNav, npc: Npc, out: Vec2): void {
+  const node = npc.path[npc.pathIndex];
+  nav.nodePosition(node, scratchNode);
+  out.x = scratchNode.x;
+  out.z = scratchNode.z;
+  if (npc.pathIndex === 0 || npc.crossing) return;
+
+  nav.nodePosition(npc.path[npc.pathIndex - 1], scratchPrev);
+  const dx = scratchNode.x - scratchPrev.x;
+  const dz = scratchNode.z - scratchPrev.z;
+  const length = Math.hypot(dx, dz);
+  if (length < 1e-4) return;
+  out.x += (-dz / length) * npc.lateral;
+  out.z += (dx / length) * npc.lateral;
+}
+
+export interface StepResult {
+  /** False once the path is exhausted, so the director can pick a new goal. */
+  readonly active: boolean;
+  readonly waiting: boolean;
+}
+
+/**
+ * Advance one NPC along its path for `delta` seconds.
+ *
+ * `delta` is the NPC's own brain interval, not the frame delta — a T2 agent
+ * thinks at 2 Hz and moves half a second at a time. Everything here is therefore
+ * written to be correct at large steps: no per-frame easing, no assumption that
+ * `delta` is small enough to miss a node (the arrival test is a distance test, and
+ * the position is clamped to the target when the step would overshoot it).
+ */
+export function stepAlongPath(
+  npc: Npc,
+  nav: SidewalkNav,
+  delta: number,
+  elapsed: number,
+  speedScale = 1,
+): StepResult {
+  if (delta <= 0) return { active: npc.hasPath, waiting: npc.crossingWait > 0 };
+
+  if (npc.crossingWait > 0) {
+    npc.crossingWait -= delta;
+    npc.speed = 0;
+    npc.velocityX = 0;
+    npc.velocityZ = 0;
+    if (npc.crossingWait > 0) return { active: true, waiting: true };
+  }
+
+  if (!npc.hasPath) {
+    npc.speed = 0;
+    npc.velocityX = 0;
+    npc.velocityZ = 0;
+    return { active: false, waiting: false };
+  }
+
+  let remaining = delta;
+  let guard = 0;
+  while (remaining > 1e-4 && npc.hasPath && guard < 32) {
+    guard += 1;
+    resolveTarget(nav, npc, scratchTarget);
+    const dx = scratchTarget.x - npc.x;
+    const dz = scratchTarget.z - npc.z;
+    const distance = Math.hypot(dx, dz);
+
+    if (distance < ARRIVE_RADIUS) {
+      npc.pathIndex += 1;
+      if (!npc.hasPath) break;
+      // Kerb check happens on ARRIVAL at the node before a crossing, which is
+      // exactly where a pedestrian stops. Checking mid-step would leave them
+      // frozen in the middle of the carriageway.
+      const from = npc.path[npc.pathIndex - 1];
+      const to = npc.path[npc.pathIndex];
+      npc.crossing = nav.isCrossing(from, to);
+      if (npc.crossing) {
+        const wait = nav.crossingDelay(from, to, elapsed);
+        if (wait > 0) {
+          npc.crossingWait = wait;
+          npc.speed = 0;
+          npc.velocityX = 0;
+          npc.velocityZ = 0;
+          return { active: true, waiting: true };
+        }
+      }
+      continue;
+    }
+
+    const speed = npc.spec.walkSpeed * speedScale;
+    const travel = Math.min(speed * remaining, distance);
+    const inverse = 1 / distance;
+    npc.x += dx * inverse * travel;
+    npc.z += dz * inverse * travel;
+    npc.velocityX = dx * inverse * speed;
+    npc.velocityZ = dz * inverse * speed;
+    npc.speed = speed;
+    remaining -= travel / Math.max(speed, 1e-3);
+  }
+
+  if (!npc.hasPath) {
+    npc.speed = 0;
+    npc.velocityX = 0;
+    npc.velocityZ = 0;
+    return { active: false, waiting: false };
+  }
+  return { active: true, waiting: false };
+}
+
+/** Ease the visual heading toward the velocity. Modelled facing -Z, like the rigs. */
+export function faceVelocity(npc: Npc, delta: number): void {
+  if (npc.speed < 0.05) return;
+  const desired = Math.atan2(-npc.velocityX, -npc.velocityZ);
+  let difference = desired - npc.heading;
+  while (difference > Math.PI) difference -= Math.PI * 2;
+  while (difference < -Math.PI) difference += Math.PI * 2;
+  const maximum = TURN_RATE * delta;
+  npc.heading += Math.max(-maximum, Math.min(maximum, difference));
+}
+
+// ---------------------------------------------------------------------------
+// Local avoidance
+// ---------------------------------------------------------------------------
+
+/**
+ * Uniform-grid neighbour lookup over the live population.
+ *
+ * Rebuilt every simulation tick. 90 agents in 4 gu cells is a few hundred bytes
+ * of churn and removes the O(n^2) that a naive separation pass would cost.
+ */
+export class AgentGrid {
+  private readonly cells = new Map<number, number[]>();
+  private readonly cellSize: number;
+
+  constructor(cellSize = 4) {
+    this.cellSize = cellSize;
+  }
+
+  private key(x: number, z: number): number {
+    const cx = Math.floor(x / this.cellSize);
+    const cz = Math.floor(z / this.cellSize);
+    // 16-bit fold; the world is 512 gu so the cell index fits comfortably.
+    return ((cx & 0xffff) << 16) | (cz & 0xffff);
+  }
+
+  clear(): void {
+    this.cells.clear();
+  }
+
+  insert(index: number, x: number, z: number): void {
+    const key = this.key(x, z);
+    const bucket = this.cells.get(key);
+    if (bucket) bucket.push(index);
+    else this.cells.set(key, [index]);
+  }
+
+  forEachNear(x: number, z: number, visit: (index: number) => void): void {
+    const cx = Math.floor(x / this.cellSize);
+    const cz = Math.floor(z / this.cellSize);
+    for (let ox = -1; ox <= 1; ox += 1) {
+      for (let oz = -1; oz <= 1; oz += 1) {
+        const bucket = this.cells.get((((cx + ox) & 0xffff) << 16) | ((cz + oz) & 0xffff));
+        if (!bucket) continue;
+        for (const index of bucket) visit(index);
+      }
+    }
+  }
+}
+
+/**
+ * Push overlapping neighbours apart along the line between them.
+ *
+ * Deliberately NOT full RVO. Sidewalk pedestrians on a shared path graph mostly
+ * need "do not stand inside each other"; anything cleverer costs frame time to
+ * solve a problem the path graph has already mostly solved, and RVO's iterative
+ * solve is a determinism liability the moment agent order changes.
+ */
+export function applySeparation(
+  npcs: readonly Npc[],
+  active: readonly number[],
+  grid: AgentGrid,
+  delta: number,
+): void {
+  grid.clear();
+  for (const index of active) grid.insert(index, npcs[index].x, npcs[index].z);
+
+  for (const index of active) {
+    const self = npcs[index];
+    let pushX = 0;
+    let pushZ = 0;
+    grid.forEachNear(self.x, self.z, (other) => {
+      if (other === index) return;
+      const peer = npcs[other];
+      const dx = self.x - peer.x;
+      const dz = self.z - peer.z;
+      const minimum = self.spec.radius + peer.spec.radius;
+      const distanceSq = dx * dx + dz * dz;
+      if (distanceSq >= minimum * minimum || distanceSq < 1e-6) return;
+      const distance = Math.sqrt(distanceSq);
+      const overlap = (minimum - distance) / minimum;
+      pushX += (dx / distance) * overlap;
+      pushZ += (dz / distance) * overlap;
+    });
+    if (pushX === 0 && pushZ === 0) continue;
+    const scale = SEPARATION_GAIN * delta;
+    self.x += pushX * scale;
+    self.z += pushZ * scale;
+  }
+}
+
+/**
+ * Keep a townsperson out of the player's personal space.
+ *
+ * One-directional on purpose: the player is never displaced by an NPC. A game
+ * where the crowd can shove you is a game where you can be pushed off a bridge.
+ */
+export function avoidPoint(npc: Npc, x: number, z: number, radius: number, delta: number): void {
+  const dx = npc.x - x;
+  const dz = npc.z - z;
+  const minimum = radius + npc.spec.radius;
+  const distanceSq = dx * dx + dz * dz;
+  if (distanceSq >= minimum * minimum || distanceSq < 1e-6) return;
+  const distance = Math.sqrt(distanceSq);
+  const push = ((minimum - distance) / minimum) * SEPARATION_GAIN * delta * 2;
+  npc.x += (dx / distance) * push;
+  npc.z += (dz / distance) * push;
+}

@@ -1,0 +1,906 @@
+import * as THREE from 'three';
+import { applyCuteGrade } from './AssetLibrary';
+import { markNoOutline, markOutlined } from './outline';
+import {
+  SIGNAL_CYCLE_SECONDS,
+  roadProfile,
+  type FurnitureSlot,
+  type RoadIntersection,
+  type RoadNetwork,
+  type Vec2,
+} from './RoadNetwork';
+import { heightAt } from './worldMap';
+import { createSeededRandom } from '../utils/random';
+
+/**
+ * Everything that stands ON the road surface: traffic signals, stop signs,
+ * street-name blades, and the §3 furniture cadence — lamps, benches, bins,
+ * planters, hydrants.
+ *
+ * Two merged meshes carry the lot:
+ *
+ * - **`road-street-furniture`** (`MeshStandardMaterial` + cute grade) is every
+ *   lit part. It is chunked on a 100-unit grid so each chunk stays under the
+ *   outline system's 90-unit source radius and the props actually get their ink
+ *   line; if the town ever spreads far enough to need more than
+ *   `MAX_FURNITURE_CHUNKS`, the chunks collapse into one mesh and the ink is
+ *   traded away rather than the draw-call budget.
+ * - **`road-signal-lamps`** (`MeshBasicMaterial`, unlit) is every lens and lamp
+ *   glow. Unlit is the point: a signal lens that takes a shadow reads as a dead
+ *   bulb. `update(elapsed)` rewrites this one colour attribute — the whole
+ *   town's signals animate inside a single draw call and a single upload, and
+ *   only when a head actually changes state.
+ *
+ * Nothing here is styled municipal-realistic. Posts taper, corners are elbows
+ * rather than mitres, every member clears the 0.10 minimum thickness, and the
+ * palette is the ART_BIBLE §6 list.
+ */
+
+export type GroundSampler = (x: number, z: number) => number;
+export type RoadCollider = { x: number; z: number; radius: number };
+
+export type SignalState = 'green' | 'amber' | 'red';
+
+export interface RoadSignsOptions {
+  readonly ground?: GroundSampler;
+  readonly surfaceOffset?: number;
+  readonly seed?: number;
+  /**
+   * Fraction of §3 furniture stations to populate, 0.2 - 1. Signals, stop signs
+   * and street-name blades are NOT affected — those are legally-legible street
+   * geometry, not decoration, and thinning them would change what the street
+   * means. 1 (default) is the §3 cadence; mobile should pass ~0.45.
+   *
+   * Decimation is by station index, not RNG, so a lower density removes props
+   * evenly down the kerb instead of leaving clumps and gaps.
+   */
+  readonly density?: number;
+}
+
+export interface RoadSignsOutput {
+  readonly group: THREE.Group;
+  readonly meshes: readonly THREE.Mesh[];
+  readonly colliders: readonly RoadCollider[];
+  readonly triangles: number;
+  readonly drawCalls: number;
+  readonly signals: number;
+  readonly stopSigns: number;
+  readonly props: number;
+  /** Advances the signal cycle. Cheap: writes only on a state change. */
+  update(elapsedSeconds: number): void;
+}
+
+// ---------------------------------------------------------------------------
+// Palette (ART_BIBLE §6)
+// ---------------------------------------------------------------------------
+
+const ESPRESSO = 0x332621;
+const IRON = 0x3d2f29;
+const WARM_SAND = 0xede0c6;
+const BISCUIT = 0xc89878;
+const TOFFEE = 0xa87a5c;
+const COCOA_SOIL = 0x8a6b4f;
+const BUTTER = 0xffd866;
+const MINT = 0xa6e3cb;
+const STRAWBERRY = 0xf1738c;
+const SAGE_STONE = 0xb9c4a8;
+const CUTE_GRASS = 0x8cd264;
+const DEEP_LEAF = 0x4f9e44;
+
+/** Lit lens colours, and the same hue crushed toward the housing when dark. */
+const LENS_ON: Record<SignalState, number> = {
+  red: STRAWBERRY,
+  amber: BUTTER,
+  green: CUTE_GRASS,
+};
+const LENS_OFF: Record<SignalState, number> = {
+  red: 0x5a3b41,
+  amber: 0x5c4c33,
+  green: 0x36452f,
+};
+
+// ---------------------------------------------------------------------------
+// Standard dimensions (§2.6 / §2.7 / §3)
+// ---------------------------------------------------------------------------
+
+const CURB_HEIGHT = 0.15;
+/** §2.6: pole 6.00 tall, 0.22 diameter, standing 0.60 behind the curb face. */
+const SIGNAL_POLE_HEIGHT = 6.0;
+const SIGNAL_POLE_RADIUS = 0.11;
+const SIGNAL_SETBACK = 0.6;
+/** §2.6: mast reach 6.40 with a 0.60 elbow — §7.1 bans a mitred corner here. */
+const MAST_REACH = 6.4;
+const MAST_ELBOW = 0.6;
+const MAST_RADIUS = 0.09;
+/** §2.6: vehicle head 0.45 W x 1.20 H x 0.30 D, bottom edge at 4.50. */
+const HEAD_WIDTH = 0.45;
+const HEAD_HEIGHT = 1.2;
+const HEAD_DEPTH = 0.3;
+const HEAD_BOTTOM = 4.5;
+/** §2.6: lens 0.35 diameter protruding 0.06, with a 0.10 visor brim. */
+const LENS_RADIUS = 0.175;
+const LENS_DEPTH = 0.06;
+const VISOR_BRIM = 0.1;
+/** §2.6: pedestrian head 0.50 x 0.45, bottom edge at 2.40. */
+const PED_WIDTH = 0.5;
+const PED_HEIGHT = 0.45;
+const PED_BOTTOM = 2.4;
+/** §2.7: stop octagon 0.90 across, bottom edge at 2.10. */
+const STOP_ACROSS = 0.9;
+const STOP_BOTTOM = 2.1;
+/** §2.7: street-name blade 0.30 x 1.60, top edge at 3.00. */
+const BLADE_HEIGHT = 0.3;
+const BLADE_LENGTH = 1.6;
+const BLADE_TOP = 3.0;
+
+/** §3 lateral offsets, measured from the curb face into the furniture zone. */
+const OFFSET_LAMP = 0.5;
+const OFFSET_PLANTER = 0.6;
+const OFFSET_BENCH = 0.7;
+const OFFSET_BIN = 0.5;
+const OFFSET_HYDRANT = 0.35;
+
+/**
+ * Chunking: a 120-unit cell has an 85-unit half-diagonal, which is the largest
+ * cell that still clears `WorldOutlines`' 90-unit `maxSourceRadius` once the
+ * 6-unit prop height is folded in. Bigger cells would silently lose the ink.
+ */
+const CHUNK_SIZE = 120;
+const MAX_FURNITURE_CHUNKS = 5;
+
+// ---------------------------------------------------------------------------
+// Signal timing (§2.6)
+// ---------------------------------------------------------------------------
+
+/**
+ * §2.6 lists green 8 / amber 2 / red 8 / all-red 1 = 19 s. Those four numbers
+ * describe one approach, and two approaches cannot both have them inside a
+ * 19 s cycle (8 + 2 + 1 per phase is 22). The cycle length is the harder
+ * constraint — traffic timing is what the NPC crossing logic will key off — so
+ * the cycle stays exactly `SIGNAL_CYCLE_SECONDS` and amber gives up the 0.5 s:
+ * green 8.0, amber 1.5, clearance 0, half-cycle 9.5, two phases, 19.0 total.
+ */
+const PHASE_LENGTH = SIGNAL_CYCLE_SECONDS / 2;
+const GREEN_SECONDS = 8.0;
+const AMBER_SECONDS = 1.5;
+
+/**
+ * Deterministic: same node, same axis, same clock, same lens. No RNG, no
+ * per-frame state, so a screenshot at t = 12.0 is identical every run.
+ *
+ * @param axis 0 for the east-west approaches, 1 for north-south.
+ * @param offset the node's own `signalOffset`, so a grid does not pulse in lockstep.
+ */
+export function signalPhase(axis: 0 | 1, offset: number, elapsed: number): SignalState {
+  const cycle = SIGNAL_CYCLE_SECONDS;
+  let t = (elapsed + offset * cycle) % cycle;
+  if (t < 0) t += cycle;
+  const local = t - axis * PHASE_LENGTH;
+  const phase = ((local % cycle) + cycle) % cycle;
+  if (phase < GREEN_SECONDS) return 'green';
+  if (phase < GREEN_SECONDS + AMBER_SECONDS) return 'amber';
+  return 'red';
+}
+
+// ---------------------------------------------------------------------------
+// Merge buffers
+// ---------------------------------------------------------------------------
+
+interface VertexRange {
+  readonly start: number;
+  readonly count: number;
+}
+
+class PropBatch {
+  private readonly positions: number[] = [];
+  private readonly normals: number[] = [];
+  private readonly colors: number[] = [];
+  private readonly indices: number[] = [];
+  private vertices = 0;
+  private faces = 0;
+
+  private readonly normalMatrix = new THREE.Matrix3();
+  private readonly vector = new THREE.Vector3();
+  private readonly color = new THREE.Color();
+
+  get triangles(): number {
+    return this.faces;
+  }
+
+  get isEmpty(): boolean {
+    return this.faces === 0;
+  }
+
+  /** Returns the vertex range so a caller can recolour this part later. */
+  add(geometry: THREE.BufferGeometry, matrix: THREE.Matrix4, hex: number): VertexRange {
+    const position = geometry.getAttribute('position');
+    const normal = geometry.getAttribute('normal');
+    const index = geometry.getIndex();
+    this.normalMatrix.getNormalMatrix(matrix);
+    this.color.set(hex);
+
+    const start = this.vertices;
+    for (let i = 0; i < position.count; i += 1) {
+      this.vector.fromBufferAttribute(position as THREE.BufferAttribute, i).applyMatrix4(matrix);
+      this.positions.push(this.vector.x, this.vector.y, this.vector.z);
+      this.vector
+        .fromBufferAttribute(normal as THREE.BufferAttribute, i)
+        .applyMatrix3(this.normalMatrix)
+        .normalize();
+      this.normals.push(this.vector.x, this.vector.y, this.vector.z);
+      this.colors.push(this.color.r, this.color.g, this.color.b);
+    }
+
+    if (index) {
+      for (let i = 0; i < index.count; i += 1) this.indices.push(start + index.getX(i));
+      this.faces += index.count / 3;
+    } else {
+      for (let i = 0; i < position.count; i += 1) this.indices.push(start + i);
+      this.faces += position.count / 3;
+    }
+    this.vertices += position.count;
+    return { start, count: position.count };
+  }
+
+  /** Concatenates another batch; both are already in world space. */
+  absorb(other: PropBatch): void {
+    const base = this.vertices;
+    for (const v of other.positions) this.positions.push(v);
+    for (const v of other.normals) this.normals.push(v);
+    for (const v of other.colors) this.colors.push(v);
+    for (const i of other.indices) this.indices.push(base + i);
+    this.vertices += other.vertices;
+    this.faces += other.faces;
+  }
+
+  build(): THREE.BufferGeometry | null {
+    if (this.faces === 0) return null;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute(
+      'position',
+      new THREE.BufferAttribute(Float32Array.from(this.positions), 3),
+    );
+    geometry.setAttribute('normal', new THREE.BufferAttribute(Float32Array.from(this.normals), 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(Float32Array.from(this.colors), 3));
+    geometry.setIndex(
+      new THREE.BufferAttribute(
+        this.vertices > 65535 ? Uint32Array.from(this.indices) : Uint16Array.from(this.indices),
+        1,
+      ),
+    );
+    geometry.computeBoundingSphere();
+    geometry.computeBoundingBox();
+    return geometry;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry kit — §7.1: tapered posts, elbows not mitres, nothing under 0.10
+// ---------------------------------------------------------------------------
+
+const geometryCache = new Map<string, THREE.BufferGeometry>();
+
+function cached(key: string, make: () => THREE.BufferGeometry): THREE.BufferGeometry {
+  const hit = geometryCache.get(key);
+  if (hit) return hit;
+  const made = make();
+  geometryCache.set(key, made);
+  return made;
+}
+
+/**
+ * A post that stands on y = 0 and tapers toward the top. §7.1 bans box legs.
+ *
+ * `open` drops both end caps, which is half the triangles of a 6-sided post
+ * (12 instead of 24). Pass it only where BOTH ends are covered — buried in the
+ * ground at the bottom and capped by the next primitive at the top — because a
+ * front-side material shows sky through an uncovered hole. At the §1.7 district
+ * size there are ~600 posts on the street, so this is ~7,000 triangles that
+ * nothing can see.
+ */
+function post(
+  radius: number,
+  height: number,
+  taper = 0.82,
+  segments = 6,
+  open = false,
+): THREE.BufferGeometry {
+  return cached(`post:${radius}:${height}:${taper}:${segments}:${open}`, () => {
+    const g = new THREE.CylinderGeometry(radius * taper, radius, height, segments, 1, open);
+    g.translate(0, height / 2, 0);
+    return g;
+  });
+}
+
+function slab(w: number, h: number, d: number): THREE.BufferGeometry {
+  return cached(`slab:${w}:${h}:${d}`, () => new THREE.BoxGeometry(w, h, d));
+}
+
+/** A disc facing +Z — lenses, lamp glow, sign faces. */
+function disc(radius: number, depth: number, segments = 8): THREE.BufferGeometry {
+  return cached(`disc:${radius}:${depth}:${segments}`, () => {
+    const g = new THREE.CylinderGeometry(radius, radius, depth, segments, 1, false);
+    g.rotateX(Math.PI / 2);
+    return g;
+  });
+}
+
+/**
+ * A quarter-round pipe elbow centred on its own arc centre: the arc enters at
+ * `(+radius, 0)` travelling +Y and leaves at `(0, +radius)` travelling -X, which
+ * is exactly a post turning left into a mast arm. `TorusGeometry`'s default arc
+ * already runs 0 -> pi/2, so no rotation is needed and none is applied.
+ */
+function elbow(radius: number, tube: number): THREE.BufferGeometry {
+  return cached(
+    `elbow:${radius}:${tube}`,
+    () => new THREE.TorusGeometry(radius, tube, 4, 4, Math.PI / 2),
+  );
+}
+
+/** Rotates a +Y post so it runs along -X (mast arms). */
+function armMinusX(): THREE.Matrix4 {
+  return new THREE.Matrix4().makeRotationZ(Math.PI / 2);
+}
+
+/** Rotates a +Y post so it runs along +Z (lamp arms reach over the road). */
+function armPlusZ(): THREE.Matrix4 {
+  return new THREE.Matrix4().makeRotationX(Math.PI / 2);
+}
+
+function blob(radius: number): THREE.BufferGeometry {
+  return cached(`blob:${radius}`, () => new THREE.IcosahedronGeometry(radius, 0));
+}
+
+// ---------------------------------------------------------------------------
+// Build
+// ---------------------------------------------------------------------------
+
+interface LensRecord {
+  readonly range: VertexRange;
+  readonly kind: SignalState;
+  readonly axis: 0 | 1;
+  readonly offset: number;
+}
+
+const UP = new THREE.Vector3(0, 1, 0);
+
+export function buildRoadSigns(
+  network: RoadNetwork,
+  options: RoadSignsOptions = {},
+): RoadSignsOutput {
+  const ground = options.ground ?? heightAt;
+  const surfaceOffset = options.surfaceOffset ?? 0.03;
+  const rng = createSeededRandom(options.seed ?? 0x5d0a1);
+
+  const chunks = new Map<string, PropBatch>();
+  const glow = new PropBatch();
+  const lenses: LensRecord[] = [];
+  const colliders: RoadCollider[] = [];
+
+  const chunkFor = (x: number, z: number): PropBatch => {
+    const key = `${Math.floor(x / CHUNK_SIZE)}:${Math.floor(z / CHUNK_SIZE)}`;
+    let batch = chunks.get(key);
+    if (!batch) {
+      batch = new PropBatch();
+      chunks.set(key, batch);
+    }
+    return batch;
+  };
+
+  /** Sidewalk top: the ribbon surface plus the curb the props stand behind. */
+  const walkY = (x: number, z: number): number => ground(x, z) + surfaceOffset + CURB_HEIGHT;
+
+  const basis = new THREE.Matrix4();
+  const local = new THREE.Matrix4();
+  const placed = new THREE.Matrix4();
+  const xAxis = new THREE.Vector3();
+  const zAxis = new THREE.Vector3();
+
+  /**
+   * Frame for a prop standing at (x, z) facing `facing`. Local +Z is the facing
+   * direction, local +Y is up, local +X follows from the right-handed cross so
+   * an author can reason in "front / up / left" and never in world space.
+   */
+  const frame = (x: number, y: number, z: number, facing: Vec2): THREE.Matrix4 => {
+    zAxis.set(facing.x, 0, facing.z).normalize();
+    xAxis.copy(UP).cross(zAxis).normalize();
+    basis.makeBasis(xAxis, UP, zAxis);
+    basis.setPosition(x, y, z);
+    return basis;
+  };
+
+  const put = (
+    batch: PropBatch,
+    geometry: THREE.BufferGeometry,
+    place: THREE.Matrix4,
+    offset: THREE.Matrix4 | null,
+    hex: number,
+  ): VertexRange => {
+    placed.copy(place);
+    if (offset) placed.multiply(offset);
+    return batch.add(geometry, placed, hex);
+  };
+
+  const translate = (x: number, y: number, z: number): THREE.Matrix4 =>
+    local.identity().makeTranslation(x, y, z);
+
+  // -------------------------------------------------------------------------
+  // Traffic signals and stop signs
+  // -------------------------------------------------------------------------
+
+  let signalCount = 0;
+  let stopCount = 0;
+
+  for (const intersection of network.intersections()) {
+    if (intersection.control === 'none') continue;
+    const node = network.nodes[intersection.node];
+    const offset = node ? node.signalOffset : 0;
+
+    for (let i = 0; i < intersection.legs.length; i += 1) {
+      const leg = intersection.legs[i];
+      if (leg.curbHeight <= 0) continue;
+      const facing = leg.direction;
+      const axis: 0 | 1 = Math.abs(facing.x) >= Math.abs(facing.z) ? 0 : 1;
+
+      if (intersection.control === 'signal') {
+        // The mast stands on the +normal corner so its arm reaches back across
+        // this leg's own carriageway: 5.40 + 0.60 setback minus 6.40 of reach
+        // leaves the head 0.40 past the centre line, over the approach lanes.
+        const base = cornerPoint(intersection, leg, leg.halfWidth + SIGNAL_SETBACK, 0.4);
+        buildSignalMast(
+          chunkFor(base.x, base.z),
+          glow,
+          lenses,
+          frame(base.x, walkY(base.x, base.z), base.z, facing),
+          put,
+          translate,
+          axis,
+          offset,
+          i === 0 ? intersection : null,
+        );
+        colliders.push({ x: base.x, z: base.z, radius: 0.34 });
+        signalCount += 1;
+      } else {
+        // Stop signs go on the driver's right, so they sit on the -normal corner.
+        const base = cornerPoint(intersection, leg, -(leg.halfWidth + SIGNAL_SETBACK), 0.4);
+        const batch = chunkFor(base.x, base.z);
+        const place = frame(base.x, walkY(base.x, base.z), base.z, facing);
+        const height = STOP_BOTTOM + STOP_ACROSS;
+        // Open: the foot is in the sidewalk and the octagon caps the head.
+        put(batch, post(0.055, height, 0.9, 6, true), place, null, IRON);
+        // An 8-sided cylinder laid on its face IS the octagon — no custom shape,
+        // and its extruded rim gives the sign a readable edge from any angle.
+        // A separate cream border disc was cut: 28 triangles x 98 signs bought
+        // nothing at the distance these are ever seen from.
+        put(
+          batch,
+          disc(STOP_ACROSS / 2, 0.08, 8),
+          place,
+          translate(0, STOP_BOTTOM + STOP_ACROSS / 2, 0.05),
+          STRAWBERRY,
+        );
+        if (i === 0) buildBlades(batch, place, put, translate, intersection);
+        colliders.push({ x: base.x, z: base.z, radius: 0.28 });
+        stopCount += 1;
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Street furniture on the §3 cadence
+  // -------------------------------------------------------------------------
+
+  const slots = network.furnitureSlots();
+  const density = Math.min(1, Math.max(0.2, options.density ?? 1));
+  let props = 0;
+  let station = -1;
+  let lastKey = '';
+  for (const slot of slots) {
+    // Slots arrive in pairs (one per side) walking each span, so a rising
+    // station index is exactly the arc-length step and needs no re-derivation.
+    const key = `${slot.edge}:${slot.t.toFixed(5)}`;
+    if (key !== lastKey) {
+      station += 1;
+      lastKey = key;
+    }
+    // Even decimation: a station survives when it advances the density lattice,
+    // which keeps ceil(n * density) of every n consecutive stations, spread.
+    if (density < 1 && Math.floor(station * density) === Math.floor((station - 1) * density)) {
+      continue;
+    }
+    // §3 staggers the lamp line: every station gets exactly one lamp, on the
+    // side opposite the previous station, so a walk down either kerb passes a
+    // lamp roughly every 30 units and the two sides interleave at ~15.
+    const lampSide = station % 2 === 0 ? 1 : -1;
+    const isLamp = slot.side === lampSide;
+    // The other kerb gets a piece of furniture on half the stations, and which
+    // kerb that is alternates with the lamp line, so benches and planters do not
+    // all end up down one side of the street.
+    const wantOther = Math.floor(station / 2) % 2 === 0;
+    if (!isLamp && !wantOther) continue;
+
+    const geom = slotFrame(network, slot);
+    if (!geom) continue;
+    const kind = isLamp ? 0 : 1 + (station % 5);
+    const jitter = (rng() - 0.5) * 0.18;
+
+    const place = (lateral: number): THREE.Matrix4 => {
+      const x = geom.centre.x + geom.outward.x * (geom.halfWidth + lateral);
+      const z = geom.centre.z + geom.outward.z * (geom.halfWidth + lateral);
+      const facing = { x: -geom.outward.x, z: -geom.outward.z };
+      const m = frame(x, walkY(x, z), z, facing);
+      m.multiply(new THREE.Matrix4().makeRotationY(jitter));
+      return m;
+    };
+
+    if (kind === 0) {
+      const at = place(OFFSET_LAMP);
+      const p = positionOf(at);
+      buildLamp(chunkFor(p.x, p.z), glow, at, put, translate);
+      colliders.push({ x: p.x, z: p.z, radius: 0.26 });
+    } else if (kind === 1 || kind === 4) {
+      const at = place(OFFSET_PLANTER);
+      const p = positionOf(at);
+      buildPlanter(chunkFor(p.x, p.z), at, put, translate, rng);
+      colliders.push({ x: p.x, z: p.z, radius: 0.72 });
+    } else if (kind === 2) {
+      const at = place(OFFSET_BENCH);
+      const p = positionOf(at);
+      buildBench(chunkFor(p.x, p.z), at, put, translate);
+      colliders.push({ x: p.x, z: p.z, radius: 0.8 });
+    } else if (rng() < 0.6) {
+      const at = place(OFFSET_BIN);
+      const p = positionOf(at);
+      buildBin(chunkFor(p.x, p.z), at, put, translate);
+      colliders.push({ x: p.x, z: p.z, radius: 0.34 });
+    } else {
+      const at = place(OFFSET_HYDRANT);
+      const p = positionOf(at);
+      buildHydrant(chunkFor(p.x, p.z), at, put, translate);
+      colliders.push({ x: p.x, z: p.z, radius: 0.28 });
+    }
+    props += 1;
+  }
+
+  // -------------------------------------------------------------------------
+  // Meshes
+  // -------------------------------------------------------------------------
+
+  const group = new THREE.Group();
+  group.name = 'road-street-furniture';
+  const meshes: THREE.Mesh[] = [];
+
+  const material = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    // §4.1 painted metal sits at 0.45-0.60; the wood and stone props share the
+    // mesh, so the grade's roughness range carries the rest of the variation.
+    roughness: 0.55,
+    metalness: 0,
+    dithering: true,
+  });
+  material.name = 'road-street-furniture';
+  applyCuteGrade(material, { rimStrength: 0.35, roughRange: [0.45, 0.9] });
+
+  // Chunked while that keeps the ink line affordable; collapsed to one mesh the
+  // moment the chunk count would cost more draw calls than the ink is worth.
+  const populated = [...chunks.values()].filter((batch) => !batch.isEmpty);
+  const chunkList = populated.length > MAX_FURNITURE_CHUNKS ? [mergeChunks(populated)] : populated;
+
+  let triangles = 0;
+  for (let i = 0; i < chunkList.length; i += 1) {
+    const geometry = chunkList[i].build();
+    if (!geometry) continue;
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.name = `road-furniture-${i}`;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    markOutlined(mesh);
+    group.add(mesh);
+    meshes.push(mesh);
+    triangles += chunkList[i].triangles;
+  }
+
+  let colorAttribute: THREE.BufferAttribute | null = null;
+  const glowGeometry = glow.build();
+  if (glowGeometry) {
+    const glowMaterial = new THREE.MeshBasicMaterial({ vertexColors: true, toneMapped: false });
+    glowMaterial.name = 'road-signal-lamps';
+    const mesh = new THREE.Mesh(glowGeometry, glowMaterial);
+    mesh.name = 'road-signal-lamps';
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    // A lens is a sticker: unlit, and never given an ink line of its own.
+    markNoOutline(mesh);
+    group.add(mesh);
+    meshes.push(mesh);
+    triangles += glow.triangles;
+    colorAttribute = glowGeometry.getAttribute('color') as THREE.BufferAttribute;
+  }
+
+  const lastState = new Map<number, SignalState>();
+  const scratch = new THREE.Color();
+
+  const update = (elapsedSeconds: number): void => {
+    if (!colorAttribute) return;
+    let dirty = false;
+    for (let i = 0; i < lenses.length; i += 1) {
+      const lens = lenses[i];
+      const state = signalPhase(lens.axis, lens.offset, elapsedSeconds);
+      const active = state === lens.kind ? LENS_ON[lens.kind] : LENS_OFF[lens.kind];
+      if (lastState.get(i) === state) continue;
+      lastState.set(i, state);
+      scratch.set(active);
+      for (let v = 0; v < lens.range.count; v += 1) {
+        colorAttribute.setXYZ(lens.range.start + v, scratch.r, scratch.g, scratch.b);
+      }
+      dirty = true;
+    }
+    if (dirty) colorAttribute.needsUpdate = true;
+  };
+
+  update(0);
+
+  return {
+    group,
+    meshes,
+    colliders,
+    triangles,
+    drawCalls: meshes.length,
+    signals: signalCount,
+    stopSigns: stopCount,
+    props,
+    update,
+  };
+}
+
+function mergeChunks(batches: readonly PropBatch[]): PropBatch {
+  // Every batch is already in world space, so the collapse is a concatenation —
+  // no re-transform, no second pass over the placement code.
+  const merged = batches[0] ?? new PropBatch();
+  for (let i = 1; i < batches.length; i += 1) merged.absorb(batches[i]);
+  return merged;
+}
+
+function positionOf(matrix: THREE.Matrix4): Vec2 {
+  const e = matrix.elements;
+  return { x: e[12], z: e[14] };
+}
+
+/** A point on a leg's corner: `lateral` across, `back` further out along the leg. */
+function cornerPoint(
+  intersection: RoadIntersection,
+  leg: RoadIntersection['legs'][number],
+  lateral: number,
+  back: number,
+): Vec2 {
+  const s = leg.trim + back;
+  return {
+    x: intersection.position.x + leg.direction.x * s + leg.normal.x * lateral,
+    z: intersection.position.z + leg.direction.z * s + leg.normal.z * lateral,
+  };
+}
+
+interface SlotFrame {
+  readonly centre: Vec2;
+  readonly outward: Vec2;
+  readonly halfWidth: number;
+}
+
+/**
+ * Rebuilds a slot's road frame from the graph rather than trusting the slot's
+ * own baked lateral, so a prop can sit at its own §3 offset from the curb face
+ * instead of at the generic furniture-zone centre.
+ */
+function slotFrame(network: RoadNetwork, slot: FurnitureSlot): SlotFrame | null {
+  const edge = network.edges[slot.edge];
+  if (!edge) return null;
+  const ax = edge.points[0];
+  const az = edge.points[1];
+  const ux = (edge.points[2] - ax) / (edge.length || 1);
+  const uz = (edge.points[3] - az) / (edge.length || 1);
+  const s = slot.t * edge.length;
+  const centre = { x: ax + ux * s, z: az + uz * s };
+  const nx = -uz;
+  const nz = ux;
+  const side = (slot.position.x - centre.x) * nx + (slot.position.z - centre.z) * nz;
+  const sign = side >= 0 ? 1 : -1;
+  return {
+    centre,
+    outward: { x: nx * sign, z: nz * sign },
+    halfWidth: roadProfile(edge.profile).carriageway / 2,
+  };
+}
+
+type Put = (
+  batch: PropBatch,
+  geometry: THREE.BufferGeometry,
+  place: THREE.Matrix4,
+  offset: THREE.Matrix4 | null,
+  hex: number,
+) => VertexRange;
+type Translate = (x: number, y: number, z: number) => THREE.Matrix4;
+
+// ---------------------------------------------------------------------------
+// Props
+// ---------------------------------------------------------------------------
+
+function buildSignalMast(
+  batch: PropBatch,
+  glow: PropBatch,
+  lenses: LensRecord[],
+  place: THREE.Matrix4,
+  put: Put,
+  translate: Translate,
+  axis: 0 | 1,
+  offset: number,
+  blades: RoadIntersection | null,
+): void {
+  // Pole up to the start of the bend, then the elbow, then the horizontal arm.
+  // The three pieces share one tangent at each joint, so §7.1's "no mitres" rule
+  // is satisfied by construction rather than by hiding the corner.
+  const bendStart = SIGNAL_POLE_HEIGHT - MAST_ELBOW;
+  // Open: foot buried, head taken by the elbow (0.0946 top vs 0.09 tube).
+  put(batch, post(SIGNAL_POLE_RADIUS, bendStart, 0.86, 6, true), place, null, IRON);
+  put(
+    batch,
+    elbow(MAST_ELBOW, MAST_RADIUS),
+    place,
+    new THREE.Matrix4().makeTranslation(-MAST_ELBOW, bendStart, 0),
+    IRON,
+  );
+  put(
+    batch,
+    post(MAST_RADIUS, MAST_REACH - MAST_ELBOW, 1),
+    place,
+    new THREE.Matrix4()
+      .makeTranslation(-MAST_ELBOW, SIGNAL_POLE_HEIGHT, 0)
+      .multiply(armMinusX()),
+    IRON,
+  );
+
+  // Head, hung from the far end of the arm with a short drop.
+  const headX = -MAST_REACH + 0.2;
+  const headY = HEAD_BOTTOM + HEAD_HEIGHT / 2;
+  put(
+    batch,
+    slab(0.07, SIGNAL_POLE_HEIGHT - (HEAD_BOTTOM + HEAD_HEIGHT), 0.07),
+    place,
+    translate(headX, (SIGNAL_POLE_HEIGHT + HEAD_BOTTOM + HEAD_HEIGHT) / 2, 0),
+    IRON,
+  );
+  put(batch, slab(HEAD_WIDTH, HEAD_HEIGHT, HEAD_DEPTH), place, translate(headX, headY, 0), ESPRESSO);
+
+  const order: SignalState[] = ['red', 'amber', 'green'];
+  for (let i = 0; i < order.length; i += 1) {
+    const y = headY + HEAD_HEIGHT / 2 - 0.22 - i * 0.38;
+    const z = HEAD_DEPTH / 2 + LENS_DEPTH / 2;
+    const range = put(glow, disc(LENS_RADIUS, LENS_DEPTH, 8), place, translate(headX, y, z), LENS_OFF[order[i]]);
+    lenses.push({ range, kind: order[i], axis, offset });
+    put(
+      batch,
+      slab(HEAD_WIDTH, 0.05, VISOR_BRIM),
+      place,
+      translate(headX, y + LENS_RADIUS + 0.03, HEAD_DEPTH / 2 + VISOR_BRIM / 2),
+      ESPRESSO,
+    );
+  }
+
+  // Pedestrian head on the pole itself, facing across the carriageway.
+  put(
+    batch,
+    slab(PED_WIDTH, PED_HEIGHT, 0.24),
+    place,
+    translate(0, PED_BOTTOM + PED_HEIGHT / 2, SIGNAL_POLE_RADIUS + 0.12),
+    ESPRESSO,
+  );
+  put(
+    glow,
+    disc(0.14, 0.05, 6),
+    place,
+    translate(0, PED_BOTTOM + PED_HEIGHT / 2, SIGNAL_POLE_RADIUS + 0.26),
+    BUTTER,
+  );
+
+  if (blades) buildBlades(batch, place, put, translate, blades);
+}
+
+function buildBlades(
+  batch: PropBatch,
+  place: THREE.Matrix4,
+  put: Put,
+  translate: Translate,
+  _intersection: RoadIntersection,
+): void {
+  // §2.7: two 0.30 x 1.60 blades, crossed, top edge at 3.00.
+  const y = BLADE_TOP - BLADE_HEIGHT / 2;
+  put(batch, slab(BLADE_LENGTH, BLADE_HEIGHT, 0.05), place, translate(0, y, 0), MINT);
+  put(batch, slab(0.05, BLADE_HEIGHT, BLADE_LENGTH), place, translate(0, y - 0.34, 0), MINT);
+}
+
+function buildLamp(
+  batch: PropBatch,
+  glow: PropBatch,
+  place: THREE.Matrix4,
+  put: Put,
+  translate: Translate,
+): void {
+  // Local +Z faces the carriageway, so the arm reaches +Z and the lantern hangs
+  // over the gutter rather than over the walking through-zone.
+  const height = 4.2;
+  const reach = 1.1;
+  // Both open: the pole's foot is in the sidewalk and its head is 4.20 up under
+  // the arm; the arm's near end is inside the pole and its far end is inside the
+  // shade (0.084 shade top vs 0.055 arm).
+  put(batch, post(0.1, height, 0.7, 6, true), place, null, IRON);
+  put(
+    batch,
+    post(0.055, reach, 1, 6, true),
+    place,
+    new THREE.Matrix4().makeTranslation(0, height - 0.06, 0).multiply(armPlusZ()),
+    IRON,
+  );
+  // Lantern: a tapered shade over an unlit bulb, so the bulb reads as the source.
+  // Kept capped — an open shade would show sky through the lamp from below.
+  put(batch, post(0.24, 0.42, 0.35), place, translate(0, height - 0.48, reach), ESPRESSO);
+  put(glow, blob(0.17), place, translate(0, height - 0.42, reach), BUTTER);
+}
+
+function buildPlanter(
+  batch: PropBatch,
+  place: THREE.Matrix4,
+  put: Put,
+  translate: Translate,
+  rng: () => number,
+): void {
+  // §3 planter: a 1.20 box of Toffee boards with a rolled Warm Sand rim.
+  put(batch, slab(1.2, 0.52, 1.2), place, translate(0, 0.26, 0), TOFFEE);
+  put(batch, slab(1.3, 0.1, 1.3), place, translate(0, 0.55, 0), WARM_SAND);
+  put(batch, slab(1.05, 0.06, 1.05), place, translate(0, 0.56, 0), COCOA_SOIL);
+  const trunk = 1.1 + rng() * 0.5;
+  // Open: foot in the soil, head inside the canopy blob.
+  put(batch, post(0.11, trunk, 0.75, 6, true), place, translate(0, 0.58, 0), BISCUIT);
+  const canopy = 0.62 + rng() * 0.16;
+  put(batch, blob(canopy), place, translate(0, 0.58 + trunk + canopy * 0.6, 0), DEEP_LEAF);
+  put(
+    batch,
+    blob(canopy * 0.72),
+    place,
+    translate(canopy * 0.4, 0.58 + trunk + canopy * 1.05, -canopy * 0.2),
+    CUTE_GRASS,
+  );
+}
+
+function buildBench(
+  batch: PropBatch,
+  place: THREE.Matrix4,
+  put: Put,
+  translate: Translate,
+): void {
+  // §3 bench: 1.80 long, seat at 0.45, mint slats on wrought-iron legs.
+  put(batch, slab(1.8, 0.1, 0.52), place, translate(0, 0.45, 0), MINT);
+  put(batch, slab(1.8, 0.42, 0.09), place, translate(0, 0.7, -0.22), MINT);
+  for (const x of [-0.72, 0.72]) {
+    put(batch, slab(0.12, 0.45, 0.44), place, translate(x, 0.225, 0), IRON);
+  }
+}
+
+function buildBin(batch: PropBatch, place: THREE.Matrix4, put: Put, translate: Translate): void {
+  // Body open (foot on the walk, mouth under the lid); the lid keeps its caps —
+  // it is the one face a 1.37 m chibi actually looks down on.
+  put(batch, post(0.3, 0.86, 1.08, 6, true), place, null, SAGE_STONE);
+  put(batch, post(0.34, 0.1, 0.95), place, translate(0, 0.86, 0), ESPRESSO);
+  put(batch, slab(0.44, 0.16, 0.06), place, translate(0, 0.62, 0.3), ESPRESSO);
+}
+
+function buildHydrant(batch: PropBatch, place: THREE.Matrix4, put: Put, translate: Translate): void {
+  // Open: base plate below, dome blob above.
+  put(batch, post(0.15, 0.62, 0.86, 6, true), place, null, STRAWBERRY);
+  put(batch, blob(0.17), place, translate(0, 0.66, 0), STRAWBERRY);
+  put(batch, post(0.09, 0.16, 1), place, translate(0.16, 0.42, 0), STRAWBERRY);
+  put(batch, slab(0.42, 0.08, 0.42), place, translate(0, 0.04, 0), ESPRESSO);
+}

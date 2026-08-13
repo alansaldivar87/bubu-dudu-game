@@ -1,31 +1,110 @@
 import * as THREE from 'three';
 import { createCompanionRig, type CharacterRig } from '../characters/CharacterRig';
-import type { ArenaBounds, GroundSampler } from './Player';
-
-const FOLLOW_DISTANCE = 1.6;
-const FOLLOW_ACCELERATION = 8;
+import {
+  COMPANION_MOTOR,
+  FixedStepper,
+  createController,
+  type CharacterMotorConfig,
+  type KinematicController,
+  type MotorIntent,
+} from '../physics/CharacterController';
+import {
+  createColliderWorld,
+  type ColliderWorld,
+  type GroundSampler,
+} from '../physics/ColliderWorld';
+import type { ArenaBounds } from './Player';
 
 /**
- * Second character of the duo. Trails the player with a soft spring so the
- * pair reads as walking together rather than one dragging the other.
+ * Trail distance. The two capsules are 0.55 (Bubu) + 0.61 (Dudu) = 1.16 wide together
+ * (§1.5), so the shipped 1.60 kept them permanently interpenetrating and jittering
+ * against each other. 1.90 leaves 0.74 of daylight: they read as a pair, not as one
+ * model clipping through the other.
+ */
+const FOLLOW_DISTANCE = 1.9;
+/** Below this the companion stops chasing, so it settles instead of buzzing. */
+const SETTLE_RADIUS = 0.4;
+/** Past this it breaks into a run to catch up. */
+const RUN_RADIUS = 3.4;
+/** How far above the companion the player has to be before Dudu hops after her. */
+const HOP_THRESHOLD = 0.55;
+/** §1.4: the rig's lowest point sits 0.05 below its origin. */
+const FOOT_LIFT = 0.05;
+
+/**
+ * Second character of the duo, now riding the same kinematic motor as the player
+ * (WORLD_STANDARDS §4.2, `COMPANION_MOTOR`) instead of assigning `position.y` from the
+ * heightfield. Dudu therefore falls, walks up kerbs, is blocked by walls and hops when
+ * Bubu gets above him — the follow spring only produces *intent*, the motor decides
+ * whether that intent is physically possible.
  */
 export class Companion {
   readonly group = new THREE.Group();
-  readonly velocity = new THREE.Vector3();
+
+  private groundSampler: GroundSampler = () => 0;
+  /** Terrain-only stand-in until the integrator hands over the real baked world. */
+  private readonly fallbackWorld: ColliderWorld = createColliderWorld((x, z) =>
+    this.groundSampler(x, z),
+  );
+
+  private readonly controller: KinematicController = createController(
+    this.fallbackWorld,
+    COMPANION_MOTOR,
+  );
+
+  /** Aliases the motor's own vector so `companion.velocity.set(0,0,0)` really stops him. */
+  readonly velocity: THREE.Vector3 = this.controller.velocity;
 
   private readonly rig: CharacterRig;
+  private readonly stepper = new FixedStepper();
   private readonly targetPoint = new THREE.Vector3();
   private readonly toTarget = new THREE.Vector3();
-  private readonly targetVelocity = new THREE.Vector3();
+  private readonly renderPose = new THREE.Vector3();
+  private readonly lastWritten = new THREE.Vector3(NaN, NaN, NaN);
+  private readonly intent: MotorIntent = {
+    move: { x: 0, z: 0 },
+    jumpPressed: false,
+    jumpHeld: false,
+    run: false,
+  };
+
+  private squash = 0;
+  private squashVelocity = 0;
 
   constructor(rig: CharacterRig = createCompanionRig()) {
     this.rig = rig;
+    this.rig.group.position.y = FOOT_LIFT;
     this.group.add(this.rig.group);
+    this.fallbackWorld.bake();
   }
 
-  snapBehind(playerPosition: THREE.Vector3): void {
-    this.group.position.set(playerPosition.x - FOLLOW_DISTANCE, 0.06, playerPosition.z + FOLLOW_DISTANCE * 0.4);
-    this.velocity.set(0, 0, 0);
+  get motor(): Readonly<CharacterMotorConfig> {
+    return this.controller.config;
+  }
+
+  get grounded(): boolean {
+    return this.controller.ground.grounded;
+  }
+
+  /** Hand the motor the real baked world once `World` has populated and baked it. */
+  attachPhysics(world: ColliderWorld): void {
+    this.controller.setWorld(world);
+  }
+
+  /**
+   * `ground` is optional but the caller should pass it on the FIRST snap: the
+   * sampler is only adopted in `update()`, so before frame one it is still the
+   * `() => 0` default and Dudu would be seated at sea level inside a hillside.
+   */
+  snapBehind(playerPosition: THREE.Vector3, ground?: GroundSampler): void {
+    if (ground) this.groundSampler = ground;
+    const x = playerPosition.x - FOLLOW_DISTANCE;
+    const z = playerPosition.z + FOLLOW_DISTANCE * 0.4;
+    this.controller.teleport(x, this.groundSampler(x, z), z);
+    this.stepper.reset();
+    this.squash = 0;
+    this.squashVelocity = 0;
+    this.writePose(1);
   }
 
   update(
@@ -37,41 +116,165 @@ export class Companion {
     bounds: ArenaBounds,
     ground: GroundSampler,
   ): void {
+    this.groundSampler = ground;
+    this.adoptExternalMoves();
+    this.applyTuning(maxSpeed);
+
     // Aim for a point trailing the player's motion (or just beside them at rest).
-    if (playerVelocity.lengthSq() > 0.01) {
-      this.targetPoint.copy(playerVelocity).normalize().multiplyScalar(-FOLLOW_DISTANCE).add(playerPosition);
+    if (playerVelocity.x * playerVelocity.x + playerVelocity.z * playerVelocity.z > 0.01) {
+      this.targetPoint
+        .set(playerVelocity.x, 0, playerVelocity.z)
+        .normalize()
+        .multiplyScalar(-FOLLOW_DISTANCE)
+        .add(playerPosition);
     } else {
       this.targetPoint.set(playerPosition.x - FOLLOW_DISTANCE, 0, playerPosition.z);
     }
 
-    this.toTarget.subVectors(this.targetPoint, this.group.position);
-    this.toTarget.y = 0;
+    const position = this.controller.position;
+    this.toTarget.set(this.targetPoint.x - position.x, 0, this.targetPoint.z - position.z);
     const distance = this.toTarget.length();
-    // Dead zone so the companion settles instead of jittering on the target.
-    const desiredSpeed = distance > 0.25 ? Math.min(distance * 3.2, maxSpeed) : 0;
-    this.targetVelocity.copy(this.toTarget).normalize().multiplyScalar(desiredSpeed);
-    if (desiredSpeed === 0) this.targetVelocity.set(0, 0, 0);
 
-    const smoothing = 1 - Math.exp(-FOLLOW_ACCELERATION * delta);
-    this.velocity.lerp(this.targetVelocity, smoothing);
-    this.group.position.addScaledVector(this.velocity, delta);
-
-    this.group.position.x = THREE.MathUtils.clamp(this.group.position.x, -bounds.halfWidth + 0.8, bounds.halfWidth - 0.8);
-    this.group.position.z = THREE.MathUtils.clamp(this.group.position.z, -bounds.halfDepth + 0.8, bounds.halfDepth - 0.8);
-
-    if (this.velocity.lengthSq() > 0.001) {
-      // Rigs face -Z; see the matching note in Player.update.
-      this.group.rotation.y = Math.atan2(-this.velocity.x, -this.velocity.z);
+    // The spring now sets INTENT, not position: the motor still gets to say no.
+    if (distance > SETTLE_RADIUS) {
+      // Ramp in over one body-length so he leans into the walk rather than snapping to
+      // full speed the instant the dead zone is crossed.
+      const throttle = Math.min(1, (distance - SETTLE_RADIUS) / 1.4);
+      this.intent.move.x = (this.toTarget.x / distance) * throttle;
+      this.intent.move.z = (this.toTarget.z / distance) * throttle;
+    } else {
+      this.intent.move.x = 0;
+      this.intent.move.z = 0;
     }
+    this.intent.run = distance > RUN_RADIUS;
 
-    this.group.position.y =
-      ground(this.group.position.x, this.group.position.z) +
-      0.06 +
-      Math.sin(elapsed * 9 + 1.7) * Math.min(this.velocity.length() / 40, 0.08);
-    this.rig.animate(delta, elapsed, this.velocity.length());
+    // Bubu climbed something Dudu is standing under: hop after her. This is the
+    // companion's whole jump AI, and it is what makes kerbs and steps read as physical
+    // for the second character too.
+    const climbing = playerPosition.y - position.y > HOP_THRESHOLD && distance < 8;
+    const launching = climbing && this.controller.ground.grounded;
+    if (launching) this.intent.jumpPressed = true;
+    this.intent.jumpHeld = climbing;
+
+    const wasAirborne = !this.controller.ground.grounded;
+    const impact = this.controller.velocity.y;
+
+    const alpha = this.stepper.advance(delta, (fixedDt) => {
+      this.controller.step(fixedDt, this.intent);
+      this.intent.jumpPressed = false;
+    });
+
+    // Actors are XZ circle-vs-circle (§4.4) and the companion is the one that yields,
+    // so this can never shove the player and never needs a resolution order.
+    this.separateFrom(playerPosition);
+    // §4.2: resolve first, clamp to the arena after.
+    this.clampToArena(bounds);
+
+    if (wasAirborne && this.controller.ground.grounded) this.land(impact);
+    if (launching) this.squash = -0.28;
+
+    this.writePose(alpha);
+    this.faceHeading();
+    this.animateSquash(delta);
+    this.rig.animate(delta, elapsed, Math.hypot(this.velocity.x, this.velocity.z));
+  }
+
+  diagnostics(): {
+    grounded: boolean;
+    verticalVelocity: number;
+    stepUps: number;
+    capsuleRadius: number;
+  } {
+    const motor = this.controller.diagnostics();
+    return {
+      grounded: motor.grounded,
+      verticalVelocity: motor.verticalVelocity,
+      stepUps: motor.stepUps,
+      capsuleRadius: this.controller.config.capsuleRadius,
+    };
   }
 
   dispose(): void {
     this.rig.dispose();
+  }
+
+  /** `Game.moveTo()` and the legacy `World.resolveCollisions()` write `group.position`. */
+  private adoptExternalMoves(): void {
+    const written = this.lastWritten;
+    const now = this.group.position;
+    if (now.equals(written)) return;
+    if (Number.isNaN(written.x)) {
+      this.controller.teleport(now.x, now.y, now.z);
+      return;
+    }
+    const teleported = Math.abs(now.y - written.y) > 1e-4;
+    this.controller.adopt(now.x, teleported ? now.y : this.controller.position.y, now.z);
+    if (teleported) this.velocity.y = 0;
+  }
+
+  /**
+   * `Game` still passes the pre-standard `tuning.speed` of 12 m/s. Anything above the
+   * §4.2 run speed is treated as a pre-standard value and the motor's own constants win,
+   * so the companion is never asked to sprint at 8.8 body-heights/s.
+   */
+  private applyTuning(maxSpeed: number): void {
+    const motor = this.controller.config;
+    const inBand = maxSpeed > 0 && maxSpeed <= COMPANION_MOTOR.runSpeed;
+    motor.walkSpeed = inBand ? maxSpeed : COMPANION_MOTOR.walkSpeed;
+    motor.runSpeed = inBand
+      ? Math.min(maxSpeed * 1.6, COMPANION_MOTOR.runSpeed)
+      : COMPANION_MOTOR.runSpeed;
+  }
+
+  private separateFrom(playerPosition: THREE.Vector3): void {
+    const position = this.controller.position;
+    const dx = position.x - playerPosition.x;
+    const dz = position.z - playerPosition.z;
+    const minimum = this.controller.config.capsuleRadius + 0.55;
+    const distanceSq = dx * dx + dz * dz;
+    if (distanceSq >= minimum * minimum || distanceSq < 1e-8) return;
+    const distance = Math.sqrt(distanceSq);
+    const push = (minimum - distance) / distance;
+    position.x += dx * push;
+    position.z += dz * push;
+  }
+
+  private clampToArena(bounds: ArenaBounds): void {
+    const radius = this.controller.config.capsuleRadius;
+    const limitX = bounds.halfWidth - radius;
+    const limitZ = bounds.halfDepth - radius;
+    const position = this.controller.position;
+    if (position.x < -limitX) position.x = -limitX;
+    else if (position.x > limitX) position.x = limitX;
+    if (position.z < -limitZ) position.z = -limitZ;
+    else if (position.z > limitZ) position.z = limitZ;
+  }
+
+  private land(impactSpeed: number): void {
+    const strength = Math.min(Math.abs(impactSpeed) / 11, 1);
+    this.squashVelocity += 5 + strength * 11;
+  }
+
+  private animateSquash(delta: number): void {
+    const dt = Math.min(delta, 1 / 30);
+    this.squashVelocity += (-this.squash * 170 - this.squashVelocity * 16) * dt;
+    this.squash += this.squashVelocity * dt;
+    this.squash = Math.max(-0.42, Math.min(0.42, this.squash));
+    const wide = 1 + this.squash * 0.2;
+    const tall = 1 - this.squash * 0.28;
+    this.rig.group.scale.set(wide, tall, wide);
+    this.rig.group.position.y = FOOT_LIFT * tall;
+  }
+
+  private faceHeading(): void {
+    if (this.velocity.x * this.velocity.x + this.velocity.z * this.velocity.z <= 0.001) return;
+    // Rigs face -Z; see the matching note in Player.faceHeading.
+    this.group.rotation.y = Math.atan2(-this.velocity.x, -this.velocity.z);
+  }
+
+  private writePose(alpha: number): void {
+    this.controller.interpolated(alpha, this.renderPose);
+    this.group.position.copy(this.renderPose);
+    this.lastWritten.copy(this.renderPose);
   }
 }

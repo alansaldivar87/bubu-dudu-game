@@ -1,5 +1,17 @@
 /// <reference types="vite/client" />
 
+/*
+ * The hand-maintained mirror of the runtime globals `Game.ts` publishes.
+ *
+ * Subsystem rows deliberately borrow the REAL exported types via inline
+ * `import(...)` rather than restating their fields. Seven builders land systems
+ * in parallel here; every field restated by hand is a field that silently rots
+ * the moment its owner adds one, and the rot only surfaces as a tsc failure in
+ * somebody else's file. Inline import types keep this a global script (no
+ * top-level import — that would make it a module and drop `interface Window`
+ * augmentation on the floor) while making drift a compile error at the source.
+ */
+
 interface ThreeGameDiagnostics {
   frame: number;
   elapsed: number;
@@ -23,26 +35,45 @@ interface ThreeGameDiagnostics {
     height: number;
     dpr: number;
   };
-  /** Populated once the World system exists; props stream in after frame one. */
-  world?: {
-    props: number;
-    buildings: number;
-    structures: number;
-    chunks: number;
-    propTriangles: number;
-    cityTriangles: number;
-    farmTriangles: number;
+  /**
+   * Populated once the World system exists; props stream in after frame one, so
+   * poll `world.ready` before trusting any count. Flat `WorldStats` totals and the
+   * per-subsystem rows are merged into one object (§5.3) so `world.ready` and
+   * `world.npcs.rendered` read the same way.
+   */
+  world?: import('./world/World').WorldStats & import('./world/World').WorldSubsystemStats;
+  /** Kinematic motor + collider broadphase (§5.3). Present from frame one. */
+  physics?: {
+    stepIndex: number;
+    substepsLastFrame: number;
+    grounded: boolean;
+    verticalVelocity: number;
+    stepUps: number;
+    surface: string;
     colliders: number;
-    missingModels: number;
-    ready: boolean;
+    triggers: number;
+    queries: number;
+    /** False until `World.populate()` finishes and bakes the grid. */
+    baked: boolean;
+    companionGrounded: boolean;
   };
 }
 
 interface ThreeGameTestHooks {
   /** Re-seed the game RNG; all gameplay randomness must flow through it. */
   seed(value: number): void;
-  /** Jump to a named state for baselines (scaffold: 'active-play' | 'complete'). */
+  /**
+   * Jump to a named state for baselines. THROWS on an unknown name — a silent
+   * no-op hook captures the spawn point and produces a flaky baseline (CLAUDE.md).
+   * Call `states()` for the live list.
+   */
   setState(name: string): void;
+  /** Every name `setState` accepts, including venue interiors and street vantages. */
+  states(): string[];
+  /** Drop the pair at an arbitrary world point — cheap deterministic shopfront shots. */
+  teleport(x: number, z: number): void;
+  /** Cap the townsfolk instanced batch. Simulation is unaffected. */
+  setNpcCount(count: number): void;
   /** Freeze the simulation while continuing to render the current frame. */
   setPausedForScreenshot(paused: boolean): void;
   /** Freeze ambient/idle animation time so screenshots are stable. */

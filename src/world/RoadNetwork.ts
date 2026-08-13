@@ -1,0 +1,1613 @@
+import { distanceToSegment, smoothstep } from './noise';
+import { CITY, cityMaskAt } from './worldMap';
+
+/**
+ * The road network — geometry, graph and analytics.
+ *
+ * Extracted from `worldMap.ts` by landing **L1** (WORLD_STANDARDS §7.5) so that
+ * agent **R** owns roads without contending with the five other importers of
+ * `worldMap.ts`. `worldMap.ts` re-exports `CITY_STREETS`, `roadDistanceAt` and
+ * `roadMaskAt` unchanged, so every existing consumer compiles untouched.
+ *
+ * ## Two invariants that must survive every future edit
+ *
+ * 1. **`roadDistanceAt` MUST NOT call `heightAt`** (WORLD_STANDARDS §7.3). `heightAt`
+ *    calls `roadDistanceAt`; ribbons sample height, height never samples road geometry.
+ * 2. **Nothing in this module may read a `worldMap.ts` binding at module-evaluation
+ *    time.** `worldMap` imports this file, so under a circular ESM graph this module
+ *    is evaluated *first* and `CITY` is still in its temporal dead zone. Every use of
+ *    `CITY` / `cityMaskAt` below is therefore inside a function body, and all derived
+ *    state (`CITY_STREETS`, the graph, crosswalks, furniture, the sidewalk graph) is
+ *    lazily memoised. Laziness also keeps world-build cost identical to the
+ *    pre-extraction baseline: nothing beyond the distance field is computed unless a
+ *    consumer asks for it.
+ */
+
+// ---------------------------------------------------------------------------
+// Shared types
+//
+// TODO(H/L2): §7.2 puts `Rng` / `Vec2` / `Bounds2` in `src/core/types.ts`. That file
+// is owned by H and lands with L2, so they are declared locally here and re-pointed
+// at the shared module then. They are structurally identical, so the swap is a
+// one-line import change with no call-site churn.
+// ---------------------------------------------------------------------------
+
+export type Rng = () => number;
+export type Vec2 = { x: number; z: number };
+export interface Bounds2 {
+  minX: number;
+  minZ: number;
+  maxX: number;
+  maxZ: number;
+}
+
+// ---------------------------------------------------------------------------
+// §7.3 seam types
+// ---------------------------------------------------------------------------
+
+export type RoadClass = 'highway' | 'arterial' | 'street' | 'lane' | 'path';
+export type BandKind =
+  | 'verge'
+  | 'sidewalk'
+  | 'curb'
+  | 'gutter'
+  | 'parking'
+  | 'travel'
+  | 'median'
+  | 'shoulder';
+export type Surface = 'asphalt' | 'concrete' | 'gravel' | 'grass';
+
+export interface ProfileBand {
+  readonly kind: BandKind;
+  /** World units, §2.2. */
+  readonly width: number;
+  readonly surface: Surface;
+  /** 0 road, +0.15 sidewalk (§1.6). */
+  readonly heightOffset: number;
+}
+
+export interface MarkingPlan {
+  readonly centreLine: 'none' | 'double-yellow-solid' | 'single-white-dashed';
+  readonly laneLine: 'none' | 'white-dashed';
+  readonly edgeLine: boolean;
+  readonly parkingTicks: boolean;
+}
+
+export interface RoadProfile {
+  readonly id: RoadClass;
+  /** Left verge -> right verge, ordered; widths sum to `rightOfWay`. */
+  readonly bands: readonly ProfileBand[];
+  readonly carriageway: number;
+  readonly rightOfWay: number;
+  readonly curbHeight: number;
+  readonly travelLanes: number;
+  readonly markings: MarkingPlan;
+  /** m/s, §2.2. */
+  readonly speedLimit: number;
+}
+
+export type NodeControl = 'none' | 'stop' | 'signal';
+
+export interface RoadNode {
+  readonly id: number;
+  readonly x: number;
+  readonly z: number;
+  /** 3.00 (§2.5). */
+  readonly cornerRadius: number;
+  /** Edge ids incident to this node. */
+  readonly approaches: readonly number[];
+  readonly control: NodeControl;
+  /** Deterministic phase offset in seconds, derived from id; drives signals + NPCs. */
+  readonly signalOffset: number;
+}
+
+export interface RoadEdge {
+  readonly id: number;
+  readonly a: number;
+  readonly b: number;
+  /** x,z pairs. */
+  readonly points: Float32Array;
+  readonly profile: RoadClass;
+  /** Arc length in world units. */
+  readonly length: number;
+}
+
+export interface Crosswalk {
+  readonly node: number;
+  /** The approach it crosses. */
+  readonly edge: number;
+  readonly centre: Vec2;
+  /** Along the crossing, unit length. */
+  readonly tangent: Vec2;
+  /** = carriageway. */
+  readonly width: number;
+  /** 3.60. */
+  readonly depth: number;
+}
+
+export interface FurnitureSlot {
+  readonly edge: number;
+  /** 0..1 along the edge. */
+  readonly t: number;
+  readonly side: -1 | 1;
+  /** Already offset from the curb face. */
+  readonly position: Vec2;
+  /** Faces the carriageway. */
+  readonly yaw: number;
+  readonly zone: 'furniture' | 'frontage' | 'gutter' | 'parking';
+}
+
+export interface SidewalkGraph {
+  /** x,z pairs, on the through-zone centre line. */
+  readonly nodes: Float32Array;
+  readonly edges: Int32Array;
+  /** CSR adjacency. */
+  readonly offsets: Int32Array;
+  nearestNode(x: number, z: number): number;
+  /** A*, LRU-cached by (from,to). Returns the number of node ids written to `out`. */
+  path(from: number, to: number, out: Int32Array): number;
+  crosswalkPenalty(edgeIndex: number, signalPhase: number): number;
+}
+
+export interface RoadNetwork {
+  readonly nodes: readonly RoadNode[];
+  readonly edges: readonly RoadEdge[];
+  readonly bounds: Bounds2;
+  profile(cls: RoadClass): RoadProfile;
+  /** Distance to the nearest carriageway CENTRE LINE. MUST NOT call heightAt(). */
+  distanceTo(x: number, z: number): number;
+  /** 0..1 paved mask, feathered; drives the terrain splat asphalt channel. */
+  maskAt(x: number, z: number): number;
+  classAt(x: number, z: number): RoadClass | null;
+  sample(edge: number, t: number, out: Vec2): { tangentX: number; tangentZ: number };
+  offsetPoint(edge: number, t: number, lateral: number, out: Vec2): void;
+  nearestEdge(x: number, z: number): { edge: number; t: number; lateral: number };
+  crosswalks(): readonly Crosswalk[];
+  furnitureSlots(): readonly FurnitureSlot[];
+  sidewalkGraph(): SidewalkGraph;
+  /** §2.5 intersection decks: trimmed legs + corner returns. Added by landing R. */
+  intersections(): readonly RoadIntersection[];
+  /** Ribbon spans: edge arc-length ranges with the intersection decks cut out. */
+  spans(): readonly RoadSpan[];
+  /** Near-collinear 2-leg nodes, where ribbons mitre instead of decking. */
+  joints(): readonly RoadJoint[];
+  /** Seconds-based phase for a node: 0..1 within the 19 s cycle (§2.6). */
+  signalPhase(node: number, elapsed: number): number;
+}
+
+/**
+ * One approach into an intersection: a direction the carriageway leaves the node
+ * in, plus the arc length at which its ribbon starts.
+ *
+ * `trim` is the §2.5 corner-arc tangent point measured from the node centre. For
+ * two orthogonal streets it is `5.40 (crossing half-width) + 3.00 (corner radius)
+ * = 8.40`; for a skew crossing it grows with `1 / sin(angle)`, which is what keeps
+ * a diagonal highway from slicing a wedge out of the cross street's ribbon.
+ */
+export interface IntersectionLeg {
+  readonly edge: number;
+  /** Parameter of the node along that edge, 0..1. */
+  readonly t: number;
+  /** Unit direction the carriageway leaves the node in. */
+  readonly direction: Vec2;
+  /** Left-hand normal of `direction` (`(-d.z, d.x)`). */
+  readonly normal: Vec2;
+  readonly halfWidth: number;
+  readonly sidewalkWidth: number;
+  readonly curbHeight: number;
+  readonly profile: RoadClass;
+  readonly trim: number;
+}
+
+/**
+ * The curb return between two adjacent legs (CCW order).
+ *
+ * The return is a quadratic Bezier from leg `from`'s left corner to leg `to`'s
+ * right corner with `control` at the intersection of the two carriageway edge
+ * lines. A quadratic through that control point is tangent to both edge lines at
+ * its endpoints by construction, so the deck boundary meets each ribbon end with
+ * G1 continuity and never self-intersects — which a fitted circular arc does as
+ * soon as the two legs want different trims.
+ *
+ * `straight: true` marks the degenerate pair (the far side of a T-junction, where
+ * the through street simply runs past the stem mouth): the two edge lines are the
+ * same line, the boundary is a chord, and the sidewalk patch is a rectangle.
+ */
+export interface IntersectionCorner {
+  readonly from: number;
+  readonly to: number;
+  readonly control: Vec2;
+  /** Intersection of the two lot lines — the outer corner of the sidewalk patch. */
+  readonly outer: Vec2;
+  readonly straight: boolean;
+}
+
+export interface RoadIntersection {
+  readonly node: number;
+  readonly position: Vec2;
+  readonly control: NodeControl;
+  readonly cornerRadius: number;
+  /** Sorted counter-clockwise by heading. */
+  readonly legs: readonly IntersectionLeg[];
+  readonly corners: readonly IntersectionCorner[];
+}
+
+/**
+ * A node where exactly two near-collinear legs meet (a polyline bend). No deck:
+ * both ribbons share one mitred cross-section, so the joint is watertight.
+ * `normal` already carries the `1 / cos(half-turn)` widening.
+ */
+export interface RoadJoint {
+  readonly node: number;
+  readonly position: Vec2;
+  readonly normal: Vec2;
+}
+
+/** An edge's arc-length range with the intersection decks cut out. */
+export interface RoadSpan {
+  readonly edge: number;
+  readonly profile: RoadClass;
+  readonly s0: number;
+  readonly s1: number;
+  readonly startNode: number;
+  readonly endNode: number;
+  /** True when this end butts onto an intersection deck (flat cross-section). */
+  readonly startDeck: boolean;
+  readonly endDeck: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Profiles (§2.2 road classes, §2.1 cross-sections)
+// ---------------------------------------------------------------------------
+
+/** §2.5: corner arc radius, 1 storey. */
+export const CORNER_RADIUS = 3.0;
+/** §2.3: crosswalk crossing depth = sidewalk width, so the through zone continues. */
+export const CROSSWALK_DEPTH = 3.6;
+/** §2.6: green 8 + amber 2 + red 8 + all-red 1. */
+export const SIGNAL_CYCLE_SECONDS = 19;
+
+const band = (
+  kind: BandKind,
+  width: number,
+  surface: Surface,
+  heightOffset = 0,
+): ProfileBand => ({ kind, width, surface, heightOffset });
+
+const NO_MARKINGS: MarkingPlan = {
+  centreLine: 'none',
+  laneLine: 'none',
+  edgeLine: false,
+  parkingTicks: false,
+};
+
+const PROFILES: Readonly<Record<RoadClass, RoadProfile>> = {
+  highway: {
+    id: 'highway',
+    bands: [
+      band('verge', 3.0, 'grass'),
+      band('shoulder', 1.8, 'asphalt'),
+      band('travel', 3.6, 'asphalt'),
+      band('travel', 3.6, 'asphalt'),
+      band('shoulder', 1.8, 'asphalt'),
+      band('verge', 3.0, 'grass'),
+    ],
+    carriageway: 10.8,
+    rightOfWay: 16.8,
+    curbHeight: 0,
+    travelLanes: 2,
+    markings: {
+      centreLine: 'double-yellow-solid',
+      laneLine: 'none',
+      edgeLine: true,
+      parkingTicks: false,
+    },
+    speedLimit: 22.0,
+  },
+  arterial: {
+    id: 'arterial',
+    bands: [
+      band('sidewalk', 5.0, 'concrete', 0.15),
+      band('travel', 3.2, 'asphalt'),
+      band('travel', 3.2, 'asphalt'),
+      band('median', 2.2, 'concrete', 0.15),
+      band('travel', 3.2, 'asphalt'),
+      band('travel', 3.2, 'asphalt'),
+      band('sidewalk', 5.0, 'concrete', 0.15),
+    ],
+    carriageway: 15.0,
+    rightOfWay: 25.0,
+    curbHeight: 0.15,
+    travelLanes: 4,
+    markings: {
+      centreLine: 'double-yellow-solid',
+      laneLine: 'white-dashed',
+      edgeLine: true,
+      parkingTicks: false,
+    },
+    speedLimit: 11.0,
+  },
+  street: {
+    id: 'street',
+    bands: [
+      band('sidewalk', 3.6, 'concrete', 0.15),
+      band('parking', 2.2, 'asphalt'),
+      band('travel', 3.2, 'asphalt'),
+      band('travel', 3.2, 'asphalt'),
+      band('parking', 2.2, 'asphalt'),
+      band('sidewalk', 3.6, 'concrete', 0.15),
+    ],
+    carriageway: 10.8,
+    rightOfWay: 18.0,
+    curbHeight: 0.15,
+    travelLanes: 2,
+    markings: {
+      centreLine: 'double-yellow-solid',
+      laneLine: 'none',
+      edgeLine: true,
+      parkingTicks: true,
+    },
+    speedLimit: 7.0,
+  },
+  lane: {
+    id: 'lane',
+    bands: [
+      band('verge', 0.8, 'grass'),
+      band('travel', 3.2, 'asphalt'),
+      band('travel', 3.2, 'asphalt'),
+      band('verge', 0.8, 'grass'),
+    ],
+    carriageway: 6.4,
+    rightOfWay: 8.0,
+    curbHeight: 0,
+    travelLanes: 2,
+    markings: NO_MARKINGS,
+    speedLimit: 3.5,
+  },
+  path: {
+    id: 'path',
+    bands: [band('sidewalk', 2.6, 'gravel')],
+    // A path has no carriageway; §2.2 leaves the column blank.
+    carriageway: 0,
+    rightOfWay: 2.6,
+    curbHeight: 0,
+    travelLanes: 0,
+    markings: NO_MARKINGS,
+    speedLimit: 0,
+  },
+};
+
+export function roadProfile(cls: RoadClass): RoadProfile {
+  return PROFILES[cls];
+}
+
+// ---------------------------------------------------------------------------
+// Authored geometry
+// ---------------------------------------------------------------------------
+
+type Polyline = readonly (readonly [number, number])[];
+
+/** Highways linking city -> spawn meadow -> farm belt. Spawn sits ~24 units off the main road. */
+const HIGHWAYS: readonly Polyline[] = [
+  [
+    [-118, -112],
+    [-72, -84],
+    [-30, -44],
+    [8, -10],
+    [46, 22],
+    [86, 52],
+    [120, 76],
+  ],
+  [
+    [8, -10],
+    [22, 52],
+    [40, 108],
+    [30, 176],
+  ],
+  [
+    [86, 52],
+    [140, 20],
+    [166, -40],
+    [158, -96],
+  ],
+] as const;
+
+/** Half the highway carriageway — §1.6 carriageway module 10.80 = 2 x 5.40. */
+export const HIGHWAY_HALF_WIDTH = 5.4;
+
+/** Street centre-lines of the city lattice, clipped to the district rectangle. */
+function latticeLines(center: number, half: number): number[] {
+  const lines: number[] = [];
+  const count = Math.ceil(half / CITY.blockSize);
+  for (let i = -count; i <= count; i += 1) {
+    const value = center + i * CITY.blockSize;
+    // A line exactly on the rect edge is kept; anything beyond it would paint
+    // asphalt into the surrounding meadow.
+    if (Math.abs(value - center) <= half + 1e-6) lines.push(value);
+  }
+  return lines;
+}
+
+let latticeCache: { x: number[]; z: number[] } | null = null;
+
+function lattice(): { x: number[]; z: number[] } {
+  if (!latticeCache) {
+    latticeCache = {
+      x: latticeLines(CITY.centerX, CITY.halfX),
+      z: latticeLines(CITY.centerZ, CITY.halfZ),
+    };
+  }
+  return latticeCache;
+}
+
+/**
+ * The city street grid, exported so the building placer works from the very
+ * same lines the terrain paints asphalt along.
+ *
+ * Lazy accessors, not a plain object literal: see the module header — reading
+ * `CITY` at module-evaluation time would explode under the circular import.
+ */
+export const CITY_STREETS: { readonly x: readonly number[]; readonly z: readonly number[] } = {
+  get x(): readonly number[] {
+    return lattice().x;
+  },
+  get z(): readonly number[] {
+    return lattice().z;
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Graph
+//
+// The graph is the single source of truth for road geometry: the analytic
+// distance field below is derived from `edges[].points`, not from a parallel
+// segment list. Edge geometry is therefore *exactly* the pre-extraction segment
+// set — one edge per highway polyline sub-segment, one edge per full lattice
+// line — which is what keeps `roadDistanceAt` / `roadMaskAt` bit-identical to the
+// baseline and the rendered frame unchanged.
+//
+// TODO(R): §7.3 wants edges split at every node and `points` "already trimmed to
+// node radii". Splitting a collinear lattice line into per-block edges re-associates
+// the `distanceToSegment` arithmetic and shifts the field by a few ULPs, which can
+// flip a prop that sits exactly on a scatter threshold — so it is deliberately NOT
+// done in this pure-refactor landing. Nodes already include every interior
+// intersection (`approaches` lists edges that pass *through* a node, not only edges
+// that terminate at one), so the split is a local change inside `buildGraph()` when
+// R lands the real ribbons and can re-baseline the captures.
+// ---------------------------------------------------------------------------
+
+interface NodeLeg {
+  /** Edge id. */
+  readonly edge: number;
+  /** Parameter of the node along that edge, 0..1. */
+  readonly t: number;
+  /** Unit directions in which the edge leaves the node (1 for an end, 2 interior). */
+  readonly directions: readonly Vec2[];
+}
+
+interface Graph {
+  readonly nodes: readonly RoadNode[];
+  readonly edges: readonly RoadEdge[];
+  readonly legs: readonly (readonly NodeLeg[])[];
+  readonly bounds: Bounds2;
+  /** Flat [ax,az,bx,bz]* caches derived from `edges[].points`, partitioned by class. */
+  readonly highwaySegments: Float64Array;
+  readonly streetSegments: Float64Array;
+}
+
+const NODE_EPSILON = 1e-4;
+
+function nodeKey(x: number, z: number): string {
+  return `${Math.round(x / NODE_EPSILON)}|${Math.round(z / NODE_EPSILON)}`;
+}
+
+/** Proper (non-parallel) intersection of two segments, or null. */
+function segmentIntersection(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  cx: number,
+  cz: number,
+  dx: number,
+  dz: number,
+): Vec2 | null {
+  const r0 = bx - ax;
+  const r1 = bz - az;
+  const s0 = dx - cx;
+  const s1 = dz - cz;
+  const denominator = r0 * s1 - r1 * s0;
+  if (Math.abs(denominator) < 1e-12) return null;
+  const t = ((cx - ax) * s1 - (cz - az) * s0) / denominator;
+  const u = ((cx - ax) * r1 - (cz - az) * r0) / denominator;
+  if (t < -1e-9 || t > 1 + 1e-9 || u < -1e-9 || u > 1 + 1e-9) return null;
+  return { x: ax + r0 * t, z: az + r1 * t };
+}
+
+function buildGraph(): Graph {
+  type RawSegment = { ax: number; az: number; bx: number; bz: number; profile: RoadClass };
+  const raw: RawSegment[] = [];
+
+  for (const line of HIGHWAYS) {
+    for (let i = 1; i < line.length; i += 1) {
+      raw.push({
+        ax: line[i - 1][0],
+        az: line[i - 1][1],
+        bx: line[i][0],
+        bz: line[i][1],
+        profile: 'highway',
+      });
+    }
+  }
+
+  const { x: linesX, z: linesZ } = lattice();
+  for (const x of linesX) {
+    raw.push({
+      ax: x,
+      az: CITY.centerZ - CITY.halfZ,
+      bx: x,
+      bz: CITY.centerZ + CITY.halfZ,
+      profile: 'street',
+    });
+  }
+  for (const z of linesZ) {
+    raw.push({
+      ax: CITY.centerX - CITY.halfX,
+      az: z,
+      bx: CITY.centerX + CITY.halfX,
+      bz: z,
+      profile: 'street',
+    });
+  }
+
+  // --- node set: every endpoint plus every proper crossing -------------------
+  const nodeIndex = new Map<string, number>();
+  const nodeX: number[] = [];
+  const nodeZ: number[] = [];
+  const addNode = (x: number, z: number): number => {
+    const key = nodeKey(x, z);
+    const existing = nodeIndex.get(key);
+    if (existing !== undefined) return existing;
+    const id = nodeX.length;
+    nodeIndex.set(key, id);
+    nodeX.push(x);
+    nodeZ.push(z);
+    return id;
+  };
+
+  const endpointA: number[] = [];
+  const endpointB: number[] = [];
+  for (const segment of raw) {
+    endpointA.push(addNode(segment.ax, segment.az));
+    endpointB.push(addNode(segment.bx, segment.bz));
+  }
+  for (let i = 0; i < raw.length; i += 1) {
+    for (let j = i + 1; j < raw.length; j += 1) {
+      const p = segmentIntersection(
+        raw[i].ax,
+        raw[i].az,
+        raw[i].bx,
+        raw[i].bz,
+        raw[j].ax,
+        raw[j].az,
+        raw[j].bx,
+        raw[j].bz,
+      );
+      if (p) addNode(p.x, p.z);
+    }
+  }
+
+  // --- edges -----------------------------------------------------------------
+  const edges: RoadEdge[] = raw.map((segment, id) => ({
+    id,
+    a: endpointA[id],
+    b: endpointB[id],
+    points: new Float32Array([segment.ax, segment.az, segment.bx, segment.bz]),
+    profile: segment.profile,
+    length: Math.hypot(segment.bx - segment.ax, segment.bz - segment.az),
+  }));
+
+  // --- legs: which edges touch which node, and in which directions ----------
+  const legs: NodeLeg[][] = nodeX.map(() => []);
+  for (const edge of edges) {
+    const ax = edge.points[0];
+    const az = edge.points[1];
+    const bx = edge.points[2];
+    const bz = edge.points[3];
+    const dx = bx - ax;
+    const dz = bz - az;
+    const lengthSq = dx * dx + dz * dz;
+    if (lengthSq === 0) continue;
+    const inverse = 1 / Math.sqrt(lengthSq);
+    const ux = dx * inverse;
+    const uz = dz * inverse;
+    for (let id = 0; id < nodeX.length; id += 1) {
+      if (distanceToSegment(nodeX[id], nodeZ[id], ax, az, bx, bz) > NODE_EPSILON) continue;
+      const t = ((nodeX[id] - ax) * dx + (nodeZ[id] - az) * dz) / lengthSq;
+      const directions: Vec2[] = [];
+      if (t > 1e-6) directions.push({ x: -ux, z: -uz });
+      if (t < 1 - 1e-6) directions.push({ x: ux, z: uz });
+      legs[id].push({ edge: edge.id, t: Math.min(1, Math.max(0, t)), directions });
+    }
+  }
+
+  const nodes: RoadNode[] = nodeX.map((x, id) => {
+    let legCount = 0;
+    const approaches: number[] = [];
+    for (const leg of legs[id]) {
+      approaches.push(leg.edge);
+      legCount += leg.directions.length;
+    }
+    // §2.6 signalises arterial x arterial and arterial x street. This network has
+    // no arterial class (an arterial's 25.00 ROW would put its sidewalk 12.50 out
+    // while `CityDistrict.SETBACK` stands buildings at 9.00 — see the INTEGRATION
+    // NOTE), so the rule is applied to the thing it is actually about: the two
+    // downtown spine corridors through the district centre are signalised and every
+    // other intersection is stop-controlled. One corridor per axis, exactly as
+    // §2.5 asks for, without moving a single building.
+    const onSpine =
+      Math.abs(x - CITY.centerX) < NODE_EPSILON || Math.abs(nodeZ[id] - CITY.centerZ) < NODE_EPSILON;
+    const control: NodeControl = legCount < 3 ? 'none' : onSpine ? 'signal' : 'stop';
+    return {
+      id,
+      x,
+      z: nodeZ[id],
+      cornerRadius: CORNER_RADIUS,
+      approaches,
+      control,
+      signalOffset: deterministicOffset(id),
+    };
+  });
+
+  // --- distance caches, derived from the edges -------------------------------
+  const pack = (cls: RoadClass): Float64Array => {
+    const members = edges.filter((edge) => edge.profile === cls);
+    const out = new Float64Array(members.length * 4);
+    for (let i = 0; i < members.length; i += 1) {
+      out[i * 4] = members[i].points[0];
+      out[i * 4 + 1] = members[i].points[1];
+      out[i * 4 + 2] = members[i].points[2];
+      out[i * 4 + 3] = members[i].points[3];
+    }
+    return out;
+  };
+
+  let minX = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxZ = -Infinity;
+  for (const edge of edges) {
+    for (let i = 0; i < edge.points.length; i += 2) {
+      minX = Math.min(minX, edge.points[i]);
+      maxX = Math.max(maxX, edge.points[i]);
+      minZ = Math.min(minZ, edge.points[i + 1]);
+      maxZ = Math.max(maxZ, edge.points[i + 1]);
+    }
+  }
+
+  return {
+    nodes,
+    edges,
+    legs,
+    bounds: { minX, minZ, maxX, maxZ },
+    highwaySegments: pack('highway'),
+    streetSegments: pack('street'),
+  };
+}
+
+/**
+ * Signal phase offset in seconds, derived from the node id (§2.6) — deterministic,
+ * so no seed stream is required and `src/world/seeds.ts` stays an L2 concern.
+ */
+function deterministicOffset(id: number): number {
+  const hash = Math.imul(id + 1, 2654435761) >>> 0;
+  return ((hash % 19_000) / 1000) % SIGNAL_CYCLE_SECONDS;
+}
+
+let graphCache: Graph | null = null;
+
+function graph(): Graph {
+  if (!graphCache) graphCache = buildGraph();
+  return graphCache;
+}
+
+// ---------------------------------------------------------------------------
+// Intersection topology (§2.5)
+//
+// Everything the ribbon builder needs to make two crossing roads read as one
+// intersection instead of two overlapping quads:
+//
+//   1. every leg is trimmed back to its corner-arc tangent point, so no two
+//      ribbons ever share a square millimetre of ground (no z-fighting, by
+//      construction rather than by depth bias),
+//   2. the hole they leave is filled by ONE deck polygon per node,
+//   3. the curb returns are quadratic Beziers tangent to both carriageway edges,
+//      and the sidewalk corner patch is the polygon between the return and the
+//      two lot lines.
+// ---------------------------------------------------------------------------
+
+/** Below this the two legs are the same approach and share no corner. */
+const MIN_CORNER_ANGLE = 0.20;
+/** Two legs this anti-parallel are a bend, not an intersection: mitre them. */
+const COLLINEAR_DOT = -0.85;
+/** A skew crossing's trim grows as 1/sin; stop it running away. */
+const MAX_TRIM = 26.0;
+
+function sidewalkWidthOf(profile: RoadProfile): number {
+  for (const b of profile.bands) if (b.kind === 'sidewalk') return b.width;
+  return 0;
+}
+
+/** Intersection of two infinite lines given as point + direction, or null. */
+function lineCross(
+  px: number,
+  pz: number,
+  dx: number,
+  dz: number,
+  qx: number,
+  qz: number,
+  ex: number,
+  ez: number,
+): Vec2 | null {
+  const denominator = dx * ez - dz * ex;
+  if (Math.abs(denominator) < 1e-7) return null;
+  const t = ((qx - px) * ez - (qz - pz) * ex) / denominator;
+  return { x: px + dx * t, z: pz + dz * t };
+}
+
+interface Topology {
+  readonly intersections: readonly RoadIntersection[];
+  readonly joints: readonly RoadJoint[];
+  readonly spans: readonly RoadSpan[];
+  readonly byNode: ReadonlyMap<number, RoadIntersection>;
+  readonly jointByNode: ReadonlyMap<number, RoadJoint>;
+}
+
+function buildTopology(): Topology {
+  const roads = graph();
+  const intersections: RoadIntersection[] = [];
+  const joints: RoadJoint[] = [];
+  const byNode = new Map<number, RoadIntersection>();
+  const jointByNode = new Map<number, RoadJoint>();
+
+  type Block = { s0: number; s1: number; node: number };
+  const blocks: Block[][] = roads.edges.map(() => []);
+
+  for (const node of roads.nodes) {
+    type Raw = { edge: number; t: number; dir: Vec2; profile: RoadProfile };
+    const raw: Raw[] = [];
+    for (const leg of roads.legs[node.id]) {
+      const profile = PROFILES[roads.edges[leg.edge].profile];
+      for (const direction of leg.directions) {
+        raw.push({ edge: leg.edge, t: leg.t, dir: direction, profile });
+      }
+    }
+    if (raw.length < 2) continue;
+
+    // A bend in a polyline: one mitred cross-section, no deck, no trim.
+    if (raw.length === 2) {
+      const dot = raw[0].dir.x * raw[1].dir.x + raw[0].dir.z * raw[1].dir.z;
+      if (dot < COLLINEAR_DOT) {
+        // Through direction: in along -d0, out along +d1.
+        const inX = -raw[0].dir.x;
+        const inZ = -raw[0].dir.z;
+        const outX = raw[1].dir.x;
+        const outZ = raw[1].dir.z;
+        // Left normals of each, averaged, then widened by 1/cos(half turn).
+        let mx = -inZ + -outZ;
+        let mz = inX + outX;
+        const length = Math.hypot(mx, mz);
+        if (length > 1e-6) {
+          mx /= length;
+          mz /= length;
+          const cos = mx * -inZ + mz * inX;
+          const scale = Math.abs(cos) > 0.2 ? 1 / cos : 1;
+          const joint: RoadJoint = {
+            node: node.id,
+            position: { x: node.x, z: node.z },
+            normal: { x: mx * scale, z: mz * scale },
+          };
+          joints.push(joint);
+          jointByNode.set(node.id, joint);
+        }
+        continue;
+      }
+    }
+
+    raw.sort((a, b) => Math.atan2(a.dir.z, a.dir.x) - Math.atan2(b.dir.z, b.dir.x));
+
+    const count = raw.length;
+    const half = raw.map((r) => r.profile.carriageway / 2);
+    const walk = raw.map((r) => sidewalkWidthOf(r.profile));
+    const trims = raw.map((_, i) => half[i] + node.cornerRadius);
+    const corners: IntersectionCorner[] = [];
+
+    for (let i = 0; i < count; i += 1) {
+      const j = (i + 1) % count;
+      const a = raw[i];
+      const b = raw[j];
+      // Left normal of a, right normal of b: the two edges that bound this corner.
+      const nax = -a.dir.z;
+      const naz = a.dir.x;
+      const nbx = b.dir.z;
+      const nbz = -b.dir.x;
+
+      const cross = a.dir.x * b.dir.z - a.dir.z * b.dir.x;
+      const dot = a.dir.x * b.dir.x + a.dir.z * b.dir.z;
+      const angle = Math.abs(Math.atan2(cross, dot));
+      const degenerate = count > 2 && angle < MIN_CORNER_ANGLE;
+
+      const c = degenerate
+        ? null
+        : lineCross(
+            node.x + nax * half[i],
+            node.z + naz * half[i],
+            a.dir.x,
+            a.dir.z,
+            node.x + nbx * half[j],
+            node.z + nbz * half[j],
+            b.dir.x,
+            b.dir.z,
+          );
+      const outer = degenerate
+        ? null
+        : lineCross(
+            node.x + nax * (half[i] + walk[i]),
+            node.z + naz * (half[i] + walk[i]),
+            a.dir.x,
+            a.dir.z,
+            node.x + nbx * (half[j] + walk[j]),
+            node.z + nbz * (half[j] + walk[j]),
+            b.dir.x,
+            b.dir.z,
+          );
+
+      if (!c) {
+        // Parallel edge lines: the through street runs straight past the mouth.
+        corners.push({
+          from: i,
+          to: j,
+          control: { x: node.x + nax * half[i], z: node.z + naz * half[i] },
+          outer: { x: node.x + nax * (half[i] + walk[i]), z: node.z + naz * (half[i] + walk[i]) },
+          straight: true,
+        });
+        continue;
+      }
+
+      // Fillet centre: r from both edge lines, on the far side from the deck.
+      let bx = nax + nbx;
+      let bz = naz + nbz;
+      const bl = Math.hypot(bx, bz);
+      if (bl > 1e-6) {
+        bx /= bl;
+        bz /= bl;
+        const denominator = bx * nax + bz * naz;
+        if (Math.abs(denominator) > 1e-3) {
+          const ox = c.x + (bx * node.cornerRadius) / denominator;
+          const oz = c.z + (bz * node.cornerRadius) / denominator;
+          const ti = (ox - node.x) * a.dir.x + (oz - node.z) * a.dir.z;
+          const tj = (ox - node.x) * b.dir.x + (oz - node.z) * b.dir.z;
+          if (Number.isFinite(ti)) trims[i] = Math.max(trims[i], Math.min(ti, MAX_TRIM));
+          if (Number.isFinite(tj)) trims[j] = Math.max(trims[j], Math.min(tj, MAX_TRIM));
+        }
+      }
+
+      corners.push({
+        from: i,
+        to: j,
+        control: c,
+        outer: outer ?? c,
+        straight: false,
+      });
+    }
+
+    const legs: IntersectionLeg[] = raw.map((r, i) => ({
+      edge: r.edge,
+      t: r.t,
+      direction: r.dir,
+      normal: { x: -r.dir.z, z: r.dir.x },
+      halfWidth: half[i],
+      sidewalkWidth: walk[i],
+      curbHeight: r.profile.curbHeight,
+      profile: r.profile.id,
+      trim: trims[i],
+    }));
+
+    const intersection: RoadIntersection = {
+      node: node.id,
+      position: { x: node.x, z: node.z },
+      control: node.control,
+      cornerRadius: node.cornerRadius,
+      legs,
+      corners,
+    };
+    intersections.push(intersection);
+    byNode.set(node.id, intersection);
+
+    // Each leg blocks the arc length between the node and its trim point.
+    for (const leg of legs) {
+      const edge = roads.edges[leg.edge];
+      const ux = (edge.points[2] - edge.points[0]) / (edge.length || 1);
+      const uz = (edge.points[3] - edge.points[1]) / (edge.length || 1);
+      const forward = leg.direction.x * ux + leg.direction.z * uz > 0;
+      const s = leg.t * edge.length;
+      blocks[leg.edge].push(
+        forward
+          ? { s0: s, s1: Math.min(edge.length, s + leg.trim), node: node.id }
+          : { s0: Math.max(0, s - leg.trim), s1: s, node: node.id },
+      );
+    }
+  }
+
+  // --- spans: the edge minus its blocked intervals ---------------------------
+  const spans: RoadSpan[] = [];
+  const MIN_SPAN = 1.2;
+  for (const edge of roads.edges) {
+    const list = blocks[edge.id].slice().sort((p, q) => p.s0 - q.s0);
+    const merged: { s0: number; s1: number; startNode: number; endNode: number }[] = [];
+    for (const b of list) {
+      const last = merged[merged.length - 1];
+      if (last && b.s0 <= last.s1 + 1e-6) {
+        if (b.s1 > last.s1) {
+          last.s1 = b.s1;
+          last.endNode = b.node;
+        }
+      } else {
+        merged.push({ s0: b.s0, s1: b.s1, startNode: b.node, endNode: b.node });
+      }
+    }
+
+    let cursor = 0;
+    let startNode = edge.a;
+    let startDeck = false;
+    for (const m of merged) {
+      if (m.s0 - cursor > MIN_SPAN) {
+        spans.push({
+          edge: edge.id,
+          profile: edge.profile,
+          s0: cursor,
+          s1: m.s0,
+          startNode,
+          endNode: m.startNode,
+          startDeck,
+          endDeck: true,
+        });
+      }
+      cursor = Math.max(cursor, m.s1);
+      startNode = m.endNode;
+      startDeck = true;
+    }
+    if (edge.length - cursor > MIN_SPAN) {
+      spans.push({
+        edge: edge.id,
+        profile: edge.profile,
+        s0: cursor,
+        s1: edge.length,
+        startNode,
+        endNode: edge.b,
+        startDeck,
+        endDeck: false,
+      });
+    }
+  }
+
+  return { intersections, joints, spans, byNode, jointByNode };
+}
+
+let topologyCache: Topology | null = null;
+
+function topology(): Topology {
+  if (!topologyCache) topologyCache = buildTopology();
+  return topologyCache;
+}
+
+export function roadIntersections(): readonly RoadIntersection[] {
+  return topology().intersections;
+}
+
+export function roadSpans(): readonly RoadSpan[] {
+  return topology().spans;
+}
+
+export function roadJoints(): readonly RoadJoint[] {
+  return topology().joints;
+}
+
+// ---------------------------------------------------------------------------
+// Analytic field — derived from the graph, evaluated per query
+// ---------------------------------------------------------------------------
+
+function nearestDistance(x: number, z: number, segments: Float64Array): number {
+  let nearest = Infinity;
+  for (let i = 0; i < segments.length; i += 4) {
+    const distance = distanceToSegment(
+      x,
+      z,
+      segments[i],
+      segments[i + 1],
+      segments[i + 2],
+      segments[i + 3],
+    );
+    if (distance < nearest) nearest = distance;
+  }
+  return nearest;
+}
+
+/** Distance in world units to the nearest paved surface. */
+export function roadDistanceAt(x: number, z: number): number {
+  const roads = graph();
+  const highway = nearestDistance(x, z, roads.highwaySegments);
+  // City streets only exist inside the district; ignore them elsewhere so the
+  // lattice does not bleed paving into the surrounding meadow.
+  if (cityMaskAt(x, z) < 0.02) return highway;
+  return Math.min(highway, nearestDistance(x, z, roads.streetSegments));
+}
+
+export function roadMaskAt(x: number, z: number): number {
+  const roads = graph();
+  const highway = nearestDistance(x, z, roads.highwaySegments);
+  // Outer edge 0.60 past the carriageway, not 2.20/1.80. This mask is a splat,
+  // not the road: since `RoadMesh.ts` lofts a real ribbon on top, every texel it
+  // paints outside the ribbon's own footprint is bare terrain asphalt showing
+  // past the kerb — which is what made the eye-level city frame read as a grey
+  // apron with a gravel fringe. What is left is a hairline of dark under the
+  // curb and the shoulder, where it belongs. (Splat only: `heightAt` flattens
+  // from `roadDistanceAt`, so the flattened corridor is unchanged and the
+  // ribbon still lands on flat ground out to the full ROW.)
+  let mask = smoothstep(HIGHWAY_HALF_WIDTH + 0.6, HIGHWAY_HALF_WIDTH - 1.2, highway);
+  const city = cityMaskAt(x, z);
+  if (city > 0.02) {
+    const street = nearestDistance(x, z, roads.streetSegments);
+    const streetMask =
+      smoothstep(CITY.streetHalfWidth + 0.6, CITY.streetHalfWidth - 1.0, street) * city;
+    mask = Math.max(mask, streetMask);
+  }
+  return mask;
+}
+
+/**
+ * Distance to the nearest paved centre-line *ignoring* the district clip — the
+ * plaza/courtyard term in `groundWeightsAt` is measured from this, because a
+ * courtyard should keep clear of the highway as well as of the streets.
+ */
+export function pavedDistanceAt(x: number, z: number): number {
+  const roads = graph();
+  return Math.min(
+    nearestDistance(x, z, roads.streetSegments),
+    nearestDistance(x, z, roads.highwaySegments),
+  );
+}
+
+/**
+ * Distance to the nearest *street* centre-line, `Infinity` outside the district.
+ *
+ * Separate from `pavedDistanceAt` because only the `street` profile carries a
+ * sidewalk: `PROFILES.highway.sidewalk` is 0, so `RoadMesh.ts` lofts no walk
+ * ribbon along a highway. Measuring the terrain's concrete band from the
+ * combined distance therefore painted a 3.60 sidewalk-coloured band down both
+ * highway shoulders with no geometry over it — bare terrain aggregate, which is
+ * exactly the grey gravel apron that filled the foreground of the eye-level city
+ * capture. The band must be keyed on the roads that actually get a sidewalk.
+ */
+export function streetDistanceAt(x: number, z: number): number {
+  if (cityMaskAt(x, z) < 0.02) return Infinity;
+  return nearestDistance(x, z, graph().streetSegments);
+}
+
+/**
+ * The painted half-width the analytic mask uses. Both classes now agree with
+ * `profile(cls).carriageway / 2` = 5.40 (`CITY.streetHalfWidth` moved to 5.40 with
+ * landing R), so the splat, the graph and the ribbon are the same width.
+ */
+function paintedHalfWidth(cls: RoadClass): number {
+  if (cls === 'street') return CITY.streetHalfWidth;
+  return PROFILES[cls].carriageway / 2;
+}
+
+function classAt(x: number, z: number): RoadClass | null {
+  const roads = graph();
+  const highway = nearestDistance(x, z, roads.highwaySegments);
+  if (cityMaskAt(x, z) >= 0.02) {
+    const street = nearestDistance(x, z, roads.streetSegments);
+    if (street <= paintedHalfWidth('street') && street <= highway) return 'street';
+  }
+  return highway <= paintedHalfWidth('highway') ? 'highway' : null;
+}
+
+// ---------------------------------------------------------------------------
+// Edge sampling
+// ---------------------------------------------------------------------------
+
+function edgeOrThrow(edge: number): RoadEdge {
+  const edges = graph().edges;
+  const found = edges[edge];
+  if (!found) throw new Error(`RoadNetwork: no edge ${edge} (have ${edges.length})`);
+  return found;
+}
+
+function sampleEdge(edge: number, t: number, out: Vec2): { tangentX: number; tangentZ: number } {
+  const found = edgeOrThrow(edge);
+  const ax = found.points[0];
+  const az = found.points[1];
+  const bx = found.points[2];
+  const bz = found.points[3];
+  const clamped = t < 0 ? 0 : t > 1 ? 1 : t;
+  out.x = ax + (bx - ax) * clamped;
+  out.z = az + (bz - az) * clamped;
+  const inverse = found.length === 0 ? 0 : 1 / found.length;
+  return { tangentX: (bx - ax) * inverse, tangentZ: (bz - az) * inverse };
+}
+
+function offsetPoint(edge: number, t: number, lateral: number, out: Vec2): void {
+  const tangent = sampleEdge(edge, t, out);
+  // Right-hand normal: +lateral is to the right of the direction of travel.
+  out.x += tangent.tangentZ * lateral;
+  out.z += -tangent.tangentX * lateral;
+}
+
+function nearestEdge(x: number, z: number): { edge: number; t: number; lateral: number } {
+  const edges = graph().edges;
+  let bestEdge = 0;
+  let bestT = 0;
+  let bestDistance = Infinity;
+  for (const edge of edges) {
+    const ax = edge.points[0];
+    const az = edge.points[1];
+    const bx = edge.points[2];
+    const bz = edge.points[3];
+    const dx = bx - ax;
+    const dz = bz - az;
+    const lengthSq = dx * dx + dz * dz;
+    const t = lengthSq === 0 ? 0 : Math.min(1, Math.max(0, ((x - ax) * dx + (z - az) * dz) / lengthSq));
+    const distance = Math.hypot(x - (ax + dx * t), z - (az + dz * t));
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestEdge = edge.id;
+      bestT = t;
+    }
+  }
+  // Signed lateral: positive to the right of the direction of travel.
+  const edge = edgeOrThrow(bestEdge);
+  const tangentX = (edge.points[2] - edge.points[0]) / (edge.length || 1);
+  const tangentZ = (edge.points[3] - edge.points[1]) / (edge.length || 1);
+  const px = edge.points[0] + (edge.points[2] - edge.points[0]) * bestT;
+  const pz = edge.points[1] + (edge.points[3] - edge.points[1]) * bestT;
+  const lateral = (x - px) * tangentZ - (z - pz) * tangentX;
+  return { edge: bestEdge, t: bestT, lateral };
+}
+
+// ---------------------------------------------------------------------------
+// Crosswalks (§2.5) and furniture slots (§3) — lazy, no consumers yet
+// ---------------------------------------------------------------------------
+
+let crosswalkCache: Crosswalk[] | null = null;
+
+/**
+ * §2.5.3 crosswalks, measured off the real deck geometry.
+ *
+ * The near edge sits on the crossing carriageway's edge line (`trim - cornerRadius`)
+ * and the band is `CROSSWALK_DEPTH` deep, so its far edge lands exactly 0.60 beyond
+ * the corner-arc tangent point — the standard's wording and the deck's arithmetic
+ * agree once both are derived from the same trim. It also means the crossing is the
+ * sidewalk's through-zone continued straight across the road, which is the whole
+ * reason the depth equals the sidewalk width.
+ */
+function crosswalks(): readonly Crosswalk[] {
+  if (crosswalkCache) return crosswalkCache;
+  const out: Crosswalk[] = [];
+  for (const intersection of topology().intersections) {
+    if (intersection.control === 'none') continue;
+    for (const leg of intersection.legs) {
+      // §2.2: uncurbed classes carry no sidewalk, so nothing crosses them here.
+      if (leg.curbHeight <= 0) continue;
+      const setback = leg.trim - intersection.cornerRadius + CROSSWALK_DEPTH / 2;
+      out.push({
+        node: intersection.node,
+        edge: leg.edge,
+        centre: {
+          x: intersection.position.x + leg.direction.x * setback,
+          z: intersection.position.z + leg.direction.z * setback,
+        },
+        tangent: { x: leg.normal.x, z: leg.normal.z },
+        width: leg.halfWidth * 2,
+        depth: CROSSWALK_DEPTH,
+      });
+    }
+  }
+  crosswalkCache = out;
+  return out;
+}
+
+/**
+ * §3's finest cadence is the 6.00 parking bay, and every other spacing in the
+ * table is a multiple of it, so 6.00 is the lattice a consumer filters down from.
+ *
+ * It matters that this is not the 9.00 tree spacing: a street block face between
+ * two corner-arc tangents is only `32.00 - 2 x 8.40 = 15.20` long, and a 9.00
+ * lattice fits ONE slot on it. That produced one lamp per block face — a lamp
+ * every ~54 units per side, twice the §3 figure and visibly threadbare. At 6.00
+ * the same face carries two, which lands the staggered lamp line on 27 per side
+ * against §3's 26.
+ */
+const FURNITURE_SPACING = 6.0;
+/** §3: furniture-zone props sit +0.60 from the curb face. */
+const FURNITURE_OFFSET = 0.6;
+/** Clear of the corner return, so nothing stands in the crosswalk landing. */
+const FURNITURE_END_MARGIN = 2.0;
+
+let furnitureCache: FurnitureSlot[] | null = null;
+
+/**
+ * Furniture-zone slots along every curbed edge, both sides.
+ *
+ * TODO(R): §3 is prop-specific (lamp 26.00 staggered, bench 40.00, hydrant 60.00,
+ * bus shelter 200.00) but `FurnitureSlot` carries no prop kind, so this emits the
+ * 9.00 base lattice and `RoadSigns.ts` filters it (every 3rd slot ~ lamp spacing,
+ * and so on). The `gutter` (drain grates, -0.10), `parking` (parked cars, -1.10)
+ * and `frontage` (A-boards, +2.60) zones are NOT emitted yet, and highway verge
+ * slots (guard rails at 20.00) are not either.
+ */
+function furnitureSlots(): readonly FurnitureSlot[] {
+  if (furnitureCache) return furnitureCache;
+  const roads = graph();
+  const out: FurnitureSlot[] = [];
+  const point: Vec2 = { x: 0, z: 0 };
+  // Slots are emitted per SPAN, not per edge: a lamp standing in the middle of an
+  // intersection is the single most obvious tell that the road system is fake.
+  for (const span of topology().spans) {
+    const edge = roads.edges[span.edge];
+    const profile = PROFILES[span.profile];
+    if (profile.curbHeight <= 0) continue;
+    const lateral = profile.carriageway / 2 + FURNITURE_OFFSET;
+    const tangentX = (edge.points[2] - edge.points[0]) / (edge.length || 1);
+    const tangentZ = (edge.points[3] - edge.points[1]) / (edge.length || 1);
+    // Distributed, not marched: marching from one end leaves a ragged tail at the
+    // other, which reads as props huddling near one corner of every block.
+    const usable = span.s1 - span.s0 - 2 * FURNITURE_END_MARGIN;
+    if (usable <= 0) continue;
+    const count = Math.max(1, Math.round(usable / FURNITURE_SPACING));
+    for (let k = 0; k < count; k += 1) {
+      const s = span.s0 + FURNITURE_END_MARGIN + (usable * (k + 0.5)) / count;
+      const t = s / edge.length;
+      for (const side of [-1, 1] as const) {
+        offsetPoint(edge.id, t, lateral * side, point);
+        // Faces the carriageway: the inward normal for this side.
+        out.push({
+          edge: edge.id,
+          t,
+          side,
+          position: { x: point.x, z: point.z },
+          yaw: Math.atan2(-tangentZ * side, tangentX * side),
+          zone: 'furniture',
+        });
+      }
+    }
+  }
+  furnitureCache = out;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Sidewalk graph (§7.3) — through-zone centre lines + crossings, CSR + A*
+// ---------------------------------------------------------------------------
+
+/** §1.6: the clear walkway is 2.60 on every curbed class. */
+const THROUGH_ZONE = 2.6;
+/** §2.1 arterial: `front 1.00 | through 2.60 | furn 1.40`; the street has no frontage strip. */
+const FRONTAGE_ZONE: Readonly<Partial<Record<RoadClass, number>>> = { arterial: 1.0 };
+
+/**
+ * Lateral offset from the carriageway centre line to the through-zone centre line.
+ * street:   5.40 + furniture 1.00 + 1.30 = 7.70
+ * arterial: 7.50 + furniture 1.40 + 1.30 = 10.20
+ */
+function throughZoneOffset(profile: RoadProfile): number {
+  const sidewalk = profile.bands[0].width;
+  const furniture = sidewalk - THROUGH_ZONE - (FRONTAGE_ZONE[profile.id] ?? 0);
+  return profile.carriageway / 2 + furniture + THROUGH_ZONE / 2;
+}
+
+const SIDEWALK_SAMPLE_SPACING = 4.0;
+/** §2.6 timing: worst-case wait for a crossing, used as the A* penalty scale. */
+const CROSSING_WAIT_SECONDS = 9.0;
+
+let sidewalkCache: SidewalkGraph | null = null;
+
+function buildSidewalkGraph(): SidewalkGraph {
+  const roads = graph();
+  const xs: number[] = [];
+  const zs: number[] = [];
+  const adjacency: number[][] = [];
+  const crossing: boolean[][] = [];
+  const point: Vec2 = { x: 0, z: 0 };
+
+  const addNode = (x: number, z: number): number => {
+    xs.push(x);
+    zs.push(z);
+    adjacency.push([]);
+    crossing.push([]);
+    return xs.length - 1;
+  };
+  const link = (a: number, b: number, isCrossing: boolean): void => {
+    adjacency[a].push(b);
+    crossing[a].push(isCrossing);
+    adjacency[b].push(a);
+    crossing[b].push(isCrossing);
+  };
+
+  // One run of nodes per (edge, side), along the through-zone centre line.
+  const runs = new Map<string, number[]>();
+  for (const edge of roads.edges) {
+    const profile = PROFILES[edge.profile];
+    if (profile.curbHeight <= 0) continue;
+    const lateral = throughZoneOffset(profile);
+    const steps = Math.max(1, Math.round(edge.length / SIDEWALK_SAMPLE_SPACING));
+    for (const side of [-1, 1] as const) {
+      const run: number[] = [];
+      for (let i = 0; i <= steps; i += 1) {
+        offsetPoint(edge.id, i / steps, lateral * side, point);
+        run.push(addNode(point.x, point.z));
+      }
+      for (let i = 1; i < run.length; i += 1) link(run[i - 1], run[i], false);
+      runs.set(`${edge.id}|${side}`, run);
+    }
+  }
+
+  // Crossings: at every stop-controlled node, tie together the nearest sample on
+  // each incident sidewalk run. That is what makes a corner traversable (§2.5.5).
+  for (const node of roads.nodes) {
+    if (node.control === 'none') continue;
+    const corner: number[] = [];
+    for (const leg of roads.legs[node.id]) {
+      for (const side of [-1, 1] as const) {
+        const run = runs.get(`${leg.edge}|${side}`);
+        if (!run) continue;
+        let best = -1;
+        let bestDistance = Infinity;
+        for (const candidate of run) {
+          const distance = Math.hypot(xs[candidate] - node.x, zs[candidate] - node.z);
+          if (distance < bestDistance) {
+            bestDistance = distance;
+            best = candidate;
+          }
+        }
+        if (best >= 0) corner.push(best);
+      }
+    }
+    // A corner link only counts as a crossing when it actually cuts a carriageway;
+    // walking round the same corner between two runs on the same side does not.
+    const incident = roads.legs[node.id].map((leg) => roads.edges[leg.edge]);
+    for (let i = 0; i < corner.length; i += 1) {
+      for (let j = i + 1; j < corner.length; j += 1) {
+        const a = corner[i];
+        const b = corner[j];
+        let isCrossing = false;
+        for (const edge of incident) {
+          const hit = segmentIntersection(
+            xs[a],
+            zs[a],
+            xs[b],
+            zs[b],
+            edge.points[0],
+            edge.points[1],
+            edge.points[2],
+            edge.points[3],
+          );
+          if (hit) {
+            isCrossing = true;
+            break;
+          }
+        }
+        link(a, b, isCrossing);
+      }
+    }
+  }
+
+  // --- CSR ------------------------------------------------------------------
+  const count = xs.length;
+  const offsets = new Int32Array(count + 1);
+  for (let i = 0; i < count; i += 1) offsets[i + 1] = offsets[i] + adjacency[i].length;
+  const edgeArray = new Int32Array(offsets[count]);
+  const crossingFlags = new Uint8Array(offsets[count]);
+  for (let i = 0; i < count; i += 1) {
+    for (let k = 0; k < adjacency[i].length; k += 1) {
+      edgeArray[offsets[i] + k] = adjacency[i][k];
+      crossingFlags[offsets[i] + k] = crossing[i][k] ? 1 : 0;
+    }
+  }
+
+  const nodes = new Float32Array(count * 2);
+  for (let i = 0; i < count; i += 1) {
+    nodes[i * 2] = xs[i];
+    nodes[i * 2 + 1] = zs[i];
+  }
+
+  const cost = (a: number, b: number): number =>
+    Math.hypot(xs[a] - xs[b], zs[a] - zs[b]);
+
+  const cache = new Map<number, Int32Array>();
+  const CACHE_LIMIT = 64;
+
+  const search = (from: number, to: number): Int32Array => {
+    const key = from * count + to;
+    const hit = cache.get(key);
+    if (hit) {
+      cache.delete(key);
+      cache.set(key, hit);
+      return hit;
+    }
+
+    const gScore = new Float64Array(count).fill(Infinity);
+    const cameFrom = new Int32Array(count).fill(-1);
+    const closed = new Uint8Array(count);
+    // Binary heap of (fScore, node).
+    const heapScore: number[] = [];
+    const heapNode: number[] = [];
+    const push = (score: number, node: number): void => {
+      heapScore.push(score);
+      heapNode.push(node);
+      let i = heapScore.length - 1;
+      while (i > 0) {
+        const parent = (i - 1) >> 1;
+        if (heapScore[parent] <= heapScore[i]) break;
+        [heapScore[parent], heapScore[i]] = [heapScore[i], heapScore[parent]];
+        [heapNode[parent], heapNode[i]] = [heapNode[i], heapNode[parent]];
+        i = parent;
+      }
+    };
+    const pop = (): number => {
+      const top = heapNode[0];
+      const lastScore = heapScore.pop() as number;
+      const lastNode = heapNode.pop() as number;
+      if (heapScore.length > 0) {
+        heapScore[0] = lastScore;
+        heapNode[0] = lastNode;
+        let i = 0;
+        for (;;) {
+          const left = i * 2 + 1;
+          const right = left + 1;
+          let smallest = i;
+          if (left < heapScore.length && heapScore[left] < heapScore[smallest]) smallest = left;
+          if (right < heapScore.length && heapScore[right] < heapScore[smallest]) smallest = right;
+          if (smallest === i) break;
+          [heapScore[smallest], heapScore[i]] = [heapScore[i], heapScore[smallest]];
+          [heapNode[smallest], heapNode[i]] = [heapNode[i], heapNode[smallest]];
+          i = smallest;
+        }
+      }
+      return top;
+    };
+
+    gScore[from] = 0;
+    push(cost(from, to), from);
+    let found = false;
+    while (heapNode.length > 0) {
+      const current = pop();
+      if (current === to) {
+        found = true;
+        break;
+      }
+      if (closed[current]) continue;
+      closed[current] = 1;
+      for (let k = offsets[current]; k < offsets[current + 1]; k += 1) {
+        const next = edgeArray[k];
+        if (closed[next]) continue;
+        // The signal-phase term is a runtime concern; the static cost uses the
+        // worst case so a cached path never under-estimates a crossing.
+        const tentative =
+          gScore[current] + cost(current, next) + (crossingFlags[k] ? CROSSING_WAIT_SECONDS : 0);
+        if (tentative >= gScore[next]) continue;
+        gScore[next] = tentative;
+        cameFrom[next] = current;
+        push(tentative + cost(next, to), next);
+      }
+    }
+
+    let result: Int32Array;
+    if (!found) {
+      result = new Int32Array(0);
+    } else {
+      const reversed: number[] = [];
+      for (let node = to; node !== -1; node = cameFrom[node]) {
+        reversed.push(node);
+        if (node === from) break;
+      }
+      reversed.reverse();
+      result = Int32Array.from(reversed);
+    }
+
+    cache.set(key, result);
+    if (cache.size > CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    return result;
+  };
+
+  return {
+    nodes,
+    edges: edgeArray,
+    offsets,
+    nearestNode(x: number, z: number): number {
+      let best = -1;
+      let bestDistance = Infinity;
+      for (let i = 0; i < count; i += 1) {
+        const dx = nodes[i * 2] - x;
+        const dz = nodes[i * 2 + 1] - z;
+        const distance = dx * dx + dz * dz;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = i;
+        }
+      }
+      return best;
+    },
+    path(from: number, to: number, out: Int32Array): number {
+      if (from < 0 || to < 0 || from >= count || to >= count) return 0;
+      const found = search(from, to);
+      const written = Math.min(found.length, out.length);
+      for (let i = 0; i < written; i += 1) out[i] = found[i];
+      return written;
+    },
+    crosswalkPenalty(edgeIndex: number, signalPhase: number): number {
+      if (edgeIndex < 0 || edgeIndex >= crossingFlags.length) return 0;
+      if (!crossingFlags[edgeIndex]) return 0;
+      // §2.6: green 8 / amber 2 / red 8 / all-red 1 out of 19. The walk interval is
+      // the first 8 s of the cycle; arriving later costs the remaining red.
+      const seconds = signalPhase * SIGNAL_CYCLE_SECONDS;
+      return seconds <= 8 ? 0 : SIGNAL_CYCLE_SECONDS - seconds;
+    },
+  };
+}
+
+function sidewalkGraph(): SidewalkGraph {
+  if (!sidewalkCache) sidewalkCache = buildSidewalkGraph();
+  return sidewalkCache;
+}
+
+// ---------------------------------------------------------------------------
+// Facade
+// ---------------------------------------------------------------------------
+
+let networkCache: RoadNetwork | null = null;
+
+/**
+ * The world's road network.
+ *
+ * `rng` is part of the §7.3 signature for the day edge layout becomes seeded; the
+ * current network is fully authored (`HIGHWAYS` + the `CITY` lattice) and therefore
+ * consumes no randomness, which is why landing L1 does not need `src/world/seeds.ts`.
+ */
+export function buildRoadNetwork(_rng?: Rng): RoadNetwork {
+  if (networkCache) return networkCache;
+  const roads = graph();
+  networkCache = {
+    get nodes(): readonly RoadNode[] {
+      return roads.nodes;
+    },
+    get edges(): readonly RoadEdge[] {
+      return roads.edges;
+    },
+    bounds: roads.bounds,
+    profile: roadProfile,
+    distanceTo: roadDistanceAt,
+    maskAt: roadMaskAt,
+    classAt,
+    sample: sampleEdge,
+    offsetPoint,
+    nearestEdge,
+    crosswalks,
+    furnitureSlots,
+    sidewalkGraph,
+    intersections: roadIntersections,
+    spans: roadSpans,
+    joints: roadJoints,
+    signalPhase(node: number, elapsed: number): number {
+      const found = roads.nodes[node];
+      const offset = found ? found.signalOffset : 0;
+      const phase = ((elapsed + offset) % SIGNAL_CYCLE_SECONDS) / SIGNAL_CYCLE_SECONDS;
+      return phase < 0 ? phase + 1 : phase;
+    },
+  };
+  return networkCache;
+}

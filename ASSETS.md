@@ -19,7 +19,7 @@ with `node scripts/fetch-assets.mjs` (idempotent) or `--force` to refresh. It wr
 | `raked_dirt` 1k (diffuse/normal/ARM) — ploughed farm fields | `public/assets/textures/polyhaven/soil/` | [polyhaven.com/a/raked_dirt](https://polyhaven.com/a/raked_dirt) | CC0 1.0 | 2026-08-12 |
 | `aerial_asphalt_01` 1k (diffuse/normal/ARM) — city roads | `public/assets/textures/polyhaven/asphalt/` | [polyhaven.com/a/aerial_asphalt_01](https://polyhaven.com/a/aerial_asphalt_01) | CC0 1.0 | 2026-08-12 |
 | `concrete_floor_01` 1k (diffuse/normal/ARM) — city pavement and lots | `public/assets/textures/polyhaven/concrete/` | [polyhaven.com/a/concrete_floor_01](https://polyhaven.com/a/concrete_floor_01) | CC0 1.0 | 2026-08-12 |
-| `farm_field_puresky` 2k HDR — daylight sky background + IBL environment | `public/assets/hdri/farm_field_puresky_2k.hdr` | [polyhaven.com/a/farm_field_puresky](https://polyhaven.com/a/farm_field_puresky) | CC0 1.0 | 2026-08-12 |
+| `farm_field_puresky` 2k HDR — **CURRENTLY UNUSED**, see note below | `public/assets/hdri/farm_field_puresky_2k.hdr` | [polyhaven.com/a/farm_field_puresky](https://polyhaven.com/a/farm_field_puresky) | CC0 1.0 | 2026-08-12 |
 
 Total on disk: ~19 MB. Kenney kits ship OBJ/FBX/GLB; only the GLB files the world
 actually places are extracted, and the raw zips are cached outside the repo in
@@ -29,6 +29,20 @@ The two city kits' GLBs are **not self-contained**: all 76 of them declare an ex
 `Textures/colormap.png` image, so the fetch script reads each model's glTF JSON chunk and
 pulls exactly the sidecars it references into the same kit folder. Without that sidecar the
 loader logs ~50 "Couldn't load texture" errors and every building renders untextured.
+
+### Retired: the sky HDRI
+
+`farm_field_puresky_2k.hdr` no longer ships in any frame. `src/world/Sky.ts` replaced it
+with an analytic gradient dome (1 draw call, 12 triangles, 0 textures) plus a `PMREMGenerator`
+bake over that dome for image-based lighting, so the sky is now authored on the ART_BIBLE
+palette instead of being fought back onto it, and the 5 MB download is gone from the load
+path. Verified: `grep -rn "RGBELoader|\.hdr" src/` returns nothing.
+
+The file is still on disk (5,033,248 bytes) and `scripts/fetch-assets.mjs` (`PH_HDRIS`) will
+re-download it on the next asset fetch. Both are left in place deliberately — the row stays
+so the licence is on record if a future time-of-day preset wants a real capture — but
+**nothing loads it today**, and it should be deleted along with its `PH_HDRIS` entry if the
+analytic dome is kept.
 
 ### Rejected texture
 

@@ -141,16 +141,26 @@ body {
   text-transform: uppercase;
 }
 
-#dash-button {
+#dash-button,
+#jump-button {
   width: clamp(74px, 18vw, 96px);
   aspect-ratio: 1;
   border: 1px solid rgba(246, 241, 223, 0.3);
   border-radius: 50%;
   color: #111312;
-  background: #48baa7;
   font-weight: 800;
   pointer-events: auto;
   touch-action: none;
+}
+
+#dash-button {
+  background: #48baa7;
+}
+
+/* Jump is the primary verb now that the motor has a real arc, so it gets the
+   warm key colour and sits inboard of Run, under the thumb. */
+#jump-button {
+  background: #f5ba49;
 }
 
 @media (pointer: coarse), (max-width: 760px) {

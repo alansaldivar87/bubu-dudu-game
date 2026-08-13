@@ -20,6 +20,8 @@ function parseArgs(argv) {
     state: null,
     seed: undefined,
     freeze: false,
+    awaitWorld: true,
+    readyTimeout: 60_000,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -31,13 +33,20 @@ function parseArgs(argv) {
     else if (value === '--state') args.state = argv[++i];
     else if (value === '--seed') args.seed = Number(argv[++i]);
     else if (value === '--freeze') args.freeze = true;
+    else if (value === '--await-world') args.awaitWorld = true;
+    else if (value === '--no-await-world') args.awaitWorld = false;
+    else if (value === '--ready-timeout') args.readyTimeout = Number(argv[++i]);
     else if (value === '-h' || value === '--help') {
       console.log(
-        'Usage: inspect-threejs-canvas.mjs [--url URL] [--out DIR] [--mobile] [--wait MS] [--state NAME] [--seed N] [--freeze]\n' +
+        'Usage: inspect-threejs-canvas.mjs [--url URL] [--out DIR] [--mobile] [--wait MS] [--state NAME]\n' +
+          '                                 [--seed N] [--freeze] [--no-await-world] [--ready-timeout MS]\n' +
           '  --state/--seed drive window.__THREE_GAME_TEST_HOOKS__ (setState/seed) before capture\n' +
           '  so specific game states can be measured deterministically.\n' +
           '  --freeze also calls setReducedMotion/setPausedForScreenshot so repeated\n' +
-          '  captures of the same seed+state are bit-stable (no ambient animation phase).',
+          '  captures of the same seed+state are bit-stable (no ambient animation phase).\n' +
+          '  --await-world (DEFAULT) blocks until __THREE_GAME_DIAGNOSTICS__.world.ready is true.\n' +
+          '  --no-await-world restores the old behaviour and is for debugging the loader only:\n' +
+          '  every number it produces is measured against a half-streamed world.',
       );
       process.exit(0);
     } else {
@@ -46,6 +55,25 @@ function parseArgs(argv) {
   }
 
   return args;
+}
+
+// The world streams 165 GLBs into ~9k merged props long after `networkidle` and
+// the fixed `--wait` have both elapsed, so a capture taken without this waits on
+// nothing and silently measures a half-built scene. Measured cost of getting this
+// wrong: 102 calls / 459,144 tris (half-streamed) vs 109 / 463,024 (complete) —
+// a state-independent shortfall that reads exactly like a real regression.
+async function awaitWorldReady(page, timeoutMs) {
+  const start = Date.now();
+  try {
+    await page.waitForFunction(
+      () => window.__THREE_GAME_DIAGNOSTICS__?.world?.ready === true,
+      undefined,
+      { timeout: timeoutMs },
+    );
+    return { ready: true, waitedMs: Date.now() - start };
+  } catch {
+    return { ready: false, waitedMs: Date.now() - start, timeoutMs };
+  }
 }
 
 const round = (value, digits) => Number(value.toFixed(digits));
@@ -255,6 +283,19 @@ async function main() {
   await page.goto(args.url, { waitUntil: 'networkidle' });
   await page.waitForSelector('canvas', { state: 'visible', timeout: 10_000 });
 
+  // Order matters: finish streaming, THEN jump state. Jumping a vantage while
+  // props are still landing captures a different scene every run.
+  let worldReady = args.awaitWorld
+    ? await awaitWorldReady(page, args.readyTimeout)
+    : { ready: null, waitedMs: 0, skipped: true };
+
+  if (worldReady.ready === false) {
+    console.error(
+      `error: world.ready never became true within ${args.readyTimeout} ms. Every metric below ` +
+        'is measured against a half-streamed world and is NOT valid evidence.',
+    );
+  }
+
   if (args.state || args.seed !== undefined || args.freeze) {
     const applied = await page.evaluate(({ seed, state, freeze }) => {
       const hooks = window.__THREE_GAME_TEST_HOOKS__;
@@ -271,6 +312,15 @@ async function main() {
       console.error(
         'warning: --state/--seed/--freeze requested but __THREE_GAME_TEST_HOOKS__ is not defined; capturing the current state instead',
       );
+    }
+  }
+
+  // Re-seeding rebuilds the streamed world, so the ready flag has to be earned
+  // a second time or the reseeded capture is half-built again.
+  if (args.awaitWorld && args.seed !== undefined && worldReady.ready !== false) {
+    worldReady = await awaitWorldReady(page, args.readyTimeout);
+    if (worldReady.ready === false) {
+      console.error(`error: world.ready never returned after --seed ${args.seed}.`);
     }
   }
 
@@ -297,6 +347,7 @@ async function main() {
     seed: args.seed ?? null,
     screenshotPath,
     gpu,
+    worldReady,
     result,
     consoleErrors,
     pageErrors,
@@ -307,7 +358,9 @@ async function main() {
 
   console.log(JSON.stringify(report, null, 2));
 
-  if (!result.ok || consoleErrors.length > 0 || pageErrors.length > 0) {
+  // A half-streamed capture is a failed capture. It is worse than a blank one,
+  // because it looks plausible and gets quoted as a budget number.
+  if (!result.ok || consoleErrors.length > 0 || pageErrors.length > 0 || worldReady.ready === false) {
     process.exit(1);
   }
 }

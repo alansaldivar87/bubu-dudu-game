@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { clamp01, createFbm, distanceToSegment, smoothstep } from './noise';
+import { pavedDistanceAt, roadDistanceAt, roadMaskAt, streetDistanceAt } from './RoadNetwork';
+import { clamp01, createFbm, smoothstep } from './noise';
 
 /**
  * The single source of truth for world layout.
@@ -8,6 +9,15 @@ import { clamp01, createFbm, distanceToSegment, smoothstep } from './noise';
  * placers all read from the same analytic functions here, so the shader and the
  * CPU can never disagree about where a road or a field is. Everything is a pure
  * function of `WORLD.seed`.
+ *
+ * Roads live in [RoadNetwork.ts](./RoadNetwork.ts) since landing L1
+ * (WORLD_STANDARDS §7.5) and are re-exported below unchanged, so every consumer of
+ * `CITY_STREETS` / `roadDistanceAt` / `roadMaskAt` keeps importing them from here.
+ *
+ * The import above is one half of a deliberate cycle: `RoadNetwork` needs `CITY`
+ * and `cityMaskAt` to clip the street lattice to the district. It is safe because
+ * neither module touches the other's bindings at module-evaluation time — see the
+ * header of `RoadNetwork.ts`. Do not add a top-level call to a road function here.
  */
 export const WORLD = {
   seed: 1337,
@@ -24,14 +34,52 @@ export const WORLD = {
   variationResolution: 128,
 } as const;
 
+/**
+ * §1.7 lattice cascade — landed.
+ *
+ * `blockSize` 48 is what makes a block a block: interior = 48 - 2 x SETBACK 9.00
+ * = 30.00, which is two 15.00 suburban cells or one 30.00 downtown cell. At the
+ * legacy pitch of 32 the interior was 14.00 — one cell, so every "block" was a
+ * single building sitting in an intersection, and the streets never ran long
+ * enough to show a centre line between junctions.
+ *
+ * `halfX/halfZ` grow with the pitch so the block *count* is unchanged (7 x 5
+ * lattice lines -> 6 x 4 = 24 blocks), which is the whole point of the cascade:
+ * the district gets bigger, not busier.
+ *
+ * `CityDistrict.ts` (owner C) derives its cells from the live `CITY_STREETS`
+ * lattice against a target cell size and hard-codes no pitch of its own — its
+ * header states it is correct at 32 *and* at 48 and names owner R (this file) as
+ * the one who lands the change. `DOWNTOWN_RADIUS` there is
+ * `min(96, 0.55 * hypot(halfX, halfZ))`, which saturates at exactly the §1.7
+ * value of 96.00 at this map size.
+ *
+ * DEVIATION, deliberate: §1.7 asks for `centerX: -110`, reasoning that the west
+ * edge then lands at -254, inside `WORLD.half` 256. That checks the *centre
+ * line* but not the right-of-way: the ribbon is 9.00 either side of it, so a
+ * -254 street hangs its west kerb at -263, seven metres off the terrain. -102 is
+ * the smallest round shift that keeps the whole ROW on the mesh
+ * (-246 - 9 = -255 > -256, east +42 + 9 = +51). Everything §1.7 actually asserts
+ * about the lattice still holds; the city vantage (-118, -112) stays inside the
+ * district, and the +x field plots (x >= 8, z >= 62) still do not overlap it.
+ */
 export const CITY = {
-  centerX: -118,
+  centerX: -102,
   centerZ: -112,
-  halfX: 96,
-  halfZ: 80,
+  halfX: 144,
+  halfZ: 120,
   /** Street spacing; also the city block size used by the building placer. */
-  blockSize: 32,
-  streetHalfWidth: 4.4,
+  blockSize: 48,
+  /**
+   * §1.7 / §2.2: half the `street` carriageway. 10.80 = 2 x 2.20 parking +
+   * 2 x 3.20 travel, so this is 5.40 and NOT the legacy 4.4 — the ribbon in
+   * `RoadMesh.ts` is built to the standard, and the terrain's asphalt splat has
+   * to be the same width or the paint sits on a stripe of grass.
+   *
+   * `CityDistrict.SETBACK` is derived (`streetHalfWidth + sidewalkWidth`), so
+   * buildings step back to 9.00 = ROW/2 and nothing stands in the sidewalk.
+   */
+  streetHalfWidth: 5.4,
   sidewalkWidth: 3.6,
 } as const;
 
@@ -60,78 +108,14 @@ export const FARMSTEADS = [
   { x: 156, z: -46, rotation: 2.6 },
 ] as const;
 
-type Polyline = readonly (readonly [number, number])[];
-
-/** Highways linking city -> spawn meadow -> farm belt. Spawn sits ~24 units off the main road. */
-const HIGHWAYS: readonly Polyline[] = [
-  [
-    [-118, -112],
-    [-72, -84],
-    [-30, -44],
-    [8, -10],
-    [46, 22],
-    [86, 52],
-    [120, 76],
-  ],
-  [
-    [8, -10],
-    [22, 52],
-    [40, 108],
-    [30, 176],
-  ],
-  [
-    [86, 52],
-    [140, 20],
-    [166, -40],
-    [158, -96],
-  ],
-] as const;
-
-const HIGHWAY_HALF_WIDTH = 5.4;
-
-type Segment = readonly [number, number, number, number];
-
-/** Street centre-lines of the city lattice, clipped to the district rectangle. */
-function latticeLines(center: number, half: number): number[] {
-  const lines: number[] = [];
-  const count = Math.ceil(half / CITY.blockSize);
-  for (let i = -count; i <= count; i += 1) {
-    const value = center + i * CITY.blockSize;
-    // A line exactly on the rect edge is kept; anything beyond it would paint
-    // asphalt into the surrounding meadow.
-    if (Math.abs(value - center) <= half + 1e-6) lines.push(value);
-  }
-  return lines;
-}
+// --- Roads (moved to RoadNetwork.ts by landing L1) ---------------------------
 
 /**
- * The city street grid, exported so the building placer works from the very
- * same lines the terrain paints asphalt along.
+ * The road seam. These are re-exported verbatim so the six existing importers of
+ * `worldMap.ts` compile untouched; only `RoadNetwork.ts` may change their bodies.
  */
-export const CITY_STREETS = {
-  x: latticeLines(CITY.centerX, CITY.halfX),
-  z: latticeLines(CITY.centerZ, CITY.halfZ),
-} as const;
-
-function buildRoadSegments(): { highways: Segment[]; streets: Segment[] } {
-  const highways: Segment[] = [];
-  for (const line of HIGHWAYS) {
-    for (let i = 1; i < line.length; i += 1) {
-      highways.push([line[i - 1][0], line[i - 1][1], line[i][0], line[i][1]]);
-    }
-  }
-
-  const streets: Segment[] = [];
-  for (const x of CITY_STREETS.x) {
-    streets.push([x, CITY.centerZ - CITY.halfZ, x, CITY.centerZ + CITY.halfZ]);
-  }
-  for (const z of CITY_STREETS.z) {
-    streets.push([CITY.centerX - CITY.halfX, z, CITY.centerX + CITY.halfX, z]);
-  }
-  return { highways, streets };
-}
-
-const ROADS = buildRoadSegments();
+export { CITY_STREETS } from './RoadNetwork';
+export { roadDistanceAt, roadMaskAt };
 
 // --- Noise fields -----------------------------------------------------------
 
@@ -159,15 +143,6 @@ function rectMask(
   );
 }
 
-function nearestDistance(x: number, z: number, segments: readonly Segment[]): number {
-  let nearest = Infinity;
-  for (const [ax, az, bx, bz] of segments) {
-    const distance = distanceToSegment(x, z, ax, az, bx, bz);
-    if (distance < nearest) nearest = distance;
-  }
-  return nearest;
-}
-
 export function cityMaskAt(x: number, z: number): number {
   return rectMask(x, z, CITY.centerX, CITY.centerZ, CITY.halfX, CITY.halfZ, 26);
 }
@@ -193,28 +168,6 @@ export function fieldPlotAt(x: number, z: number): FieldPlot | null {
     }
   }
   return best;
-}
-
-/** Distance in world units to the nearest paved surface. */
-export function roadDistanceAt(x: number, z: number): number {
-  const highway = nearestDistance(x, z, ROADS.highways);
-  // City streets only exist inside the district; ignore them elsewhere so the
-  // lattice does not bleed paving into the surrounding meadow.
-  if (cityMaskAt(x, z) < 0.02) return highway;
-  return Math.min(highway, nearestDistance(x, z, ROADS.streets));
-}
-
-export function roadMaskAt(x: number, z: number): number {
-  const highway = nearestDistance(x, z, ROADS.highways);
-  let mask = smoothstep(HIGHWAY_HALF_WIDTH + 2.2, HIGHWAY_HALF_WIDTH - 1.2, highway);
-  const city = cityMaskAt(x, z);
-  if (city > 0.02) {
-    const street = nearestDistance(x, z, ROADS.streets);
-    const streetMask =
-      smoothstep(CITY.streetHalfWidth + 1.8, CITY.streetHalfWidth - 1.0, street) * city;
-    mask = Math.max(mask, streetMask);
-  }
-  return mask;
 }
 
 /** > 0 in the drier east/south prairie, < 0 in the lush meadow. */
@@ -272,17 +225,41 @@ export function groundWeightsAt(x: number, z: number, out: GroundWeights): Groun
 
   let concrete = 0;
   if (city > 0.02) {
-    const street = nearestDistance(x, z, ROADS.streets);
-    const highway = nearestDistance(x, z, ROADS.highways);
-    const paved = Math.min(street, highway);
-    // Sidewalk band hugging every street, plus paved lots on some blocks.
+    const paved = pavedDistanceAt(x, z);
+    // The sidewalk is real geometry now (`RoadMesh.ts`): this band exists only to
+    // put the right colour UNDER the ribbon and to carry the 1.00 of feather where
+    // the sidewalk apron sinks into the terrain. Outer edge = ROW/2 = 9.00.
+    // 0.80, not 2.00: the ribbon's apron ends 0.35 outside the ROW, so anything
+    // past ~9.35 is concrete the sidewalk does not cover, and it showed up in the
+    // eye-level city capture as a band of gravel running along the kerb line.
+    //
+    // `streetDistanceAt`, NOT `pavedDistanceAt`: only the `street` profile has a
+    // sidewalk, so measuring from the combined paved distance laid this band down
+    // both highway shoulders, where no ribbon ever covers it. That unclad band ran
+    // straight through the city vantage at (-118, -112) — a highway merge — and
+    // was the grey aggregate apron filling the near field of the city capture.
     const sidewalk = smoothstep(
-      CITY.streetHalfWidth + CITY.sidewalkWidth + 1.4,
-      CITY.streetHalfWidth + CITY.sidewalkWidth - 1.4,
-      paved,
+      CITY.streetHalfWidth + CITY.sidewalkWidth + 0.8,
+      CITY.streetHalfWidth + CITY.sidewalkWidth - 0.5,
+      streetDistanceAt(x, z),
     );
-    const lots = smoothstep(-0.05, 0.3, patchNoise(x * 0.02, z * 0.02));
-    concrete = clamp01(Math.max(sidewalk, lots * 0.9) * city);
+    // The old `lots` term paved >50% of every block and was the grey apron that
+    // made the district read as an airfield. What is left is an occasional
+    // courtyard, deep inside a block and only on the top decile of the patch
+    // field, so blocks read as ground with a paved pocket rather than as concrete
+    // with buildings on it.
+    //
+    // Retuned for the §1.7 pitch. At blockSize 32 a block interior was 14.00
+    // wide, so `paved` never got far past 12 and the distance term held the
+    // plaza down on its own. At 48 the interior is 30.00 and `paved` reaches 24
+    // in the middle of every block, which saturated that term and paved roughly
+    // half of every block again — the grey apron, back by arithmetic. The
+    // thresholds below are re-derived against the new interior: a courtyard now
+    // needs to be 18.00+ from any carriageway (only the middle third of a block
+    // qualifies) AND in the top decile of the patch field.
+    const plaza =
+      smoothstep(0.7, 0.84, patchNoise(x * 0.02, z * 0.02)) * smoothstep(18.0, 23.0, paved);
+    concrete = clamp01(Math.max(sidewalk, plaza * 0.85) * city);
   }
   concrete = clamp01(concrete * (1 - asphalt));
 
@@ -367,7 +344,13 @@ export function createGroundVariationTexture(): THREE.DataTexture {
   texture.wrapT = THREE.ClampToEdgeWrapping;
   texture.minFilter = THREE.LinearFilter;
   texture.magFilter = THREE.LinearFilter;
-  texture.colorSpace = THREE.SRGBColorSpace;
+  // NOT sRGB. This map stores linear MULTIPLIERS (~1.0 tints, halved to fit 0..1
+  // and doubled back in the shader), never colours. Flagging it sRGB made the GPU
+  // run a decode over data that was never encoded, so the ~1.0 tints arrived as
+  // ~0.3 and multiplied the whole natural ground down to a third of its
+  // brightness -- the single largest cause of the "North Korea" read.
+  // `Terrain.ts` used to re-force this from the outside; the authority is here.
+  texture.colorSpace = THREE.NoColorSpace;
   texture.needsUpdate = true;
   return texture;
 }
