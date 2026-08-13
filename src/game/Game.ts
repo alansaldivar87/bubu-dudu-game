@@ -544,7 +544,24 @@ export class Game {
 
   /** Every state name the `setState` hook accepts. */
   private stateNames(): string[] {
-    return ['active-play', 'complete', ...Object.keys(VANTAGES), ...Object.keys(VENUE_STATES)];
+    return [
+      'active-play',
+      'complete',
+      'traffic-demo',
+      ...Object.keys(VANTAGES),
+      ...Object.keys(VENUE_STATES),
+    ];
+  }
+
+  /**
+   * Stage the vehicle fleet at the central signalised junction and put the pair on
+   * the corner footway looking at it. Staging happens BEFORE the teleport so the
+   * `updatePresentation` pass inside `moveTo` photographs the queued cars, not
+   * their pre-stage positions. Throws before `world.ready` (no silent no-ops).
+   */
+  private applyTrafficDemo(): void {
+    const junction = this.world.stageTrafficDemo(CITY.centerX, CITY.centerZ);
+    this.moveTo(junction.x + FOOTWAY_CENTRE, junction.z + ROW_HALF + 9);
   }
 
   /**
@@ -579,6 +596,7 @@ export class Game {
         // does not fail a gate, so a typo used to silently capture the spawn point.
         if (name === 'active-play') this.resetRun();
         else if (name === 'complete') this.completeRun();
+        else if (name === 'traffic-demo') this.applyTrafficDemo();
         else if (name in VENUE_STATES) this.applyVenueState(name, VENUE_STATES[name]);
         else if (name in VANTAGES) {
           const vantage = VANTAGES[name];

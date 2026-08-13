@@ -10,6 +10,7 @@ import {
 import { createCritterSystem, type CritterSystem } from '../systems/CritterSystem';
 import { createNpcSystem, type NpcSystem } from '../systems/NpcDirector';
 import { ParticleFx } from '../systems/ParticleFx';
+import { createTrafficSystem, type TrafficSystem } from '../systems/TrafficSystem';
 import { AssetLibrary } from './AssetLibrary';
 import { HittableProps, type HittableKind, type PunchResult } from './HittableProps';
 import { COMMERCIAL_MODELS, SUBURBAN_MODELS, buildCity, type CityDiagnostics } from './CityDistrict';
@@ -19,12 +20,13 @@ import { SkySystem } from './Sky';
 import { Terrain } from './Terrain';
 import { WorldOutlines, markNoOutline } from './outline';
 import { buildRoadMesh, type RoadMeshOutput } from './RoadMesh';
-import { buildRoadNetwork, type RoadNetwork } from './RoadNetwork';
+import { buildRoadNetwork, signalStateAt, type RoadNetwork, type SignalState } from './RoadNetwork';
 import { createRoadSurfaceSampler, type RoadSurfaceSample, type RoadSurfaceSampler } from './RoadSurface';
 import { buildRoadSigns, type RoadSignsOutput } from './RoadSigns';
+import { createTrafficControl, type TrafficControl } from './TrafficControl';
 import type { PlacedBuilding, VenueRegistry } from './VenueCatalogue';
 import type { InteriorSystem } from './interior/InteriorKit';
-import { WORLD, heightAt } from './worldMap';
+import { CITY, WORLD, heightAt } from './worldMap';
 
 type Collider = { x: number; z: number; radius: number };
 
@@ -52,6 +54,17 @@ export type WorldSubsystemStats = {
     signals: number;
     stopSigns: number;
     props: number;
+    /**
+     * Live §2.6 state of the town-centre junction (Boba x Custard), from the
+     * same clock the lenses, the NPC gating and TrafficControl read. Lets a
+     * capture script wait for a known colour instead of guessing at phase.
+     */
+    centreSignal: {
+      node: number;
+      offsetSeconds: number;
+      eastWest: SignalState;
+      northSouth: SignalState;
+    } | null;
   } | null;
   city: CityDiagnostics | null;
   interiors: InteriorSystem['diagnostics'] | null;
@@ -62,6 +75,7 @@ export type WorldSubsystemStats = {
   critters: ReturnType<CritterSystem['diagnostics']> | null;
   hittables: ReturnType<HittableProps['diagnostics']> | null;
   particles: ReturnType<ParticleFx['diagnostics']>;
+  vehicles: ReturnType<TrafficSystem['diagnostics']> | null;
 };
 
 /**
@@ -88,6 +102,11 @@ export class World {
   readonly roads: RoadNetwork;
   /** Analytic paved-surface heights (kerbs, slabs, decks) layered over `heightAt`. */
   readonly roadSurface: RoadSurfaceSampler;
+  /**
+   * §7.3 right-of-way seam for vehicles: "may I enter node N from edge E at t?".
+   * Pure queries over `roads` — owns no state, safe to call from anywhere.
+   */
+  readonly traffic: TrafficControl;
   /** Resolves once every prop has been placed; awaited by tests and captures. */
   readonly ready: Promise<void>;
   readonly mobile: boolean;
@@ -106,6 +125,12 @@ export class World {
   private hittables: HittableProps | null = null;
   /** One pooled burst cloud shared by every hit effect in the world. */
   private readonly particles: ParticleFx;
+  /**
+   * The vehicle fleet (§7.3). Named `fleet`, not `traffic` — `traffic` is the
+   * readonly TrafficControl right-of-way seam above, and the two collided when
+   * PRs #4 and #5 auto-merged.
+   */
+  private fleet: TrafficSystem | null = null;
 
   private readonly library: AssetLibrary;
   private readonly surfaceScratch: RoadSurfaceSample = { delta: 0, kind: null };
@@ -125,6 +150,10 @@ export class World {
 
   private readonly populated: THREE.Object3D[] = [];
   private disposed = false;
+  /** Simulation clock as of the last `update()`, for the signal diagnostics row. */
+  private signalElapsed = 0;
+  /** Road-node id of the town-centre junction, or -1 if the lattice moved. */
+  private readonly centreNode: number;
   /**
    * Wall clock, NOT a frame counter. Headless capture runs rAF at roughly 1 fps,
    * where `frame % 30` means "once every half minute" and the screenshot
@@ -158,6 +187,10 @@ export class World {
     // Analytic twin of the road mesh's height law, so kerbs, sidewalk slabs and
     // intersection decks are WALKABLE ground, not scenery you sink through.
     this.roadSurface = createRoadSurfaceSampler(this.roads);
+    this.traffic = createTrafficControl(this.roads);
+    this.centreNode = this.roads.nodes.findIndex(
+      (node) => Math.abs(node.x - CITY.centerX) < 0.5 && Math.abs(node.z - CITY.centerZ) < 0.5,
+    );
     this.physics = createColliderWorld(
       (x, z) => this.walkHeightAt(x, z),
       (x, z) => {
@@ -172,6 +205,7 @@ export class World {
 
     this.particles = new ParticleFx(WORLD_SEED + 77);
     this.group.add(this.particles.points);
+
 
     this.library = new AssetLibrary(loadingManager);
     this.ready = this.populate();
@@ -197,6 +231,7 @@ export class World {
   }
 
   getSubsystemStats(): WorldSubsystemStats {
+    const centre = this.centreNode >= 0 ? this.roads.nodes[this.centreNode] : null;
     const roads =
       this.roadMesh && this.roadSigns
         ? {
@@ -208,6 +243,14 @@ export class World {
             signals: this.roadSigns.signals,
             stopSigns: this.roadSigns.stopSigns,
             props: this.roadSigns.props,
+            centreSignal: centre
+              ? {
+                  node: centre.id,
+                  offsetSeconds: centre.signalOffset,
+                  eastWest: signalStateAt(0, centre.signalOffset, this.signalElapsed),
+                  northSouth: signalStateAt(1, centre.signalOffset, this.signalElapsed),
+                }
+              : null,
           }
         : null;
     return {
@@ -221,6 +264,7 @@ export class World {
       critters: this.critters ? this.critters.diagnostics() : null,
       hittables: this.hittables ? this.hittables.diagnostics() : null,
       particles: this.particles.diagnostics(),
+      vehicles: this.fleet ? this.fleet.diagnostics() : null,
     };
   }
 
@@ -279,6 +323,7 @@ export class World {
     this.terrain.update(focus, { elapsed: ctx.elapsed, reducedMotion: ctx.reducedMotion });
     // Deterministic function of total elapsed seconds, not a delta: replaying the
     // same elapsed value reproduces the same lens states exactly.
+    this.signalElapsed = ctx.elapsed;
     this.roadSigns?.update(ctx.elapsed);
     this.hittables?.update(dt);
     this.particles.update(dt);
@@ -298,6 +343,7 @@ export class World {
     this.interiors?.update(ctx.playerX, ctx.playerZ);
     this.npcs?.update(ctx);
     this.critters?.update(ctx);
+    this.fleet?.update(ctx);
 
     // The world streams ~5k props in over several seconds, so one scan at startup
     // adopts almost nothing. `register` is idempotent and skips meshes it already
@@ -325,6 +371,7 @@ export class World {
     this.critters?.dispose();
     this.hittables?.dispose();
     this.particles.dispose();
+    this.fleet?.dispose();
     this.interiors?.dispose();
     this.outlines.dispose();
     this.terrain.dispose();
@@ -419,13 +466,39 @@ export class World {
       seed: WORLD_SEED,
       mobile: this.mobile,
     });
+    // The fleet reads the SAME live agent array the NPC director simulates, so a
+    // pedestrian stepping onto a crosswalk is seen by cars on the same frame.
+    const npcs = this.npcs;
+    this.fleet = createTrafficSystem({
+      scene: this.group,
+      roads: this.roads,
+      ground,
+      seed: WORLD_SEED,
+      mobile: this.mobile,
+      pedestrians: () => npcs.agents,
+    });
     // Both systems draw their OWN inverted-hull outlines as part of their instanced
     // batches (one extra InstancedMesh, not one per agent). Letting the world pass
     // ink them again would double the hulls and spend the outline draw-call budget
     // on geometry that is already inked. `markNoOutline` walks ancestors, so one
-    // call covers every mesh in the subtree.
+    // call covers every mesh in the subtree. The traffic BatchedMesh is skipped for
+    // a different reason: the outline pass only ingests plain meshes, and its own
+    // toon look already reads without ink at toy-car scale.
     markNoOutline(this.npcs.group);
     markNoOutline(this.critters.group);
+    markNoOutline(this.fleet.group);
+  }
+
+  /**
+   * Re-seats the vehicle fleet around the signalised junction nearest (x, z).
+   * Backs the `traffic-demo` test state; throws before `ready` so the hook can
+   * never silently no-op (CLAUDE.md).
+   */
+  stageTrafficDemo(x: number, z: number): { x: number; z: number } {
+    if (!this.fleet) {
+      throw new Error("Test state 'traffic-demo' needs the fleet; await world.ready before setState");
+    }
+    return this.fleet.stageDemo(x, z);
   }
 
   private adopt(group: THREE.Object3D, colliders: readonly Collider[]): void {

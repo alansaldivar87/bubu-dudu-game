@@ -114,6 +114,8 @@ export interface NpcDiagnostics {
   readonly tierCounts: readonly [number, number, number, number];
   /** Silhouette histogram, keyed by `archetypeKey`. Diagnostic only. */
   readonly archetypes: number;
+  /** Agents currently holding at a kerb for a signal (crossingWait > 0). */
+  readonly waiting: number;
 }
 
 export interface NpcSystem extends GameSystem<NpcDiagnostics> {
@@ -957,6 +959,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     triangles: 0,
     tierCounts: [0, 0, 0, 0],
     archetypes: 0,
+    waiting: 0,
   };
 
   // -------------------------------------------------------------------------
@@ -1325,6 +1328,11 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
       nearCount * lod0.trianglesPerInstance * (lod0.outline ? 2 : 1) +
       farCount * lod1.trianglesPerInstance;
 
+    let waiting = 0;
+    for (const npc of agents) {
+      if (npc.crossingWait > 0) waiting += 1;
+    }
+
     diagnostics = {
       simulated: agents.length,
       rendered: nearCount + farCount,
@@ -1332,6 +1340,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
       triangles,
       tierCounts: [tierCounts[0], tierCounts[1], tierCounts[2], tierCounts[3]],
       archetypes: archetypes.size,
+      waiting,
     };
   }
 

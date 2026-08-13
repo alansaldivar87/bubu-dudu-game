@@ -63,6 +63,16 @@ Recorded so the same ground is not re-searched:
   Poly Haven or Quaternius. These are authored procedurally in
   [src/world/FarmStructures.ts](src/world/FarmStructures.ts) to match the Kenney palette.
 
+## Vehicles (procedural, no imported assets)
+
+The themed toy-car fleet (strawberry coupe, croissant van, carrot pickup, pea-pod
+van, cupcake car, banana buggy, rainbow microbus, unicorn car, mint scooter, sunny
+bicycle) is 100% procedural Three.js primitive geometry authored in
+[src/vehicles/VehicleCatalog.ts](src/vehicles/VehicleCatalog.ts), baked to vertex
+colours in the same style as the farm structures above. No model files, textures or
+reference images were sourced or copied — the palette is original pastel work chosen
+to sit beside the Kenney kits.
+
 ## Character rigs (procedural, no imported assets)
 
 The Bubu/Dudu chibi rigs in `src/characters/` are 100% procedural Three.js
