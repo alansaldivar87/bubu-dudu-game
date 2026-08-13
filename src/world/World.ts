@@ -9,6 +9,7 @@ import {
 } from '../physics/ColliderWorld';
 import { createCritterSystem, type CritterSystem } from '../systems/CritterSystem';
 import { createNpcSystem, type NpcSystem } from '../systems/NpcDirector';
+import { createTrafficSystem, type TrafficSystem } from '../systems/TrafficSystem';
 import { AssetLibrary } from './AssetLibrary';
 import { COMMERCIAL_MODELS, SUBURBAN_MODELS, buildCity, type CityDiagnostics } from './CityDistrict';
 import { buildFarmsteads } from './FarmStructures';
@@ -57,6 +58,7 @@ export type WorldSubsystemStats = {
   outlines: ReturnType<WorldOutlines['diagnostics']>;
   npcs: ReturnType<NpcSystem['diagnostics']> | null;
   critters: ReturnType<CritterSystem['diagnostics']> | null;
+  vehicles: ReturnType<TrafficSystem['diagnostics']> | null;
 };
 
 /**
@@ -95,6 +97,7 @@ export class World {
   private cityDiagnostics: CityDiagnostics | null = null;
   private npcs: NpcSystem | null = null;
   private critters: CritterSystem | null = null;
+  private traffic: TrafficSystem | null = null;
 
   private readonly library: AssetLibrary;
   private readonly pendingColliders: Collider[] = [];
@@ -184,6 +187,7 @@ export class World {
       outlines: this.outlines.diagnostics(),
       npcs: this.npcs ? this.npcs.diagnostics() : null,
       critters: this.critters ? this.critters.diagnostics() : null,
+      vehicles: this.traffic ? this.traffic.diagnostics() : null,
     };
   }
 
@@ -237,6 +241,7 @@ export class World {
     this.interiors?.update(ctx.playerX, ctx.playerZ);
     this.npcs?.update(ctx);
     this.critters?.update(ctx);
+    this.traffic?.update(ctx);
 
     // The world streams ~5k props in over several seconds, so one scan at startup
     // adopts almost nothing. `register` is idempotent and skips meshes it already
@@ -262,6 +267,7 @@ export class World {
     this.pendingColliders.length = 0;
     this.npcs?.dispose();
     this.critters?.dispose();
+    this.traffic?.dispose();
     this.interiors?.dispose();
     this.outlines.dispose();
     this.terrain.dispose();
@@ -344,13 +350,39 @@ export class World {
       seed: WORLD_SEED,
       mobile: this.mobile,
     });
+    // The fleet reads the SAME live agent array the NPC director simulates, so a
+    // pedestrian stepping onto a crosswalk is seen by cars on the same frame.
+    const npcs = this.npcs;
+    this.traffic = createTrafficSystem({
+      scene: this.group,
+      roads: this.roads,
+      ground,
+      seed: WORLD_SEED,
+      mobile: this.mobile,
+      pedestrians: () => npcs.agents,
+    });
     // Both systems draw their OWN inverted-hull outlines as part of their instanced
     // batches (one extra InstancedMesh, not one per agent). Letting the world pass
     // ink them again would double the hulls and spend the outline draw-call budget
     // on geometry that is already inked. `markNoOutline` walks ancestors, so one
-    // call covers every mesh in the subtree.
+    // call covers every mesh in the subtree. The traffic BatchedMesh is skipped for
+    // a different reason: the outline pass only ingests plain meshes, and its own
+    // toon look already reads without ink at toy-car scale.
     markNoOutline(this.npcs.group);
     markNoOutline(this.critters.group);
+    markNoOutline(this.traffic.group);
+  }
+
+  /**
+   * Re-seats the vehicle fleet around the signalised junction nearest (x, z).
+   * Backs the `traffic-demo` test state; throws before `ready` so the hook can
+   * never silently no-op (CLAUDE.md).
+   */
+  stageTrafficDemo(x: number, z: number): { x: number; z: number } {
+    if (!this.traffic) {
+      throw new Error("Test state 'traffic-demo' needs the fleet; await world.ready before setState");
+    }
+    return this.traffic.stageDemo(x, z);
   }
 
   private adopt(group: THREE.Object3D, colliders: readonly Collider[]): void {
