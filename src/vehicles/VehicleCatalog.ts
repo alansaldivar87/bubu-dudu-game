@@ -70,6 +70,11 @@ function cone(r: number, h: number, seg: number, color: number): Part {
   return { geometry: new THREE.ConeGeometry(r, h, seg), color };
 }
 
+/** An arc of tube in the XY plane, facing ±Z. Used for the smile. */
+function arc(radius: number, tube: number, sweep: number, color: number): Part {
+  return { geometry: new THREE.TorusGeometry(radius, tube, 5, 12, sweep), color };
+}
+
 /** Positions a part in vehicle-local space (optionally rotated/scaled) and folds it in. */
 function at(
   parts: Part[],
@@ -92,14 +97,92 @@ function at(
   parts.push(part);
 }
 
-/** The shared face: eyes, pupils, cheeks and a smile on the front bumper plane. */
-function face(parts: Part[], y: number, z: number, spread = 0.34, size = 1): void {
+/**
+ * The shared face: eyes, pupils, cheeks and a smile on the front bumper plane.
+ *
+ * The first version of this was, in the player's words, terrifying, and the
+ * geometry says why. Three things make a cartoon face read as friendly rather
+ * than as a thing that has seen you, and it had none of them:
+ *
+ *   - THE MOUTH WAS A STRAIGHT BAR. `box(0.26, 0.05, 0.06)` named `smile` is a
+ *     letterbox slot. A smile is a CURVE; nothing else in a face carries as much
+ *     of the read, and a flat dark rectangle under two eyes is a rictus. It is
+ *     now an arc of tube, opening upward.
+ *   - THE PUPILS WERE TINY. 0.065 against a 0.13 eye is a quarter of the eye
+ *     area, and small pupils on big whites is the exact signature of a stare.
+ *     Cute is the opposite: pupil 0.105 against a 0.155 eye, so the dark takes
+ *     most of the eye, plus a highlight, which is what makes an eye look alive
+ *     rather than painted.
+ *   - THE EYES WERE FULL SPHERES stuck on the outside, so they read as ping-pong
+ *     balls glued to a car. Flattened against the surface now, so they read as
+ *     part of the face.
+ *
+ * Cheeks were also placed at `spread + 0.24` and pushed 0.02 BEHIND the face
+ * plane (forward is -Z, so +z is into the body). On a wide flat front that
+ * buried them; on anything narrow -- the scooter, the bicycle -- they floated in
+ * mid-air outboard of the body, two pink dots next to the vehicle. Pulled in and
+ * moved slightly proud of the plane so they sit on the face on every model.
+ *
+ * `tilt` (radians about X, negative pitches the face upward) exists because the
+ * face is a flat XY arrangement and not every model has a flat vertical front to
+ * put it on. On the carrot the front IS the taper, so an untilted face either
+ * sinks into the cone or hovers off it; laid on the upper slope and pitched to
+ * match, it sits on the bodywork and still reads from the play camera.
+ */
+function face(
+  parts: Part[],
+  y: number,
+  z: number,
+  spread = 0.34,
+  size = 1,
+  tilt = 0,
+): void {
+  // Assembled about its own origin so `tilt` can rotate the whole face as a unit
+  // -- rotating each feature in place would swing the eyes off the cheeks.
+  const local: Part[] = [];
+  // Squashed along Z so the eye sits against the bodywork instead of bulging off it.
+  const lidFlatten = new THREE.Vector3(1, 1.04, 0.62);
   for (const side of [-1, 1]) {
-    at(parts, sphere(0.13 * size, PAINT.eyeWhite), side * spread, y, z);
-    at(parts, sphere(0.065 * size, PAINT.pupil), side * spread, y, z - 0.09 * size);
-    at(parts, sphere(0.055 * size, PAINT.cheek), side * (spread + 0.24 * size), y - 0.16 * size, z + 0.02);
+    at(local, sphere(0.155 * size, PAINT.eyeWhite, 10, 8), side * spread, 0, 0, undefined, lidFlatten);
+    at(
+      local,
+      sphere(0.105 * size, PAINT.pupil, 10, 8),
+      side * spread, -0.012 * size, -0.055 * size,
+      undefined, new THREE.Vector3(1, 1, 0.7),
+    );
+    // The glint. One small light dot up and inboard on each pupil is the whole
+    // difference between "eye" and "hole".
+    at(
+      local,
+      sphere(0.042 * size, PAINT.eyeWhite, 6, 5),
+      side * (spread - 0.045 * size), 0.05 * size, -0.1 * size,
+    );
+    at(
+      local,
+      sphere(0.062 * size, PAINT.cheek, 8, 6),
+      side * (spread + 0.17 * size), -0.15 * size, -0.012 * size,
+      undefined, new THREE.Vector3(1.15, 0.85, 0.5),
+    );
   }
-  at(parts, box(0.26 * size, 0.05, 0.06, PAINT.smile), 0, y - 0.2 * size, z - 0.02);
+  // Sweep is centred on the bottom of the circle so the arc opens upward: a
+  // smile, not a frown, and not the flat bar this replaces.
+  const sweep = 1.85;
+  at(
+    local,
+    arc(0.17 * size, 0.032 * size, sweep, PAINT.smile),
+    0, -0.13 * size, -0.025 * size,
+    new THREE.Euler(0, 0, (3 * Math.PI) / 2 - sweep / 2),
+  );
+
+  const place = new THREE.Matrix4().compose(
+    new THREE.Vector3(0, y, z),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(tilt, 0, 0)),
+    new THREE.Vector3(1, 1, 1),
+  );
+  for (const part of local) {
+    part.geometry.applyMatrix4(place);
+    parts.push(part);
+  }
 }
 
 /** Merges parts into one indexed BufferGeometry with baked vertex colours. */
@@ -212,14 +295,19 @@ function bananaBuggy(): VehicleModel {
   const r = 0.3;
   const parts: Part[] = [];
   // Three segments swept into a shallow smile-curve; tips dipped in brown.
+  // The end segments were pitched so both tips curled DOWN, which is an upside-
+  // down banana -- the silhouette read as a frown, and with the brown tip block
+  // sitting at y 1.15 z -1.5 it also covered the face completely. Signs flipped
+  // so the ends rise, and the tips lifted clear of the front.
   at(parts, box(1.0, 0.62, 1.5, PAINT.banana), 0, 0.72, 0);
-  at(parts, box(0.9, 0.58, 0.9, PAINT.banana), 0, 0.88, -1.05, new THREE.Euler(-0.35, 0, 0));
-  at(parts, box(0.9, 0.58, 0.9, PAINT.banana), 0, 0.88, 1.05, new THREE.Euler(0.35, 0, 0));
-  at(parts, box(0.5, 0.4, 0.3, PAINT.bananaTip), 0, 1.15, -1.5, new THREE.Euler(-0.5, 0, 0));
-  at(parts, box(0.5, 0.4, 0.3, PAINT.bananaTip), 0, 1.15, 1.5, new THREE.Euler(0.5, 0, 0));
+  at(parts, box(0.9, 0.58, 0.9, PAINT.banana), 0, 0.88, -1.05, new THREE.Euler(0.35, 0, 0));
+  at(parts, box(0.9, 0.58, 0.9, PAINT.banana), 0, 0.88, 1.05, new THREE.Euler(-0.35, 0, 0));
+  at(parts, box(0.42, 0.34, 0.34, PAINT.bananaTip), 0, 1.36, -1.46, new THREE.Euler(0.7, 0, 0));
+  at(parts, box(0.42, 0.34, 0.34, PAINT.bananaTip), 0, 1.36, 1.46, new THREE.Euler(-0.7, 0, 0));
   // Open cockpit notch: a cream seat block peeking over the middle.
   at(parts, box(0.62, 0.3, 0.5, PAINT.cream), 0, 1.1, 0.28);
-  face(parts, 1.05, -1.42, 0.28, 0.9);
+  // Pitched to match the raised front segment it sits on.
+  face(parts, 1.0, -1.5, 0.28, 0.85, 0.35);
   return {
     id: 'banana-buggy', kind: 'car',
     body: merge(parts), wheel: wheelGeometry(r, 0.22),
@@ -236,19 +324,39 @@ function carrotPickup(): VehicleModel {
   const r = 0.34;
   const parts: Part[] = [];
   // Tapered carrot body lying along Z, point forward.
-  at(parts, cyl(0.42, 0.78, 2.7, 10, PAINT.carrot), 0, 0.85, 0.1, new THREE.Euler(Math.PI / 2, 0, 0));
-  at(parts, cone(0.42, 0.6, 10, PAINT.carrot), 0, 0.85, -1.55, new THREE.Euler(-Math.PI / 2, 0, 0));
-  // Groove rings, slightly darker.
-  for (const z of [-0.7, 0, 0.7]) {
-    const taper = 0.42 + ((z + 1.25) / 2.7) * (0.78 - 0.42);
-    at(parts, cyl(taper + 0.03, taper + 0.03, 0.1, 10, PAINT.carrotDark), 0, 0.85, z + 0.1, new THREE.Euler(Math.PI / 2, 0, 0));
+  //
+  // The radii were the wrong way round, which is why this read as a pumpkin
+  // rather than a carrot. `CylinderGeometry(radiusTop, radiusBottom, ...)` puts
+  // radiusTop at +Y, and the +PI/2 rotation about X maps +Y to +Z -- the REAR.
+  // So `cyl(0.42, 0.78)` put the fat end at the front and tapered backwards.
+  // Fat at the back, point at the front, which is also where the greens belong.
+  const NOSE = 0.42;
+  const BUTT = 0.78;
+  const BODY_LEN = 2.7;
+  const BODY_MID = 0.1;
+  const FRONT_Z = BODY_MID - BODY_LEN / 2;
+  at(parts, cyl(BUTT, NOSE, BODY_LEN, 10, PAINT.carrot), 0, 0.85, BODY_MID, new THREE.Euler(Math.PI / 2, 0, 0));
+  // A slim spike off the middle of the front disc, not a full-width cap. Grown to
+  // the body's own radius the cone WAS the whole front, leaving nowhere flat for
+  // a face; narrow, it reads more like a carrot tip anyway and frees the disc.
+  at(parts, cone(0.2, 0.75, 10, PAINT.carrot), 0, 0.85, FRONT_Z - 0.375, new THREE.Euler(-Math.PI / 2, 0, 0));
+  // Groove rings, slightly darker. Measured at the ring's OWN z: the old formula
+  // used the loop variable and ignored the body's 0.1 offset, so every ring came
+  // out narrower than the body it was meant to band and sat buried inside it.
+  for (const z of [-0.55, 0.15, 0.85]) {
+    const taper = NOSE + ((z - FRONT_Z) / BODY_LEN) * (BUTT - NOSE);
+    at(parts, cyl(taper + 0.014, taper + 0.014, 0.055, 10, PAINT.carrotDark), 0, 0.85, z, new THREE.Euler(Math.PI / 2, 0, 0));
   }
-  // Cab glass band and the leafy bed at the back.
-  at(parts, box(0.7, 0.34, 0.5, PAINT.glass), 0, 1.35, -0.45);
+  // Domed cockpit rather than the flat glass slab this replaces -- a horizontal
+  // box on a round tapering body touches it along one line and floats everywhere
+  // else, which is exactly how it looked.
+  at(parts, sphere(0.42, PAINT.glass, 12, 8), 0, 1.28, -0.3, undefined, new THREE.Vector3(0.92, 0.66, 1.3));
   for (const [x, z, lean] of [[-0.2, 1.1, 0.3], [0.22, 1.2, -0.25], [0, 1.35, 0]] as const) {
     at(parts, cone(0.2, 0.9, 6, PAINT.leafGreen), x, 1.55, z, new THREE.Euler(lean, 0, lean * 0.6));
   }
-  face(parts, 0.9, -1.78, 0.3, 0.9);
+  // On the flat front disc, set low and wide so the eyes and the ends of the
+  // smile both clear the spike growing out of the middle of it.
+  face(parts, 0.78, FRONT_Z - 0.02, 0.27, 0.78);
   return {
     id: 'carrot-pickup', kind: 'car',
     body: merge(parts), wheel: wheelGeometry(r, 0.26),
@@ -393,7 +501,11 @@ function mintScooter(): VehicleModel {
   at(parts, box(0.7, 0.1, 0.14, PAINT.tire), 0, 1.32, -0.76);
   at(parts, cyl(0.3, 0.34, 0.5, 8, PAINT.mint), 0, 0.62, 0.62);
   at(parts, box(0.4, 0.14, 0.55, PAINT.smile), 0, 0.95, 0.6);
-  face(parts, 0.95, -0.74, 0.16, 0.7);
+  // Front fairing. The steering column alone is 0.34 across, so a face hung on
+  // it had its eyes and cheeks out in mid-air either side of the scooter; this
+  // gives the face something to sit on and reads as a scooter's front panel.
+  at(parts, box(0.72, 0.62, 0.16, PAINT.mint), 0, 0.92, -0.72);
+  face(parts, 0.95, -0.82, 0.15, 0.62);
   return {
     id: 'mint-scooter', kind: 'motorcycle',
     body: merge(parts), wheel: wheelGeometry(r, 0.16),
@@ -411,11 +523,13 @@ function sunnyBicycle(): VehicleModel {
   at(parts, box(0.08, 0.62, 0.1, PAINT.coral), 0, 0.75, -0.55, new THREE.Euler(0.15, 0, 0));
   at(parts, box(0.34, 0.08, 0.2, PAINT.smile), 0, 1.06, 0.62);
   at(parts, box(0.56, 0.08, 0.1, PAINT.coral), 0, 1.1, -0.64);
-  at(parts, box(0.4, 0.28, 0.32, PAINT.croissant), 0, 0.95, -0.78);
+  at(parts, box(0.5, 0.28, 0.32, PAINT.croissant), 0, 0.95, -0.78);
   for (const [x, c] of [[-0.1, PAINT.cherry], [0.02, PAINT.horn], [0.12, PAINT.mane]] as const) {
     at(parts, sphere(0.07, c, 6, 5), x, 1.14, -0.78);
   }
-  face(parts, 0.78, -0.9, 0.13, 0.55);
+  // On the basket, not below it. A bike frame is thin bars, so the old face hung
+  // in the gap above the front wheel with nothing behind it.
+  face(parts, 0.98, -0.96, 0.13, 0.5);
   return {
     id: 'sunny-bicycle', kind: 'bicycle',
     body: merge(parts), wheel: wheelGeometry(r, 0.09),
