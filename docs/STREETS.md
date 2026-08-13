@@ -50,9 +50,24 @@ All streets run `x −246 … 42`.
 
 | Name | Route id | Path | Serves |
 |---|---|---|---|
-| Meadow Highway | `hwy:0` | `(−118,−112) → (120,76)` | city → spawn meadow → farm belt; spawn `(−8, 30)` sits ~24 units north of it |
-| Prairie Highway | `hwy:1` | `(8,−10) → (30,176)` | branches off Meadow Hwy toward the northern prairie |
-| Ridgeline Highway | `hwy:2` | `(86,52) → (158,−96)` | branches off Meadow Hwy along the southeast ridge |
+| Meadow Highway | `hwy:0` | `(−126,−112) → (120,76)` | T-merges into Custard Blvd mid-block, climbs `x = −126` crossing Toffee & Gingersnap at 90°, then arcs east across the north meadow to the farm belt; spawn `(−8, 30)` sits ~20 units south of the arc |
+| Prairie Highway | `hwy:1` | `(−16,54) → (−6,184)` | branches off the Meadow Hwy arc toward the northern prairie |
+| Ridgeline Highway | `hwy:2` | `(88,44) → (160,−96)` | branches off Meadow Hwy at the farm-belt fork along the southeast ridge |
+
+Highway junctions (all named crossings a highway takes part in):
+
+| Junction | At | Control |
+|---|---|---|
+| Meadow Hwy × Custard Boulevard | `(−126, −112)` | T-merge |
+| Meadow Hwy × Toffee Street | `(−126, −64)` | stop |
+| Meadow Hwy × Gingersnap Street | `(−126, −16)` | stop |
+| Meadow Hwy × Prairie Hwy | `(−16, 54)` | fork |
+| Meadow Hwy × Ridgeline Hwy | `(88, 44)` | fork |
+
+The old skew diagonal (`(−118,−112) → (8,−10)` through Boba, Tiramisu and
+Waffle) is gone: its shallow crossings needed corner trims of 21–26 units,
+which swallowed neighbouring junctions and pushed sidewalk geometry across the
+carriageways. Every lattice crossing is now orthogonal (trim 8.4).
 
 ## Using the names in code and tests
 

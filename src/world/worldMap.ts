@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { pavedDistanceAt, roadDistanceAt, roadMaskAt, streetDistanceAt } from './RoadNetwork';
+import {
+  highwayDistanceAt,
+  pavedDistanceAt,
+  roadDistanceAt,
+  roadMaskAt,
+  streetDistanceAt,
+} from './RoadNetwork';
 import { clamp01, createFbm, smoothstep } from './noise';
 
 /**
@@ -102,7 +108,9 @@ export const FIELDS: readonly FieldPlot[] = [
 
 /** Farmstead anchors: barn / silo / windmill clusters beside their fields. */
 export const FARMSTEADS = [
-  { x: 74, z: 52, rotation: 0.35 },
+  // North of the Meadow/Ridgeline fork: the yard (barn r7, silo at +12 local)
+  // needs ~15 units of clearance from the junction deck at (88, 44).
+  { x: 74, z: 66, rotation: 0.35 },
   { x: 176, z: 62, rotation: -0.8 },
   { x: 30, z: 132, rotation: 1.9 },
   { x: 156, z: -46, rotation: 2.6 },
@@ -115,7 +123,7 @@ export const FARMSTEADS = [
  * `worldMap.ts` compile untouched; only `RoadNetwork.ts` may change their bodies.
  */
 export { CITY_STREETS } from './RoadNetwork';
-export { roadDistanceAt, roadMaskAt };
+export { highwayDistanceAt, roadDistanceAt, roadMaskAt };
 
 // --- Noise fields -----------------------------------------------------------
 

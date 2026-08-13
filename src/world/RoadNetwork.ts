@@ -394,28 +394,58 @@ export function roadProfile(cls: RoadClass): RoadProfile {
 
 type Polyline = readonly (readonly [number, number])[];
 
-/** Highways linking city -> spawn meadow -> farm belt. Spawn sits ~24 units off the main road. */
+/**
+ * Highways linking city -> spawn meadow -> farm belt. Spawn sits ~20 units off
+ * the main road.
+ *
+ * Routing rules (learned the hard way — the old skew diagonal produced trims
+ * of 21–26 that swallowed neighbouring junctions and pushed sidewalks across
+ * carriageways):
+ * - A leg meeting a corner of wedge angle θ needs trim ≈ 8.4 / tan(θ/2), so
+ *   every lattice crossing is orthogonal (θ = 90°, trim 8.4) and mid-block —
+ *   24 units from the flanking lattice nodes, far beyond trimA + trimB + 1.2.
+ * - Consecutive waypoints turn < ~31.8° so bends stay mitred joints
+ *   (COLLINEAR_DOT) instead of spawning tiny 2-leg deck nodes.
+ * - Branch nodes sit where the through-route is near-straight and the branch
+ *   leaves on a side that keeps every wedge below 180° (no reflex corners).
+ * - The north arc clears the avenue stubs (which end at z = 8) and the
+ *   farmstead yard at (74, 66) by well over the highway's half right-of-way.
+ */
 const HIGHWAYS: readonly Polyline[] = [
+  // Meadow Highway: T-merge on Custard Blvd mid-block, climb x = -126 crossing
+  // Toffee & Gingersnap at 90°, then arc east across the north meadow to the
+  // farm belt.
   [
-    [-118, -112],
-    [-72, -84],
-    [-30, -44],
-    [8, -10],
-    [46, 22],
-    [86, 52],
+    [-126, -112],
+    [-126, -4],
+    [-122, 10],
+    [-112, 24],
+    [-98, 34],
+    [-80, 42],
+    [-58, 48],
+    [-34, 52],
+    [-16, 54],
+    [8, 44],
+    [28, 34],
+    [52, 33],
+    [88, 44],
     [120, 76],
   ],
+  // Prairie Highway: branches north where the arc runs straight past (-16, 54).
   [
-    [8, -10],
-    [22, 52],
-    [40, 108],
-    [30, 176],
+    [-16, 54],
+    [0, 82],
+    [8, 114],
+    [2, 150],
+    [-6, 184],
   ],
+  // Ridgeline Highway: branches southeast at the (88, 44) farm-belt node.
   [
-    [86, 52],
-    [140, 20],
+    [88, 44],
+    [126, 26],
+    [150, -2],
     [166, -40],
-    [158, -96],
+    [160, -96],
   ],
 ] as const;
 
@@ -1082,6 +1112,17 @@ export function roadMaskAt(x: number, z: number): number {
     mask = Math.max(mask, streetMask);
   }
   return mask;
+}
+
+/**
+ * Distance to the nearest *highway* centre-line, district or not. The city
+ * plot placer measures against this: the highway cuts through the lattice on
+ * its way north, and any plot its right-of-way intrudes into must become a
+ * yard instead of a building (streets never need this — plots are enumerated
+ * from the street lines themselves, setback included).
+ */
+export function highwayDistanceAt(x: number, z: number): number {
+  return nearestDistance(x, z, graph().highwaySegments);
 }
 
 /**
