@@ -6,3 +6,16 @@ artifacts/
 .DS_Store
 *.tmp.*
 playwright-report/
+
+# Throwaway git worktrees the subagent harness creates.
+.claude/worktrees/
+
+# Character voice samples (src/assets/voice/**). Deliberately NOT committed:
+# GAME_DESIGN §11 forbids the copyrighted Bubu & Dudu recordings from entering
+# the repo, and no sample here has cleared provenance yet. VoiceBank falls back
+# to procedural babble when the folders are empty, so a clean clone still runs.
+# See src/assets/voice/README.md.
+src/assets/voice/**/*.mp3
+src/assets/voice/**/*.ogg
+src/assets/voice/**/*.wav
+src/assets/voice/**/*.m4a

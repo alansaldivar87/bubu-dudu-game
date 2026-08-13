@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { InputController } from '../core/InputController';
+import { ACTIONS, ACTION_BY_ID, type ActionId } from '../core/actions';
 import { Loop } from '../core/Loop';
 import { EXPOSURE, createRenderer, resizeRenderer } from '../core/Renderer';
 import { isMobileViewport } from '../core/device';
@@ -189,6 +190,14 @@ export class Game {
   private punchHits = 0;
   private readonly headingDir = new THREE.Vector3();
 
+  // --- Voice ---
+  /**
+   * Last observed press count per action. Compared, not consumed: the jump edge
+   * belongs to `Player`'s buffer, and Bubu still has to babble on it.
+   */
+  private readonly lastPressCounts = new Map<ActionId, number>();
+  private gestures = 0;
+
   constructor(private readonly canvas: HTMLCanvasElement) {
     this.renderer = createRenderer(canvas);
     this.renderer.toneMappingExposure = this.tuning.exposure;
@@ -198,9 +207,7 @@ export class Game {
       moveKnob: this.getElement('#touch-knob'),
       lookStick: this.getElement('#look-stick'),
       lookKnob: this.getElement('#look-knob'),
-      dashButton: this.getElement('#dash-button'),
-      jumpButton: document.getElementById('jump-button') ?? undefined,
-      punchButton: document.getElementById('punch-button') ?? undefined,
+      actionCluster: this.getElement('#action-cluster'),
       lookSurface: canvas,
     });
 
@@ -313,9 +320,16 @@ export class Game {
         this.complete = true;
       }
 
+      // Every action button gives Bubu a voice, BEFORE the verbs are consumed:
+      // this reads press counts rather than the edge latches, so it sees the
+      // jump too (which `Player` consumes) without stealing it.
+      this.updateVoice();
+
       // Punch: start the swing on the press edge, land its impact 0.15 s in —
       // when the arm whips forward — rather than on the windup frame.
-      if (this.input.consumePunchPressed()) this.startPunch();
+      if (this.input.consumePressed('punch')) this.startPunch();
+      if (this.input.consumePressed('wave')) this.startGesture('wave');
+      if (this.input.consumePressed('talk')) this.startGesture('talk');
       if (this.punchImpactTimer > 0) {
         this.punchImpactTimer -= delta;
         if (this.punchImpactTimer <= 0) this.resolvePunchImpact();
@@ -362,6 +376,28 @@ export class Game {
       paused,
       mobile: this.mobile,
     };
+  }
+
+  /**
+   * Babble on every action press. Bubu and Dudu have no words (GAME_DESIGN §11)
+   * — pressing a button IS the utterance, so the sound fires on the press
+   * itself, not on whether the verb was accepted. A punch refused because the
+   * rig is mid-swing still gets a grunt, which is what a six-year-old mashing
+   * the button expects; `VoiceBank`'s minimum interval keeps that from
+   * degenerating into noise.
+   */
+  private updateVoice(): void {
+    for (const spec of ACTIONS) {
+      const presses = this.input.pressCount(spec.id);
+      if (presses === (this.lastPressCounts.get(spec.id) ?? 0)) continue;
+      this.lastPressCounts.set(spec.id, presses);
+      this.audio.say('bubu', spec.voice);
+    }
+  }
+
+  /** A non-combat gesture (wave, talk): rig overlay only, no world effect. */
+  private startGesture(action: 'wave' | 'talk'): void {
+    if (this.player.perform(action) > 0) this.gestures += 1;
   }
 
   /** Start a punch swing (input, touch button, or test hook). */
@@ -628,6 +664,28 @@ export class Game {
         this.cameraRig.snapTo(this.player.group.position);
       },
       punch: () => this.startPunch(),
+      // Presses a bound action exactly as its key or button would, so a probe
+      // exercises the real chain (latch -> voice -> rig) instead of a shortcut
+      // that could keep passing after the binding breaks. Effects land on the
+      // next frame, like any real press.
+      action: (id: ActionId) => {
+        if (!ACTION_BY_ID.has(id)) {
+          throw new Error(
+            `Unknown action: '${id}'. Bound actions: ${ACTIONS.map((a) => a.id).join(', ')}`,
+          );
+        }
+        this.input.simulatePress(id);
+      },
+      // The live binding table: what each button shows and which key fires it.
+      // A UI probe asserts the printed keycap against THIS, not against markup.
+      bindings: () =>
+        ACTIONS.map((action) => ({
+          id: action.id,
+          label: action.label,
+          keyLabel: action.keyLabel,
+          codes: [...action.codes],
+          slot: action.slot,
+        })),
       giveMallet: () => this.collectMallet(),
       nearestHittable: (kind: 'tree' | 'breakable') => {
         const position = this.player.group.position;
@@ -709,6 +767,10 @@ export class Game {
         companionGrounded: this.companion.grounded,
       },
       combat: { swings: this.swings, hits: this.punchHits, mallet: this.hasMallet },
+      // `source: 'synth'` means the voice folders were empty at build time and
+      // Bubu is babbling procedurally — expected on a clean clone, since the
+      // samples are gitignored (src/assets/voice/README.md).
+      audio: { ...this.audio.voiceStats, gestures: this.gestures, musicPlaying: this.audio.musicPlaying },
     };
   }
 

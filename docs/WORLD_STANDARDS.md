@@ -157,8 +157,8 @@ be narrower. (The 0.10 is *clearance*, not the collision `skin`, which is 0.02 �
 | Street tree | 6.50 – 9.00 total, clear trunk ≥ 2.40 | overhead-clearance datum |
 | Bench | 1.80 L × 0.32 seat H × 0.78 back H | 1.80 = standard door leaf; seat 0.23 × Bubu (human ratio 0.26) |
 | Parked car bay | 6.00 L × 2.20 W | 2 storeys long; parking-lane wide |
-| **Player walk speed** | **4.20 m/s** | 3.07 body-heights/s |
-| **Player run speed** | **7.00 m/s** | 5.11 body-heights/s ≈ 25 km/h |
+| **Player walk speed** | **5.20 m/s** | 3.8 body-heights/s; retuned 2026-08-13 from 4.20 (owner: "they're sluggy") |
+| **Player run speed** | **9.00 m/s** | 6.6 body-heights/s ≈ 32 km/h; retuned 2026-08-13 from 7.00 |
 | Terrain vertex spacing | 4.00 | `WORLD.size 512 / segments 128` |
 | Splat mask texel | 1.00 | `WORLD.maskResolution 512` |
 | World half-extent / playable half | 256 / 242 | `WORLD` |
@@ -210,7 +210,7 @@ suburban: CELLS_PER_BLOCK 2 → cell 15.00 → allowance 0.94 × 15.00  = 14.10 
 downtown: CELLS_PER_BLOCK 1 → cell 30.00 → allowance               = 28.20  ≥ 17.40 ✓
 halfX 144 → 7 lattice lines → 6 blocks;  halfZ 120 → 5 lines → 4 blocks;  24 blocks ✓
 extent X: −110 ± 144 = −254 … +34   ⊂  ±256 ✓
-extent Z: −112 ± 120 = −232 … +8    ⊂  ±256 ✓ (spawn at z=+30 stays outside the district)
+extent Z: −112 ± 120 = −232 … +8    ⊂  ±256 ✓ (the meadow vantage at z=+30 stays outside the district)
 ```
 
 ### 1.8 Material and colour standard (normative)
@@ -490,9 +490,9 @@ recorded in this file.
 | `capsuleRadius` | **0.55** player / **0.61** companion | §1.5 |
 | `capsuleHeight` | **1.37** player / **1.49** companion | §1.5 |
 | `skin` | **0.02** | |
-| `walkSpeed` | **4.20 m/s** | 3.07 body-heights/s |
-| `runSpeed` | **7.00 m/s** | 5.11 body-heights/s; replaces `speed 12` (8.8 b-h/s, 1.6× too fast) |
-| `groundAccel` / `groundDecel` | **42** / **34** m/s² | reaches walk speed in 0.10 s |
+| `walkSpeed` | **5.20 m/s** player / **5.50** companion | 3.8 b-h/s; retuned 2026-08-13 from 4.20 (owner: "they're sluggy") |
+| `runSpeed` | **9.00 m/s** player / **9.60** companion | 6.6 b-h/s; retuned 2026-08-13 from 7.00 (which replaced pre-standard `speed 12`) |
+| `groundAccel` / `groundDecel` | **52** / **42** m/s² | reaches walk speed in 0.10 s (5.2 / 0.10) |
 | `airAccel` / `airControl` | **14** m/s² / **0.55** | |
 | `jumpHeight` | **2.24** | 1.6 × `CHARACTER_HEIGHT` 1.40 |
 | `jumpApexTime` | **0.42 s** | |
@@ -503,6 +503,7 @@ recorded in this file.
 | `terminalVelocity` | **32 m/s** | |
 | `coyoteTime` | **0.12 s** | |
 | `jumpBuffer` | **0.14 s** | |
+| `airJumps` | **1** player & companion / **0** NPC | added 2026-08-13 (owner: "double jump with backflip"); fires instantly on a fresh mid-air press (never buffered), resets on grounding; the backflip is a renderer effect keyed off the motor's monotonic `airJumpCount` |
 | `groundSnapDistance` | **0.35** | |
 | `stepHeight` | **0.35** | 0.25 × `CHARACTER_HEIGHT`; **MUST exceed curb height 0.15 by ≥ 2×** |
 | `slopeLimitDeg` | **46°** | terrain max slope is < 30°, so this only gates authored geometry |
@@ -661,7 +662,7 @@ allocated a row and owns its regression.
 | Procedural venue shells | 4 | 22,000 |
 | Interiors resident (≤ 3) + ceilings | 6 | 12,000 |
 | Street furniture, signs, signals | 6 | 14,000 |
-| NPCs (8 archetypes + 2 outline + 4 accessory buckets) | 14 | 22,000 |
+| NPCs (3 instanced LODs + 2 outlines — see note) | 14 | 22,000 |
 | Critters | 6 | 4,000 |
 | Player + companion (+ outlines) | 4 | 6,000 |
 | Pickups / world markers | 2 | 1,200 |
@@ -680,6 +681,14 @@ allocated a row and owns its regression.
 | **GATE** | **≤ 140** | **≤ 750,000** |
 
 Also gated: `geometries ≤ 260`, `textures ≤ 55`.
+
+**NPC row note.** The crowd is three `InstancedMesh` LOD batches (one shared geometry
+each; all per-character variation rides on instance attributes), plus a `BackSide`
+inverted-hull outline on LOD0 and LOD1 — five draw calls when every tier is occupied,
+against an allocation of 14. Measured cost per instance: **LOD0 703 tris, LOD1 246,
+LOD2 112**. Saturating every capacity at once (8 + 16 + 18 desktop, outlines doubling
+LOD0/LOD1) is 21,136 triangles, inside the 22,000 allocation. Mobile drops outlines and
+halves the capacities: 4 + 10 + 8 → 5,344 triangles across 3 calls.
 
 ### 6.2 Mobile (`--mobile`, `maxDpr` 2, density 0.45, ring radii × 0.6, outlines off, shadow map 1024, shadow radius 30, NPC budget 16, interiors ≤ 1)
 
@@ -1092,10 +1101,10 @@ export interface CharacterMotorConfig {
   capsuleRadius: number;      // 0.55 player / 0.61 companion (§1.5)
   capsuleHeight: number;      // 1.37 / 1.49
   skin: number;               // 0.02
-  walkSpeed: number;          // 4.20
-  runSpeed: number;           // 7.00
-  groundAccel: number;        // 42
-  groundDecel: number;        // 34
+  walkSpeed: number;          // 5.20 (retuned 2026-08-13; was 4.20)
+  runSpeed: number;           // 9.00 (retuned 2026-08-13; was 7.00)
+  groundAccel: number;        // 52
+  groundDecel: number;        // 42
   airAccel: number;           // 14
   airControl: number;         // 0.55
   jumpHeight: number;         // 2.24
@@ -1105,6 +1114,7 @@ export interface CharacterMotorConfig {
   terminalVelocity: number;   // 32
   coyoteTime: number;         // 0.12
   jumpBuffer: number;         // 0.14
+  airJumps: number;           // 1 (0 for NPCs); mid-air jumps, instant, reset on grounding
   groundSnapDistance: number; // 0.35
   slopeLimitDeg: number;      // 46
   slideAccel: number;         // 0.85

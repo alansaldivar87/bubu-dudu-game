@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { ACTIONS, ACTION_BY_CODE, type ActionId, type ActionSpec } from './actions';
 
 /**
  * One on-screen thumbstick. Pointer drag becomes a clamped unit vector in
@@ -78,13 +79,28 @@ export type InputElements = {
   /** Right stick: camera orbit. */
   lookStick: HTMLElement;
   lookKnob: HTMLElement;
-  dashButton: HTMLElement;
-  /** Optional on-screen jump button (mobile). Keyboard jump works without it. */
-  jumpButton?: HTMLElement;
-  /** Optional on-screen punch button (mobile). Keyboard punch (J) works without it. */
-  punchButton?: HTMLElement;
+  /**
+   * Container the action buttons are BUILT into (it is emptied first). The
+   * controller renders them from `ACTIONS` rather than reading them out of the
+   * markup, so a button can never advertise a key it is not bound to.
+   */
+  actionCluster: HTMLElement;
   /** Desktop mouse-look surface (the canvas): drag to swing the camera. */
   lookSurface?: HTMLElement;
+};
+
+/** Live state of one bound verb. */
+type ActionState = {
+  down: boolean;
+  /** Latched on the rising edge, cleared by consumePressed(). */
+  pressed: boolean;
+  /**
+   * Monotonic rising-edge count. Never cleared, so a second observer (the voice)
+   * can see a press WITHOUT stealing it from the system that acts on it — the
+   * jump edge belongs to `Player`, and Bubu still has to grunt when it happens.
+   */
+  presses: number;
+  button: HTMLElement | null;
 };
 
 export class InputController {
@@ -96,13 +112,14 @@ export class InputController {
   private readonly lookDrag = new THREE.Vector2();
   private lookDragPointer: number | null = null;
 
-  private dashDown = false;
-  private jumpDown = false;
-  /** Latched on the rising edge, cleared by consumeJumpPressed(). */
-  private jumpPressed = false;
-  private punchDown = false;
-  /** Latched on the rising edge, cleared by consumePunchPressed(). */
-  private punchPressed = false;
+  private readonly actions = new Map<ActionId, ActionState>(
+    ACTIONS.map((action) => [
+      action.id,
+      { down: false, pressed: false, presses: 0, button: null },
+    ]),
+  );
+  /** Pointer handlers per button, kept so dispose() can unbind them. */
+  private readonly buttonTeardown: (() => void)[] = [];
 
   // Some environments (soft keyboards, IMEs, synthetic events) send an empty
   // event.code; normalize event.key to the equivalent code so input still works.
@@ -116,63 +133,24 @@ export class InputController {
   }
 
   // Space USED to mean dash. It is now jump, and Shift alone is run/dash — the
-  // motor grew a real jump arc (§4.2) and one key cannot mean both.
+  // motor grew a real jump arc (§4.2) and one key cannot mean both. Every
+  // binding now comes from `ACTIONS`; nothing here names a key.
   private readonly onKeyDown = (event: KeyboardEvent) => {
     const code = InputController.keyCode(event);
     const repeat = this.keys.has(code);
     this.keys.add(code);
-    if (code === 'Space') {
-      // Rising edge only: holding Space must not re-trigger every frame.
-      if (!repeat && !event.repeat) this.jumpPressed = true;
-      this.jumpDown = true;
-      event.preventDefault(); // stop Space scrolling the page
-    }
-    if (code === 'ShiftLeft' || code === 'ShiftRight') this.dashDown = true;
-    // J punches (E/F/Q/R are camera keys — don't fight them).
-    if (code === 'KeyJ') {
-      if (!repeat && !event.repeat) this.punchPressed = true;
-      this.punchDown = true;
-    }
+    const id = ACTION_BY_CODE.get(code);
+    if (!id) return;
+    // Rising edge only: holding a key must not re-trigger every frame.
+    this.press(id, !repeat && !event.repeat);
+    if (code === 'Space') event.preventDefault(); // stop Space scrolling the page
   };
 
   private readonly onKeyUp = (event: KeyboardEvent) => {
     const code = InputController.keyCode(event);
     this.keys.delete(code);
-    if (code === 'Space') this.jumpDown = false;
-    if (code === 'ShiftLeft' || code === 'ShiftRight') this.dashDown = false;
-    if (code === 'KeyJ') this.punchDown = false;
-  };
-
-  private readonly onDashDown = (event: PointerEvent) => {
-    event.preventDefault();
-    this.dashDown = true;
-  };
-
-  private readonly onDashUp = (event: PointerEvent) => {
-    event.preventDefault();
-    this.dashDown = false;
-  };
-
-  private readonly onJumpDown = (event: PointerEvent) => {
-    event.preventDefault();
-    if (!this.jumpDown) this.jumpPressed = true;
-    this.jumpDown = true;
-  };
-
-  private readonly onJumpUp = (event: PointerEvent) => {
-    event.preventDefault();
-    this.jumpDown = false;
-  };
-
-  private readonly onPunchDown = (event: PointerEvent) => {
-    event.preventDefault();
-    if (!this.punchDown) this.punchPressed = true;
-    this.punchDown = true;
-  };
-
-  private readonly onPunchUp = (event: PointerEvent) => {
-    event.preventDefault();
-    this.punchDown = false;
+    const id = ACTION_BY_CODE.get(code);
+    if (id) this.release(id);
   };
 
   private readonly onLookDragDown = (event: PointerEvent) => {
@@ -198,25 +176,100 @@ export class InputController {
   constructor(private readonly elements: InputElements) {
     this.moveStick = new VirtualStick(elements.moveStick, elements.moveKnob);
     this.lookStick = new VirtualStick(elements.lookStick, elements.lookKnob);
+    this.buildButtons(elements.actionCluster);
 
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
-    elements.dashButton.addEventListener('pointerdown', this.onDashDown);
-    elements.dashButton.addEventListener('pointerup', this.onDashUp);
-    elements.dashButton.addEventListener('pointercancel', this.onDashUp);
-    elements.dashButton.addEventListener('pointerleave', this.onDashUp);
-    elements.jumpButton?.addEventListener('pointerdown', this.onJumpDown);
-    elements.jumpButton?.addEventListener('pointerup', this.onJumpUp);
-    elements.jumpButton?.addEventListener('pointercancel', this.onJumpUp);
-    elements.jumpButton?.addEventListener('pointerleave', this.onJumpUp);
-    elements.punchButton?.addEventListener('pointerdown', this.onPunchDown);
-    elements.punchButton?.addEventListener('pointerup', this.onPunchUp);
-    elements.punchButton?.addEventListener('pointercancel', this.onPunchUp);
-    elements.punchButton?.addEventListener('pointerleave', this.onPunchUp);
     elements.lookSurface?.addEventListener('pointerdown', this.onLookDragDown);
     elements.lookSurface?.addEventListener('pointermove', this.onLookDragMove);
     elements.lookSurface?.addEventListener('pointerup', this.onLookDragUp);
     elements.lookSurface?.addEventListener('pointercancel', this.onLookDragUp);
+  }
+
+  /** Rising edge (`edge`) plus hold. Idempotent for a key already held down. */
+  private press(id: ActionId, edge: boolean): void {
+    const state = this.actions.get(id);
+    if (!state) return;
+    if (edge && !state.down) {
+      state.pressed = true;
+      state.presses += 1;
+    }
+    state.down = true;
+    state.button?.classList.add('is-pressed');
+  }
+
+  private release(id: ActionId): void {
+    const state = this.actions.get(id);
+    if (!state) return;
+    state.down = false;
+    state.button?.classList.remove('is-pressed');
+  }
+
+  /**
+   * Build the gamepad cluster from the binding table: a trigger row above a
+   * face-button diamond, each circle carrying its icon, its name and its keycap.
+   * The legend cannot drift from the binding because both are the same row.
+   */
+  private buildButtons(container: HTMLElement): void {
+    container.replaceChildren();
+    const triggers = document.createElement('div');
+    triggers.className = 'trigger-row';
+    const diamond = document.createElement('div');
+    diamond.className = 'face-diamond';
+    container.append(triggers, diamond);
+
+    for (const spec of ACTIONS) {
+      const button = this.createButton(spec);
+      (spec.slot === 'trigger' ? triggers : diamond).append(button);
+      const state = this.actions.get(spec.id);
+      if (state) state.button = button;
+    }
+  }
+
+  private createButton(spec: ActionSpec): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = `action-${spec.id}`;
+    button.className = `action-btn action-btn--${spec.id} slot-${spec.slot}`;
+    button.dataset.action = spec.id;
+    button.title = `${spec.description} (${spec.keyLabel})`;
+    button.setAttribute('aria-label', `${spec.label}. ${spec.description}. Key ${spec.keyLabel}`);
+
+    const icon = document.createElement('span');
+    icon.className = 'action-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = spec.icon;
+
+    const label = document.createElement('span');
+    label.className = 'action-label';
+    label.textContent = spec.label;
+
+    const key = document.createElement('kbd');
+    key.className = 'action-key';
+    key.textContent = spec.keyLabel;
+
+    button.append(icon, label, key);
+
+    const down = (event: PointerEvent) => {
+      event.preventDefault();
+      this.press(spec.id, true);
+    };
+    const up = (event: PointerEvent) => {
+      event.preventDefault();
+      this.release(spec.id);
+    };
+    button.addEventListener('pointerdown', down);
+    button.addEventListener('pointerup', up);
+    button.addEventListener('pointercancel', up);
+    button.addEventListener('pointerleave', up);
+    this.buttonTeardown.push(() => {
+      button.removeEventListener('pointerdown', down);
+      button.removeEventListener('pointerup', up);
+      button.removeEventListener('pointercancel', up);
+      button.removeEventListener('pointerleave', up);
+    });
+
+    return button;
   }
 
   /** Movement intent in screen axes (+y = away from the camera is -y). */
@@ -255,26 +308,52 @@ export class InputController {
     return target;
   }
 
+  /** Is this verb currently held (key or button)? */
+  isHeld(id: ActionId): boolean {
+    return this.actions.get(id)?.down ?? false;
+  }
+
+  /** True once per press; reading it CLEARS the latch. One consumer per action. */
+  consumePressed(id: ActionId): boolean {
+    const state = this.actions.get(id);
+    if (!state?.pressed) return false;
+    state.pressed = false;
+    return true;
+  }
+
+  /**
+   * Total presses since load — never cleared, so this is the read for observers
+   * that must not steal the edge from whoever acts on it (the voice watches
+   * every action; `Player` still consumes the jump).
+   */
+  pressCount(id: ActionId): number {
+    return this.actions.get(id)?.presses ?? 0;
+  }
+
+  /**
+   * Tap an action programmatically (test hooks, scripted demos). Press and
+   * release in one call: the edge latch and the press count both advance, and
+   * nothing is left stuck down — a held `run` that never lifts would keep the
+   * player sprinting for the rest of the capture.
+   */
+  simulatePress(id: ActionId): void {
+    this.press(id, true);
+    this.release(id);
+  }
+
+  // --- `PlayerInput` structural adapters (entities/Player.ts) ---
+
   isDashHeld(): boolean {
-    return this.dashDown;
+    return this.isHeld('run');
   }
 
   isJumpHeld(): boolean {
-    return this.jumpDown;
+    return this.isHeld('jump');
   }
 
   /** True once per press; reading it clears the latch (feeds the jump buffer). */
   consumeJumpPressed(): boolean {
-    const pressed = this.jumpPressed;
-    this.jumpPressed = false;
-    return pressed;
-  }
-
-  /** True once per press; reading it clears the latch. */
-  consumePunchPressed(): boolean {
-    const pressed = this.punchPressed;
-    this.punchPressed = false;
-    return pressed;
+    return this.consumePressed('jump');
   }
 
   dispose(): void {
@@ -282,18 +361,9 @@ export class InputController {
     window.removeEventListener('keyup', this.onKeyUp);
     this.moveStick.dispose();
     this.lookStick.dispose();
-    this.elements.dashButton.removeEventListener('pointerdown', this.onDashDown);
-    this.elements.dashButton.removeEventListener('pointerup', this.onDashUp);
-    this.elements.dashButton.removeEventListener('pointercancel', this.onDashUp);
-    this.elements.dashButton.removeEventListener('pointerleave', this.onDashUp);
-    this.elements.jumpButton?.removeEventListener('pointerdown', this.onJumpDown);
-    this.elements.jumpButton?.removeEventListener('pointerup', this.onJumpUp);
-    this.elements.jumpButton?.removeEventListener('pointercancel', this.onJumpUp);
-    this.elements.jumpButton?.removeEventListener('pointerleave', this.onJumpUp);
-    this.elements.punchButton?.removeEventListener('pointerdown', this.onPunchDown);
-    this.elements.punchButton?.removeEventListener('pointerup', this.onPunchUp);
-    this.elements.punchButton?.removeEventListener('pointercancel', this.onPunchUp);
-    this.elements.punchButton?.removeEventListener('pointerleave', this.onPunchUp);
+    for (const teardown of this.buttonTeardown) teardown();
+    this.buttonTeardown.length = 0;
+    this.elements.actionCluster.replaceChildren();
     this.elements.lookSurface?.removeEventListener('pointerdown', this.onLookDragDown);
     this.elements.lookSurface?.removeEventListener('pointermove', this.onLookDragMove);
     this.elements.lookSurface?.removeEventListener('pointerup', this.onLookDragUp);

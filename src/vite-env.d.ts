@@ -63,6 +63,22 @@ interface ThreeGameDiagnostics {
   };
   /** Punch/mallet combat counters. `hits` counts props connected with, not swings. */
   combat?: { swings: number; hits: number; mallet: boolean };
+  /**
+   * Character voice + gesture counters (systems/VoiceBank.ts). `source` is
+   * `'samples'` when a real syllable bank decoded and `'synth'` when Bubu is
+   * babbling procedurally — the latter is normal on a clean clone, because the
+   * voice files are gitignored (src/assets/voice/README.md). `lines` counts
+   * utterances actually played, so it stays 0 until the audio context unlocks.
+   */
+  audio?: {
+    source: 'samples' | 'synth';
+    samples: number;
+    lines: number;
+    /** Wave/talk overlays the rig actually accepted (refusals are not counted). */
+    gestures: number;
+    /** Whether the original main-theme loop (systems/MusicSystem.ts) is playing. */
+    musicPlaying: boolean;
+  };
 }
 
 interface ThreeGameTestHooks {
@@ -90,6 +106,20 @@ interface ThreeGameTestHooks {
   setCameraOffset(x: number, y: number, z: number): void;
   /** Throw a punch exactly as the J key would (rig cooldown still applies). */
   punch(): void;
+  /**
+   * Tap any bound action (`run`/`jump`/`punch`/`wave`/`talk`) through the real
+   * input path — latch, then voice, then rig — so a probe cannot keep passing
+   * after the binding breaks. THROWS on an unbound id; effects land next frame.
+   */
+  action(id: import('./core/actions').ActionId): void;
+  /** The live binding table: assert printed keycaps against this, not markup. */
+  bindings(): {
+    id: import('./core/actions').ActionId;
+    label: string;
+    keyLabel: string;
+    codes: string[];
+    slot: import('./core/actions').ActionSlot;
+  }[];
   /** Skip the meadow walk: put the mallet straight into the player's hand. */
   giveMallet(): void;
   /**

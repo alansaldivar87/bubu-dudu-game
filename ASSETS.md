@@ -73,6 +73,30 @@ colours in the same style as the farm structures above. No model files, textures
 reference images were sourced or copied — the palette is original pastel work chosen
 to sit beside the Kenney kits.
 
+## Character voices (local-only, deliberately unversioned)
+
+`src/assets/voice/<character>/*.{mp3,ogg,wav,m4a}` is the babble bank
+[VoiceBank](src/systems/VoiceBank.ts) plays from. **No file in it is committed** —
+`.gitignore` blocks the whole tree, so this ledger has no row to certify and a clean
+clone ships zero voice bytes. `import.meta.glob` resolves the folder at build time, so
+an empty folder is an empty record and issues no request at all; the bank falls back to
+procedural synthesis and the game still builds, runs and passes the gates.
+
+| Asset | Path | Source | License | Added |
+|---|---|---|---|---|
+| `atata-1.mp3` — one Bubu babble syllable (34.96 kB) | `src/assets/voice/bubu/` (**gitignored, local machine only**) | Supplied by Alan from `~/Desktop`, origin unstated | **UNVERIFIED — presumed copyrighted** | 2026-08-13 |
+
+That row is a warning, not a clearance. GAME_DESIGN §11 rules the popular Bubu & Dudu
+audio clips out: they are copyrighted recordings tied to the same IP as the characters,
+and committing one would compound the exposure that already forces this repo private.
+The file is used locally so the feature can be built and heard, and it stops at the
+`.gitignore` line.
+
+Before any voice sample may be committed it needs a real row here — source URL, licence,
+date — and it must be either CC0/licensed or an original recording. Swapping one in is a
+file drop into the same folder; no code changes. See
+[src/assets/voice/README.md](src/assets/voice/README.md).
+
 ## Character rigs (procedural, no imported assets)
 
 The Bubu/Dudu chibi rigs in `src/characters/` are 100% procedural Three.js
