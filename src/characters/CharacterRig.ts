@@ -94,8 +94,16 @@ const OUTLINE = '#332621';
 const FACE = '#332621';
 const MOUTH_FILL = '#ee6b8e';
 
-/** Outline stroke ≈ 0.02 × head width, uniform (from the line-quality lens). */
-const LINE = 0.02;
+/**
+ * Outline stroke, world units, added to every hull radius.
+ *
+ * Kept in lockstep with `DEFAULT_OUTLINE_WIDTH_PX` in
+ * [OutlineMaterial.ts](../world/outline/OutlineMaterial.ts) — that file carries
+ * the conversion and the reasoning. 0.04 is 1.6 CSS px at the hero camera's
+ * ~19-unit follow distance; the old 0.02 was 0.8 px, which is sub-pixel on a
+ * 720p frame and left the whole game reading as flat-shaded.
+ */
+const LINE = 0.04;
 const HEAD_LUMPS = 5;
 const HEAD_LUMP_AMPLITUDE = 0.03;
 const BODY_LUMPS = 4;

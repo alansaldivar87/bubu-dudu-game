@@ -20,7 +20,7 @@
  * The whole population therefore costs:
  *
  *   1. LOD0 body    (MeshToonMaterial, 3-step ramp, unlit face decals)
- *   2. LOD0 outline (BackSide inverted hull, same geometry, Espresso) — desktop only
+ *   2. LOD0 outline (BackSide inverted hull, same geometry, Espresso) — both tiers
  *   3. LOD1 body    (eyes + muzzle + hat, no blush/mouth/tail/panels)
  *   4. LOD1 outline — desktop only
  *   5. LOD2 body    (silhouette only, no face, no outline)
@@ -59,6 +59,7 @@ import {
 import type { RoadNetwork } from '../world/RoadNetwork';
 import { CITY, heightAt, pedestrianSafeAt } from '../world/worldMap';
 import { createSeededRandom } from '../utils/random';
+import { DEFAULT_OUTLINE_WIDTH_PX } from '../world/outline/OutlineMaterial';
 
 // ---------------------------------------------------------------------------
 // Local structural types
@@ -168,10 +169,19 @@ const NPC_STREAM_OFFSET = 13513;
 // ---------------------------------------------------------------------------
 
 /**
- * `CharacterRig`'s `LINE`, verbatim: the espresso stroke is ~0.02 x head width and
- * lives in world units, so a townsperson standing beside Bubu is inked identically.
+ * `CharacterRig`'s `LINE`, verbatim: the espresso stroke lives in world units, so
+ * a townsperson standing beside Bubu is inked identically. Change the two
+ * together — `OutlineMaterial.DEFAULT_OUTLINE_WIDTH_PX` carries the conversion.
  */
-const HERO_LINE = 0.02;
+const HERO_LINE = 0.04;
+
+/**
+ * Ceiling on the world-space stroke, so a townsperson at the far end of the
+ * street never grows a hull thicker than they are. 2.5x `HERO_LINE`: with the
+ * screen-space term that is reached at ~48 units, past which the line tapers off
+ * in pixels instead of holding — deliberate, since the far tier is a silhouette.
+ */
+const NPC_LINE_CEILING = 0.1;
 
 /** Head width : height. Bubu is 1.20, Dudu 1.25 — townsfolk stay just under. */
 const HEAD_ASPECT = 1.18;
@@ -784,6 +794,7 @@ uniform float uLinearize;
 uniform float uOutlineWidthPx;
 uniform float uPixelScale;
 uniform float uHeroLine;
+uniform float uLineCeiling;
 
 varying vec3 vNpcColor;
 varying float vNpcUnlit;
@@ -962,7 +973,7 @@ vec4 mvPosition = vec4( transformed, 1.0 );
 mvPosition = modelViewMatrix * mvPosition;
 vec3 npcViewNormal = normalize( normalMatrix * npcNormal_ );
 float npcDepth = max( -mvPosition.z, 0.05 );
-mvPosition.xyz += npcViewNormal * clamp( uOutlineWidthPx * uPixelScale * npcDepth, uHeroLine, 0.05 );
+mvPosition.xyz += npcViewNormal * clamp( uOutlineWidthPx * uPixelScale * npcDepth, uHeroLine, uLineCeiling );
 gl_Position = projectionMatrix * mvPosition;
 `;
 
@@ -979,6 +990,7 @@ interface NpcUniforms {
   uOutlineWidthPx: { value: number };
   uPixelScale: { value: number };
   uHeroLine: { value: number };
+  uLineCeiling: { value: number };
 }
 
 function createUniforms(outline: boolean): NpcUniforms {
@@ -987,11 +999,12 @@ function createUniforms(outline: boolean): NpcUniforms {
     uTorsoPivot: { value: new THREE.Vector3(...P.torsoPivot) },
     uOutline: { value: outline ? 1 : 0 },
     uLinearize: { value: THREE.ColorManagement.enabled ? 1 : 0 },
-    // The far-field weight, matching the world line (OutlineMaterial.ts's
-    // DEFAULT_OUTLINE_WIDTH_PX); `uHeroLine` governs everything closer.
-    uOutlineWidthPx: { value: 0.8 },
+    // The far-field weight, imported rather than copied so the townsfolk can
+    // never drift off the world line; `uHeroLine` governs everything closer.
+    uOutlineWidthPx: { value: DEFAULT_OUTLINE_WIDTH_PX },
     uPixelScale: { value: pixelScaleFor(52, 720) },
     uHeroLine: { value: HERO_LINE },
+    uLineCeiling: { value: NPC_LINE_CEILING },
   };
 }
 
@@ -1194,7 +1207,12 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
   group.updateMatrix();
 
   const ramp = createToonRamp();
-  const lod0 = createBatch(buildChibi(0), lod0Capacity, ramp, !mobile, 'npc-lod0');
+  // LOD0 is inked on BOTH tiers: it is at most 4 agents on mobile, and they are
+  // the ones standing next to the player, where an un-inked townsfolk next to an
+  // inked Bubu is the one place the cartoon line visibly breaks. LOD1 stays
+  // desktop-only — it is 10 more instances for a line that is already a
+  // mid-ground detail, and the mobile triangle row is the tight one.
+  const lod0 = createBatch(buildChibi(0), lod0Capacity, ramp, true, 'npc-lod0');
   const lod1 = createBatch(buildChibi(1), lod1Capacity, ramp, !mobile, 'npc-lod1');
   const lod2 = createBatch(buildChibi(2), lod2Capacity, ramp, false, 'npc-lod2');
   for (const batch of [lod0, lod1, lod2]) {

@@ -80,11 +80,35 @@ type OutlineSource = {
   distance: number;
 };
 
+/**
+ * `range` is the knob that decides how much of the frame carries ink, and it is
+ * the one that was wrong.
+ *
+ * ART_BIBLE 4.4 quoted 40 units, and at 40 the measured pass drew **6 hulls out
+ * of 63 sources** while sitting at 56k of its own 140k triangle allowance and 6
+ * of its 12 draw calls — neither budget was binding, the range was. Everything
+ * past the player's own front garden rendered with no line at all, which is the
+ * exact symptom Alan reported ("all objects, trees, landscape and NPCs should be
+ * outlined too"): the hero had ink and the town did not.
+ *
+ * So `range` now sits past the visible mid-ground and the *budgets* do the
+ * capping instead, nearest-first — which is what they were written for. Measured
+ * on the spawn view, desktop: 6 -> 24 hulls, 104 -> 123 draw calls of 300, 394k
+ * -> 561k triangles of 750k.
+ */
 const DEFAULTS = {
-  range: 40,
-  maxMeshes: 12,
-  triangleBudget: 140_000,
-  maxSourceRadius: 90,
+  range: 110,
+  maxMeshes: 24,
+  triangleBudget: 260_000,
+  // 90 was the second silent exclusion. The world's prop merges are world-SPANNING
+  // by design — one `road-furniture-0` (r 190) holds every lamp post in town, one
+  // `farmstead-structures` (r 127) every barn — so a radius cap tuned to "never
+  // redraw the terrain as one hull" was throwing away exactly the merges with the
+  // best ink-per-triangle in the scene. The backdrop cases it was defending
+  // against (`terrain`, `city-skyline`, `sky`, the road surfaces) are all caught
+  // by EXCLUDED_NAME, which is the right tool for them; this stays only as a
+  // backstop against an untagged, unnamed monster.
+  maxSourceRadius: 200,
   minTriangles: 8,
   bakeMillisPerFrame: 3,
 };
