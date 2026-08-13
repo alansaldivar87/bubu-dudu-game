@@ -142,7 +142,8 @@ body {
 }
 
 #dash-button,
-#jump-button {
+#jump-button,
+#punch-button {
   width: clamp(74px, 18vw, 96px);
   aspect-ratio: 1;
   border: 1px solid rgba(246, 241, 223, 0.3);
@@ -161,6 +162,11 @@ body {
    warm key colour and sits inboard of Run, under the thumb. */
 #jump-button {
   background: #f5ba49;
+}
+
+/* Punch sits outboard of Jump: a cartoon-pink action key (J on keyboard). */
+#punch-button {
+  background: #ef8ba7;
 }
 
 @media (pointer: coarse), (max-width: 760px) {

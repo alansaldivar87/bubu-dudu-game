@@ -47,6 +47,12 @@ export interface CharacterMotorConfig {
   depenetrationIterations: number;
   canJump: boolean;
   canStepUp: boolean;
+  /**
+   * Extra jumps allowed while airborne (0 = none). An air jump fires the instant the
+   * press arrives — it never waits in the jump buffer — because a double jump is a
+   * reflex move and 0.14 s of lag reads as a miss.
+   */
+  airJumps: number;
 }
 
 /** §4.2: 120 Hz accumulator, max 5 substeps per frame. */
@@ -58,10 +64,13 @@ export const PLAYER_MOTOR: Readonly<CharacterMotorConfig> = Object.freeze({
   capsuleRadius: 0.55,
   capsuleHeight: 1.37,
   skin: 0.02,
-  walkSpeed: 4.2,
-  runSpeed: 7.0,
-  groundAccel: 42,
-  groundDecel: 34,
+  // Retuned 2026-08-13 (owner: "they're sluggy"). Was 4.20/7.00 (§4.2's
+  // human-realistic 3.07/5.11 body-heights/s); cartoon pacing wants 3.8/6.6.
+  // Accel keeps the reach-walk-speed-in-0.10s rule: 5.2 / 0.10 = 52.
+  walkSpeed: 5.2,
+  runSpeed: 9.0,
+  groundAccel: 52,
+  groundDecel: 42,
   airAccel: 14,
   airControl: 0.55,
   jumpHeight: 2.24,
@@ -79,6 +88,9 @@ export const PLAYER_MOTOR: Readonly<CharacterMotorConfig> = Object.freeze({
   depenetrationIterations: 4,
   canJump: true,
   canStepUp: true,
+  // 2026-08-13 (owner: "double jump with backflip"): one mid-air jump. The rig's
+  // backflip is keyed off the motor's airJumpCount, so physics stays visual-free.
+  airJumps: 1,
 });
 
 /** §1.5 Dudu: head hull 1.204 / 2 = 0.602 -> 0.61. Height = measured 1.4910 -> 1.49. */
@@ -87,8 +99,8 @@ export const COMPANION_MOTOR: Readonly<CharacterMotorConfig> = Object.freeze({
   capsuleRadius: 0.61,
   capsuleHeight: 1.49,
   // Dudu has to be able to catch up when Bubu sprints, or the pair breaks apart.
-  walkSpeed: 4.4,
-  runSpeed: 7.6,
+  walkSpeed: 5.5,
+  runSpeed: 9.6,
 });
 
 /** §4.2: "NPC motor: same, minus jump and step-up; radius per §1.5". */
@@ -99,6 +111,7 @@ export const NPC_MOTOR: Readonly<CharacterMotorConfig> = Object.freeze({
   runSpeed: 2.6,
   canJump: false,
   canStepUp: false,
+  airJumps: 0,
 });
 
 export interface MotorIntent {
@@ -117,6 +130,8 @@ export interface MotorDiagnostics {
   depenetrations: number;
   airborneTime: number;
   surface: GroundInfo['surface'];
+  /** Monotonic count of mid-air jumps — pollers diff it to trigger flip animations. */
+  airJumpCount: number;
 }
 
 export interface KinematicController {
@@ -129,6 +144,11 @@ export interface KinematicController {
   /** Derived from jumpHeight / jumpApexTime; exposed so HUD and tests can assert them. */
   readonly risingGravity: number;
   readonly launchVelocity: number;
+  /**
+   * Monotonic total of mid-air jumps. Never reset (not even by teleport), so a renderer
+   * can detect "an air jump happened since I last looked" with one integer compare.
+   */
+  readonly airJumpCount: number;
   /** Fixed 1/120 s. Accumulation and the <= 5 substep cap live in the caller. */
   step(fixedDt: number, intent: MotorIntent): void;
   /** Render pose: lerp(prev, cur, alpha). Never read `position` directly for rendering. */
@@ -181,6 +201,8 @@ class CapsuleController implements KinematicController {
   private coyote = 0;
   private buffered = 0;
   private jumping = false;
+  private airJumpsUsed = 0;
+  airJumpCount = 0;
   private airborneTime = 0;
   private stepUps = 0;
   private depenetrations = 0;
@@ -205,6 +227,7 @@ class CapsuleController implements KinematicController {
     this.jumping = false;
     this.coyote = 0;
     this.buffered = 0;
+    this.airJumpsUsed = 0;
     this.airborneTime = 0;
     this.probeGround(true);
   }
@@ -227,6 +250,7 @@ class CapsuleController implements KinematicController {
       depenetrations: this.depenetrations,
       airborneTime: this.airborneTime,
       surface: this.ground.surface,
+      airJumpCount: this.airJumpCount,
     };
   }
 
@@ -281,6 +305,21 @@ class CapsuleController implements KinematicController {
       this.buffered = 0;
       this.coyote = 0;
       this.ground.grounded = false;
+    } else if (
+      // Air jump: a FRESH press (jumpPressed is true for exactly one substep) while
+      // properly airborne — past coyote, so walking off a kerb still spends the ground
+      // jump first. Fires immediately rather than via the buffer (see `airJumps` doc).
+      cfg.canJump &&
+      intent.jumpPressed &&
+      !wasGrounded &&
+      this.coyote <= 0 &&
+      this.airJumpsUsed < cfg.airJumps
+    ) {
+      this.velocity.y = this.launchVelocity;
+      this.jumping = true;
+      this.airJumpsUsed += 1;
+      this.airJumpCount += 1;
+      this.buffered = 0;
     }
 
     // --- gravity ------------------------------------------------------------
@@ -307,6 +346,7 @@ class CapsuleController implements KinematicController {
     if (this.ground.grounded) {
       this.airborneTime = 0;
       this.jumping = false;
+      this.airJumpsUsed = 0;
       if (this.position.y - beforeY > 0.02 && Math.abs(this.velocity.y) < 1e-3) {
         this.stepUps += 1;
       }

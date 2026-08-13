@@ -52,6 +52,8 @@ interface ThreeGameDiagnostics {
     verticalVelocity: number;
     stepUps: number;
     surface: string;
+    /** Monotonic total of mid-air (double) jumps performed by the player. */
+    airJumps: number;
     colliders: number;
     triggers: number;
     queries: number;
@@ -59,6 +61,8 @@ interface ThreeGameDiagnostics {
     baked: boolean;
     companionGrounded: boolean;
   };
+  /** Punch/mallet combat counters. `hits` counts props connected with, not swings. */
+  combat?: { swings: number; hits: number; mallet: boolean };
 }
 
 interface ThreeGameTestHooks {
@@ -84,6 +88,15 @@ interface ThreeGameTestHooks {
   hideDebugUi(hidden: boolean): void;
   /** Reposition the follow camera (portrait/inspection captures). */
   setCameraOffset(x: number, y: number, z: number): void;
+  /** Throw a punch exactly as the J key would (rig cooldown still applies). */
+  punch(): void;
+  /** Skip the meadow walk: put the mallet straight into the player's hand. */
+  giveMallet(): void;
+  /**
+   * Nearest live unbroken hittable prop to the player, or null before the world
+   * is populated. Live slots are scattered — probes navigate via this, not guesses.
+   */
+  nearestHittable(kind: 'tree' | 'breakable'): { x: number; z: number } | null;
 }
 
 interface Window {

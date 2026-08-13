@@ -30,6 +30,8 @@ const RUN_RADIUS = 3.4;
 const HOP_THRESHOLD = 0.55;
 /** §1.4: the rig's lowest point sits 0.05 below its origin. */
 const FOOT_LIFT = 0.05;
+/** Max run-stoop lean (rad) at full sprint — mirrors Player's cartoon charge. */
+const MAX_LEAN = 0.32;
 
 /**
  * Second character of the duo, now riding the same kinematic motor as the player
@@ -70,11 +72,18 @@ export class Companion {
 
   private squash = 0;
   private squashVelocity = 0;
+  /** Mid-height pitch pivot for the run-stoop; see the matching note in Player. */
+  private readonly tiltPivot = new THREE.Group();
+  private readonly pivotHeight: number;
+  private lean = 0;
 
   constructor(rig: CharacterRig = createCompanionRig()) {
     this.rig = rig;
-    this.rig.group.position.y = FOOT_LIFT;
-    this.group.add(this.rig.group);
+    this.pivotHeight = this.controller.config.capsuleHeight / 2;
+    this.tiltPivot.position.y = this.pivotHeight;
+    this.rig.group.position.y = FOOT_LIFT - this.pivotHeight;
+    this.tiltPivot.add(this.rig.group);
+    this.group.add(this.tiltPivot);
     this.fallbackWorld.bake();
   }
 
@@ -104,6 +113,8 @@ export class Companion {
     this.stepper.reset();
     this.squash = 0;
     this.squashVelocity = 0;
+    this.lean = 0;
+    this.tiltPivot.rotation.x = 0;
     this.writePose(1);
   }
 
@@ -176,6 +187,7 @@ export class Companion {
     this.writePose(alpha);
     this.faceHeading();
     this.animateSquash(delta);
+    this.animateLean(delta);
     this.rig.animate(delta, elapsed, Math.hypot(this.velocity.x, this.velocity.z));
   }
 
@@ -221,8 +233,11 @@ export class Companion {
     const motor = this.controller.config;
     const inBand = maxSpeed > 0 && maxSpeed <= COMPANION_MOTOR.runSpeed;
     motor.walkSpeed = inBand ? maxSpeed : COMPANION_MOTOR.walkSpeed;
+    // 1.85 > the player's 1.731 dash multiplier, so at the shared tuning speed
+    // the follower's run (min(5.2 × 1.85, 9.6) = 9.6) beats the leader's 9.0 and
+    // the pair can always re-close a sprint gap.
     motor.runSpeed = inBand
-      ? Math.min(maxSpeed * 1.6, COMPANION_MOTOR.runSpeed)
+      ? Math.min(maxSpeed * 1.85, COMPANION_MOTOR.runSpeed)
       : COMPANION_MOTOR.runSpeed;
   }
 
@@ -263,7 +278,18 @@ export class Companion {
     const wide = 1 + this.squash * 0.2;
     const tall = 1 - this.squash * 0.28;
     this.rig.group.scale.set(wide, tall, wide);
-    this.rig.group.position.y = FOOT_LIFT * tall;
+    // The rig lives inside the mid-height tilt pivot, hence the constant re-offset.
+    this.rig.group.position.y = FOOT_LIFT * tall - this.pivotHeight;
+  }
+
+  /** Cartoon run-stoop: lean grows with ground speed, eased both ways. */
+  private animateLean(delta: number): void {
+    const speed = Math.hypot(this.velocity.x, this.velocity.z);
+    const targetLean = this.controller.ground.grounded
+      ? -MAX_LEAN * Math.min(1, speed / this.controller.config.runSpeed)
+      : 0;
+    this.lean += (targetLean - this.lean) * Math.min(1, delta * 9);
+    this.tiltPivot.rotation.x = this.lean;
   }
 
   private faceHeading(): void {

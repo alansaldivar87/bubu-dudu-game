@@ -92,8 +92,15 @@ export interface GroundInfo {
   normalX: number;
   normalZ: number;
   height: number;
-  surface: 'terrain' | 'floor' | 'road';
+  surface: 'terrain' | 'floor' | 'road' | 'sidewalk';
 }
+
+/**
+ * Names what the ground sampler's height IS at (x, z) — 'road'/'sidewalk' when a
+ * paved surface tops the terrain there, 'terrain' otherwise. Classification only;
+ * the height always comes from the sampler so the two can never disagree.
+ */
+export type SurfaceClassifier = (x: number, z: number) => 'terrain' | 'road' | 'sidewalk';
 
 /** Reusable, allocation-free window onto one baked collider. */
 export interface ColliderView {
@@ -217,7 +224,10 @@ class BakedColliderWorld implements ColliderWorld {
   private tick = 0;
   private queries = 0;
 
-  constructor(private readonly ground: GroundSampler) {}
+  constructor(
+    private readonly ground: GroundSampler,
+    private readonly classify?: SurfaceClassifier,
+  ) {}
 
   get diagnostics(): ColliderDiagnostics {
     let live = 0;
@@ -485,7 +495,9 @@ class BakedColliderWorld implements ColliderWorld {
       normalY: inv,
       normalZ: -dhz * inv,
       height: terrain,
-      surface: 'terrain',
+      // The classifier names what the sampler's height already is here (kerb top,
+      // asphalt, bare terrain); colliders below may still override with 'floor'.
+      surface: this.classify ? this.classify(x, z) : 'terrain',
     };
 
     const count = this.query(x - 0.05, z - 0.05, x + 0.05, z + 0.05, this.scratch);
@@ -617,8 +629,11 @@ class BakedColliderWorld implements ColliderWorld {
   }
 }
 
-export function createColliderWorld(ground: GroundSampler): ColliderWorld {
-  return new BakedColliderWorld(ground);
+export function createColliderWorld(
+  ground: GroundSampler,
+  classify?: SurfaceClassifier,
+): ColliderWorld {
+  return new BakedColliderWorld(ground, classify);
 }
 
 /**

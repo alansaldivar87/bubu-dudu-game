@@ -24,12 +24,6 @@ const ARENA: ArenaBounds = {
   halfDepth: WORLD.playableHalf,
 };
 
-/**
- * Where the world drops you: open meadow with the highway arc ~20 units north,
- * so the road reads as a landmark in the distance instead of underfoot.
- */
-const SPAWN = { x: -8, z: 30 };
-
 /** Right-stick orbit speed, radians per second at full deflection. */
 const LOOK_YAW_RATE = 2.4;
 const LOOK_PITCH_RATE = 1.4;
@@ -47,13 +41,39 @@ const ROW_HALF = CITY.streetHalfWidth + CITY.sidewalkWidth;
 const FOOTWAY_CENTRE = (CITY.streetHalfWidth + ROW_HALF) / 2;
 /** Zebra crossings sit just outside the junction box (§2: 1.20 setback, 3.60 deep). */
 const CROSSWALK_CENTRE = ROW_HALF + 1.2 + 3.6 / 2;
+/** §1.6: the clear walkway on a curbed street. Lamps and benches stand kerbside of it. */
+const THROUGH_ZONE = 2.6;
+/**
+ * Centre of the *clear* walkway: kerb face + the furniture strip + half the through
+ * zone (5.40 + 1.00 + 1.30 = 7.70), matching `RoadNetwork.throughZoneOffset` for the
+ * street profile. `FOOTWAY_CENTRE` is the geometric middle of the slab and sits 0.50
+ * kerbside of this, where the furniture lattice puts lamp posts — fine for a camera
+ * vantage, not for a point a character has to stand on.
+ */
+const WALKWAY_CENTRE =
+  CITY.streetHalfWidth + (CITY.sidewalkWidth - THROUGH_ZONE) + THROUGH_ZONE / 2;
+
+/**
+ * Where the world drops you: the east walkway of Boba Boulevard, 18 units south of
+ * the Custard Boulevard crossing — the town centre (docs/STREETS.md), inside
+ * `CityDistrict.DOWNTOWN_RADIUS` 96 so the surrounding plots build as commercial
+ * mid-rise. The chase camera sits +17z behind, so frame one looks north straight up
+ * the boulevard and through the signalised junction.
+ *
+ * On the through zone, not `FOOTWAY_CENTRE`: the furniture lattice stands lamp posts
+ * at 6.00 lateral with a 0.75 collider, and the spawn must not land inside one.
+ */
+const SPAWN = { x: CITY.centerX + WALKWAY_CENTRE, z: CITY.centerZ + 18 };
+
+/** The old spawn: open meadow, highway arc ~20 units north. Kept as a vantage. */
+const MEADOW = { x: -8, z: 30 };
 
 /**
  * Landmarks the test hooks can jump to. Every entry MUST visibly change the frame —
  * a state that does not is a no-op hook and is banned by CLAUDE.md.
  */
 const VANTAGES: Record<string, { x: number; z: number }> = {
-  meadow: SPAWN,
+  meadow: MEADOW,
   city: { x: -118, z: -112 },
   farm: { x: 88, z: 58 },
   prairie: { x: 150, z: 140 },
@@ -69,7 +89,15 @@ const VANTAGES: Record<string, { x: number; z: number }> = {
   'grass-closeup': { x: 20, z: 60 },
   // Kerb, ramp and building wall in one frame (physics builder's demo state).
   'physics-playground': { x: CITY.centerX - 12.8, z: CITY.centerZ },
+  // Just south-east of MALLET_SPOT, so the spinning mallet fills the frame.
+  mallet: { x: -4.5, z: 39.5 },
 };
+
+/**
+ * Where the cartoon mallet waits, spinning: in the meadow a few steps from
+ * pickup 0, so any playtest that walks the first pickup route finds it.
+ */
+const MALLET_SPOT = { x: -6, z: 38 };
 
 /**
  * States that resolve against the live venue registry rather than a fixed point,
@@ -120,11 +148,11 @@ export class Game {
   );
 
   private readonly tuning: DebugTuning = {
-    // §4.2 walk speed. The old 12 was 8.8 body-heights/s against a 1.37 m Bubu,
-    // which is half of why the world read at the wrong scale; 4.20 is 3.07 b-h/s.
-    speed: 4.2,
-    // 4.20 * 1.667 = 7.00, the §4.2 run speed exactly.
-    dashMultiplier: 1.667,
+    // §4.2 walk speed, retuned 2026-08-13 (owner: "they're sluggy"): 5.20 is
+    // 3.8 b-h/s — brisker cartoon pacing, still nowhere near the pre-standard 12.
+    speed: 5.2,
+    // 5.20 * 1.731 = 9.00, the §4.2 run speed exactly (Player clamps to it).
+    dashMultiplier: 1.731,
     acceleration: 14,
     cameraLag: 0.16,
     // Neutral tone mapping needs the brighter key; ACESFilmic's exposure would
@@ -148,6 +176,19 @@ export class Game {
   /** Rising-edge latch so a held dash startles the wildlife once, not every frame. */
   private wasDashing = false;
 
+  // --- Combat (punch + mallet) ---
+  /** The pickup-able cartoon mallet; null after it moves into the player's hand. */
+  private mallet: THREE.Group | null = null;
+  private malletBaseY = 0;
+  private hasMallet = false;
+  private readonly malletGeometries: THREE.BufferGeometry[] = [];
+  private readonly malletMaterials: THREE.Material[] = [];
+  /** Seconds until the current swing's impact frame resolves; 0 = no swing armed. */
+  private punchImpactTimer = 0;
+  private swings = 0;
+  private punchHits = 0;
+  private readonly headingDir = new THREE.Vector3();
+
   constructor(private readonly canvas: HTMLCanvasElement) {
     this.renderer = createRenderer(canvas);
     this.renderer.toneMappingExposure = this.tuning.exposure;
@@ -159,6 +200,7 @@ export class Game {
       lookKnob: this.getElement('#look-knob'),
       dashButton: this.getElement('#dash-button'),
       jumpButton: document.getElementById('jump-button') ?? undefined,
+      punchButton: document.getElementById('punch-button') ?? undefined,
       lookSurface: canvas,
     });
 
@@ -193,6 +235,8 @@ export class Game {
     this.debugTools.dispose();
     this.world.dispose();
     for (const pickup of this.pickups) pickup.dispose();
+    for (const geometry of this.malletGeometries) geometry.dispose();
+    for (const material of this.malletMaterials) material.dispose();
     this.companion.dispose();
     this.player.dispose();
     this.renderer.dispose();
@@ -269,6 +313,15 @@ export class Game {
         this.complete = true;
       }
 
+      // Punch: start the swing on the press edge, land its impact 0.15 s in —
+      // when the arm whips forward — rather than on the windup frame.
+      if (this.input.consumePunchPressed()) this.startPunch();
+      if (this.punchImpactTimer > 0) {
+        this.punchImpactTimer -= delta;
+        if (this.punchImpactTimer <= 0) this.resolvePunchImpact();
+      }
+      this.updateMallet(animElapsed);
+
       this.updateDashStartle();
       this.cameraRig.update(delta, this.player.group.position, this.tuning.cameraLag);
       this.keepCameraAboveGround();
@@ -287,7 +340,9 @@ export class Game {
     this.publishDiagnostics();
   }
 
-  private readonly ground = (x: number, z: number): number => this.world.heightAt(x, z);
+  // Walk height (terrain + kerbs/slabs/decks), so feet land on the pavement the
+  // eye sees, not on the dirt 0.18 below it.
+  private readonly ground = (x: number, z: number): number => this.world.walkHeightAt(x, z);
 
   /**
    * One context object per frame, handed to every system (§7.2). Matrices are
@@ -307,6 +362,112 @@ export class Game {
       paused,
       mobile: this.mobile,
     };
+  }
+
+  /** Start a punch swing (input, touch button, or test hook). */
+  private startPunch(): void {
+    const duration = this.player.punch();
+    if (duration <= 0) return; // still mid-swing — the rig is the cooldown
+    this.swings += 1;
+    this.audio.punch();
+    // Impact lands as the arm whips forward (30–55% of the 0.35 s swing).
+    this.punchImpactTimer = 0.15;
+  }
+
+  /** The swing reaches its forward extent: resolve hits against the live props. */
+  private resolvePunchImpact(): void {
+    this.punchImpactTimer = 0;
+    const position = this.player.group.position;
+    const dir = this.player.heading(this.headingDir);
+    const strength = this.hasMallet ? 2 : 1;
+    const radius = this.hasMallet ? 3.0 : 2.2;
+    const result = this.world.punchAt(position.x, position.z, dir.x, dir.z, radius, strength);
+    this.punchHits += result.hits;
+    if (result.broken > 0) this.audio.pop();
+    else if (result.hits > 0) this.audio.thwack();
+    if (result.hits > 0) {
+      if (!this.reducedMotion) this.cameraRig.impulse(strength === 2 ? 0.09 : 0.05);
+      this.world.scareCritters(position.x, position.y, position.z, 12);
+    }
+  }
+
+  /** Idle spin/bob while the mallet waits in the meadow; pick up on walk-over. */
+  private updateMallet(animElapsed: number): void {
+    if (this.hasMallet || !this.mallet) return;
+    this.mallet.rotation.y = animElapsed * 0.8;
+    this.mallet.position.y = this.malletBaseY + Math.sin(animElapsed * 2.1) * 0.07;
+    if (this.mallet.position.distanceToSquared(this.player.group.position) < 1.44) {
+      this.collectMallet();
+    }
+  }
+
+  /** Move the mallet from the world into the player's hand (2× punch strength). */
+  private collectMallet(): void {
+    if (this.hasMallet || !this.mallet) return;
+    this.hasMallet = true;
+    this.scene.remove(this.mallet);
+    // Re-pose for the hand anchor: gripped by the handle butt, held nearly
+    // upright so the candy-red head pokes above the shoulder — visible from
+    // the follow camera, cartoon-squeaky-hammer style.
+    this.mallet.position.set(0, 0, 0);
+    this.mallet.rotation.set(-0.4, 0, 0.35);
+    this.mallet.scale.setScalar(1.15);
+    this.player.holdItem(this.mallet);
+    this.audio.pickup(9);
+  }
+
+  /**
+   * Procedural cartoon mallet: fat candy-red head with cream caps on a warm
+   * wooden handle. Origin at the handle butt — the grip point — so the same
+   * transform works spinning in the meadow and held in the hand.
+   */
+  private createMallet(): void {
+    const group = new THREE.Group();
+    group.name = 'toy-mallet';
+    const material = (color: number): THREE.MeshToonMaterial => {
+      const m = new THREE.MeshToonMaterial({ color });
+      this.malletMaterials.push(m);
+      return m;
+    };
+    const track = <T extends THREE.BufferGeometry>(g: T): T => {
+      this.malletGeometries.push(g);
+      return g;
+    };
+
+    // Oversized on purpose: the head is nearly a third of a character's height,
+    // squeaky-toy proportions, so it reads from the follow camera.
+    const handle = new THREE.Mesh(
+      track(new THREE.CylinderGeometry(0.05, 0.062, 0.72, 12)),
+      material(0xc08a4e),
+    );
+    handle.position.y = 0.36;
+    handle.castShadow = true;
+    group.add(handle);
+
+    const head = new THREE.Mesh(
+      track(new THREE.CylinderGeometry(0.22, 0.22, 0.52, 20)),
+      material(0xe8544b),
+    );
+    head.position.y = 0.82;
+    head.rotation.z = Math.PI / 2; // axis horizontal, like a croquet mallet
+    head.castShadow = true;
+    group.add(head);
+
+    const capGeometry = track(new THREE.CylinderGeometry(0.225, 0.225, 0.06, 20));
+    for (const side of [-1, 1]) {
+      const cap = new THREE.Mesh(capGeometry, material(0xf6e7c8));
+      cap.position.set(side * 0.26, 0.82, 0);
+      cap.rotation.z = Math.PI / 2;
+      cap.castShadow = true;
+      group.add(cap);
+    }
+
+    this.malletBaseY = this.world.walkHeightAt(MALLET_SPOT.x, MALLET_SPOT.z) + 0.25;
+    group.position.set(MALLET_SPOT.x, this.malletBaseY, MALLET_SPOT.z);
+    // Straight into the scene, not world.group — the outline pass sweeps
+    // world.group and would ink a hull onto a prop that changes parents later.
+    this.scene.add(group);
+    this.mallet = group;
   }
 
   /** Breaking into a run scatters the birds and bolts the ground critters. */
@@ -340,7 +501,7 @@ export class Game {
 
   /** Teleports the pair to a world position and re-seats camera and companion. */
   private moveTo(x: number, z: number): void {
-    this.player.teleport(x, this.world.heightAt(x, z), z);
+    this.player.teleport(x, this.world.walkHeightAt(x, z), z);
     this.player.velocity.set(0, 0, 0);
     this.companion.snapBehind(this.player.group.position, this.ground);
     this.cameraRig.snapTo(this.player.group.position);
@@ -368,6 +529,7 @@ export class Game {
     this.scene.add(this.player.group);
     this.scene.add(this.companion.group);
     this.createPickups();
+    this.createMallet();
   }
 
   private createPickups(): void {
@@ -447,6 +609,12 @@ export class Game {
         this.cameraRig.setOffset(x, y, z);
         this.cameraRig.snapTo(this.player.group.position);
       },
+      punch: () => this.startPunch(),
+      giveMallet: () => this.collectMallet(),
+      nearestHittable: (kind: 'tree' | 'breakable') => {
+        const position = this.player.group.position;
+        return this.world.nearestHittable(position.x, position.z, kind);
+      },
     };
   }
 
@@ -515,12 +683,14 @@ export class Game {
         verticalVelocity: motor.verticalVelocity,
         stepUps: motor.stepUps,
         surface: motor.surface,
+        airJumps: motor.airJumps,
         colliders: colliders.colliders,
         triggers: colliders.triggers,
         queries: colliders.queries,
         baked: colliders.baked,
         companionGrounded: this.companion.grounded,
       },
+      combat: { swings: this.swings, hits: this.punchHits, mallet: this.hasMallet },
     };
   }
 
