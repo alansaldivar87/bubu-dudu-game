@@ -199,8 +199,15 @@ export class World {
         return kind === 'asphalt' ? 'road' : kind === 'sidewalk' ? 'sidewalk' : 'terrain';
       },
     );
+    // Mobile gets the same reach as desktop — ink that stops 20 units out is the
+    // defect, not the saving — and pays for it out of a smaller budget instead:
+    // fewer, cheaper hulls, still nearest-first. Its triangle row is the tight
+    // one (267k of 300k before this pass grew), so the allowance is deliberately
+    // below the desktop figure rather than a scaled copy of it.
     this.outlines = new WorldOutlines(
-      this.mobile ? { camera, enabled: true, range: 22, maxMeshes: 6, triangleBudget: 40000 } : { camera },
+      this.mobile
+        ? { camera, enabled: true, range: 55, maxMeshes: 8, triangleBudget: 36_000 }
+        : { camera },
     );
     this.group.add(this.outlines.group);
 
@@ -478,13 +485,15 @@ export class World {
       mobile: this.mobile,
       pedestrians: () => npcs.agents,
     });
-    // Both systems draw their OWN inverted-hull outlines as part of their instanced
-    // batches (one extra InstancedMesh, not one per agent). Letting the world pass
-    // ink them again would double the hulls and spend the outline draw-call budget
-    // on geometry that is already inked. `markNoOutline` walks ancestors, so one
-    // call covers every mesh in the subtree. The traffic BatchedMesh is skipped for
-    // a different reason: the outline pass only ingests plain meshes, and its own
-    // toon look already reads without ink at toy-car scale.
+    // All three systems draw their OWN inverted-hull outlines as part of their
+    // instanced/batched draws (one extra InstancedMesh or BatchedMesh, not one per
+    // agent). Letting the world pass ink them again would double the hulls and
+    // spend the outline draw-call budget on geometry that is already inked — and
+    // it could not do it anyway: `WorldOutlines.createOutline` builds a plain
+    // `THREE.Mesh` around a source geometry, which an InstancedMesh or a
+    // BatchedMesh (both of which answer `isMesh`) has no single copy of. So they
+    // opt out here and self-ink instead. `markNoOutline` walks ancestors, so one
+    // call covers every mesh in the subtree.
     markNoOutline(this.npcs.group);
     markNoOutline(this.critters.group);
     markNoOutline(this.fleet.group);

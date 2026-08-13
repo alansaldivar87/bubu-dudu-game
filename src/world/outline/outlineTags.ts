@@ -64,14 +64,25 @@ export function markNoOutline<T extends THREE.Object3D>(object: T): T {
 }
 
 /**
- * Names that must never carry ink (ART_BIBLE 4.4). Matched case-insensitively
- * against the mesh name, so `city-suburban-2-3` passes and `road-ribbon-4` does
- * not. `skyline` is here because it is one 200-unit merge of distant blocks:
- * an outline on it is both invisible and the single most expensive hull in the
- * scene.
+ * Names that must never carry ink (ART_BIBLE 4.4): the ground plane and the
+ * ribbons painted onto it. Matched case-insensitively against the mesh name, so
+ * `city-suburban-2-3` passes and `road-asphalt` does not. `skyline` is here
+ * because it is one 200-unit merge of distant blocks: an outline on it is both
+ * invisible and the single most expensive hull in the scene.
+ *
+ * **`road` is deliberately NOT a token here.** It used to be, and it was the
+ * single biggest hole in the pass: `RoadNetwork` names every one of its merges
+ * `road-*`, so the bare token swallowed `road-furniture-0` (22.9k triangles of
+ * lamp posts, benches, hydrants and signs — the props closest to the camera on
+ * every street) and `road-signal-lamps` (8.1k of signal heads) along with the
+ * surfaces it was aimed at. The surfaces are all caught by their own material
+ * tokens instead: `road-asphalt` by `asphalt`, `road-paint` by `paint`,
+ * `road-curb` by `curb`, `road-sidewalk` by `sidewalk`. A new road SURFACE must
+ * therefore be named after its material, and anything standing ON the road gets
+ * ink for free.
  */
 export const EXCLUDED_NAME =
-  /terrain|ground|heightfield|road|street-surface|asphalt|sidewalk|pavement|curb|kerb|gutter|paint|marking|crosswalk|grass|blade|turf|sky|cloud|water|pond|river|fog|shadow|outline|helper|debug|hud|skyline/i;
+  /terrain|ground|heightfield|street-surface|asphalt|sidewalk|pavement|curb|kerb|gutter|paint|marking|crosswalk|grass|blade|turf|sky|cloud|water|pond|river|fog|shadow|outline|helper|debug|hud|skyline/i;
 
 /**
  * Resolves the explicit tag for an object, walking up to the scene root so a

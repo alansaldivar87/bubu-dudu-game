@@ -9,15 +9,28 @@ import { OUTLINE_NORMAL_ATTRIBUTE, OUTLINE_SCALE_ATTRIBUTE } from './outlineNorm
 export const OUTLINE_COLOR = 0x332621;
 
 /**
- * Line weight in CSS pixels. `CharacterRig`'s hull is a fixed 0.02-world-unit
- * offset (`LINE` in CharacterRig.ts), not a screen-space one, so it only reads
- * as one ink with the world at a single reference distance. That reference is
- * the hero camera's own follow distance (`Game.ts` offset `(0, 8.5, 17)` ≈ 19
- * world units): `0.02 / (pixelScaleFor(52, 720) * 19) ≈ 0.8`. ART_BIBLE 4.4's
- * old "1.5-2.5 px" figure was tuned in isolation and drew world geometry and
- * NPCs at roughly 3x Bubu and Dudu's own line weight.
+ * Line weight in CSS pixels.
+ *
+ * This is tied to `CharacterRig`'s hull, which is a fixed world-space offset
+ * (`LINE` in CharacterRig.ts) baked into the geometry rather than a screen-space
+ * one, so the two only read as one ink at a single reference distance. That
+ * reference is the hero camera's own follow distance (`Game.ts` offset
+ * `(0, 8.5, 17)` ≈ 19 world units), which makes the conversion
+ *
+ *     widthPx = LINE / (pixelScaleFor(52, 720) * 19)   ->   0.04 ≈ 1.6 px
+ *
+ * The pair used to sit at `LINE 0.02` / `0.8 px`, matched to each other but
+ * matched at a weight that does not survive a 1280x720 frame: shot at the spawn
+ * view, a 0.8 px espresso line on a mid-ground tree is a sub-pixel darkening and
+ * the render read as flat-shaded, not inked. Doubling both keeps "one ink" and
+ * puts a line on the screen. It is still under ART_BIBLE 4.4's old "1.5-2.5 px",
+ * which was tuned in isolation against no character at all.
+ *
+ * Raising this further is cheap in the world and expensive on the rig: `LINE` is
+ * added to limb RADII, so at ~0.05 the arm hull starts closing the gap between
+ * arm and body. Retune the pair together or not at all.
  */
-export const DEFAULT_OUTLINE_WIDTH_PX = 0.8;
+export const DEFAULT_OUTLINE_WIDTH_PX = 1.6;
 
 export type OutlineMaterialOptions = {
   color?: THREE.ColorRepresentation;
@@ -82,11 +95,29 @@ uniform float uMaxWorldWidth;
 
 const PROJECT_VERTEX = /* glsl */ `
 vec4 mvPosition = vec4( transformed, 1.0 );
-mvPosition = modelViewMatrix * mvPosition;
 
 // aOutlineNormal is welded by position (see outlineNormals.ts), so coincident
 // vertices at a hard crease all move the same way and the hull stays closed.
-vec3 outlineNormalView = normalize( normalMatrix * ${OUTLINE_NORMAL_ATTRIBUTE} );
+vec3 outlineNormalLocal = ${OUTLINE_NORMAL_ATTRIBUTE};
+
+// The batching / instancing branches are the ones three's own <project_vertex>
+// carries, and they are why this material also serves an inverted-hull
+// BatchedMesh (the traffic fleet) and InstancedMesh sources. mat3() of the
+// per-instance matrix is the correct normal transform only under rotation plus
+// UNIFORM scale, which is what both of those systems place; the normalize()
+// below absorbs the scale factor either way.
+#ifdef USE_BATCHING
+  mvPosition = batchingMatrix * mvPosition;
+  outlineNormalLocal = mat3( batchingMatrix ) * outlineNormalLocal;
+#endif
+#ifdef USE_INSTANCING
+  mvPosition = instanceMatrix * mvPosition;
+  outlineNormalLocal = mat3( instanceMatrix ) * outlineNormalLocal;
+#endif
+
+mvPosition = modelViewMatrix * mvPosition;
+
+vec3 outlineNormalView = normalize( normalMatrix * outlineNormalLocal );
 
 // aOutlineScale is 1 / cos(crease), baked per welded position. It converts
 // "offset along the welded normal" into "offset along the face normal", so a box
@@ -132,8 +163,10 @@ export function createOutlineMaterial(options: OutlineMaterialOptions = {}): Out
     shader.vertexShader =
       VERTEX_HEADER + shader.vertexShader.replace('#include <project_vertex>', PROJECT_VERTEX);
   };
-  // Without this every mesh that uses the material would compile its own program.
-  material.customProgramCacheKey = () => 'world-outline-v1';
+  // Without this every mesh that uses the material would compile its own
+  // program. It is additive to three's own key, so the USE_BATCHING variant
+  // still compiles separately from the plain one rather than colliding.
+  material.customProgramCacheKey = () => 'world-outline-v2';
 
   return {
     material,

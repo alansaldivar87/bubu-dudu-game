@@ -12,6 +12,8 @@ import type {
 } from '../world/RoadNetwork';
 import { signalPhase } from '../world/RoadSigns';
 import { buildVehicleCatalog } from '../vehicles/VehicleCatalog';
+import { createOutlineMaterial, pixelScaleFor } from '../world/outline/OutlineMaterial';
+import { bakeOutlineNormals } from '../world/outline/outlineNormals';
 
 /**
  * The vehicle layer: a small pooled fleet of themed toy cars (see
@@ -20,7 +22,8 @@ import { buildVehicleCatalog } from '../vehicles/VehicleCatalog';
  *
  * Rendering: ONE `THREE.BatchedMesh` holds every body and every wheel — ten unique
  * geometries, ~100 instances, one draw call (+1 in the shadow pass). Wheels are
- * separate instances of a per-model wheel geometry so they can spin.
+ * separate instances of a per-model wheel geometry so they can spin. A second,
+ * mirrored BatchedMesh draws the fleet's cartoon ink (`outline` option).
  *
  * Driving law, all read from the public `RoadNetwork` API (this module never
  * touches signal-head placement or NPC crossing logic — it *consumes*
@@ -109,6 +112,9 @@ interface Agent {
   waitCause: WaitCause;
   readonly bodyInstance: number;
   readonly wheelInstances: readonly number[];
+  /** Mirror instances in the ink batch; -1 when the outline pass is off. */
+  readonly outlineBodyInstance: number;
+  readonly outlineWheelInstances: readonly number[];
 }
 
 export interface TrafficSystemOptions {
@@ -121,6 +127,13 @@ export interface TrafficSystemOptions {
   pedestrians?: () => readonly { x: number; z: number }[];
   /** Fleet size override (default 18 desktop / 8 mobile). */
   fleet?: number;
+  /**
+   * Draw the fleet's inverted-hull ink pass. Defaults on — the cars are the only
+   * moving props the player looks straight at, and without it they were the one
+   * thing in frame with no line while Bubu, the NPCs and the props all had one.
+   * Costs exactly one extra draw call and a second copy of the fleet's triangles.
+   */
+  outline?: boolean;
 }
 
 export interface TrafficDiagnostics {
@@ -132,6 +145,8 @@ export interface TrafficDiagnostics {
   yieldingToPedestrians: number;
   drawCalls: number;
   triangles: number;
+  /** Whether the fleet's ink pass is drawing (its cost is in the rows above). */
+  outlined: boolean;
 }
 
 export interface TrafficSystem {
@@ -327,9 +342,47 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
     triangles: (model.body.getIndex()!.count + model.wheel.getIndex()!.count * model.wheelSlots.length) / 3,
   }));
 
+  // --- Ink -------------------------------------------------------------------
+  // `WorldOutlines` cannot reach the fleet: it builds a plain `THREE.Mesh` around
+  // a source geometry, and a BatchedMesh has no single geometry to borrow. So the
+  // fleet carries its own hull, the same way `NpcDirector` and `CritterSystem` do
+  // — a MIRROR BatchedMesh holding the same models with welded outline normals
+  // baked in, drawn BackSide through the shared `OutlineMaterial`. One extra draw
+  // call for the whole fleet; `pose()` writes each matrix to both meshes.
+  //
+  // The hulls are baked onto clones, not onto `model.body` / `model.wheel`: the
+  // paint batch above has already copied those into its own buffers, and adding
+  // the two extra attributes to the originals would widen its vertex layout for
+  // data it never reads.
+  const outlineEnabled = options.outline ?? true;
+  const outlineMaterial = outlineEnabled ? createOutlineMaterial() : null;
+  let outlineBatch: THREE.BatchedMesh | null = null;
+  let outlineIds: readonly { body: number; wheel: number }[] = [];
+  if (outlineMaterial) {
+    outlineBatch = new THREE.BatchedMesh(
+      maxInstances,
+      vertexBudget,
+      indexBudget,
+      outlineMaterial.material,
+    );
+    outlineBatch.name = 'traffic-fleet-outline';
+    // A hull is pure silhouette: casting would fatten every car's shadow by the
+    // line width, and it is unlit flat ink so there is nothing to receive.
+    outlineBatch.castShadow = false;
+    outlineBatch.receiveShadow = false;
+    outlineIds = catalog.map((model) => {
+      const body = model.body.clone();
+      const wheel = model.wheel.clone();
+      bakeOutlineNormals(body);
+      bakeOutlineNormals(wheel);
+      return { body: outlineBatch!.addGeometry(body), wheel: outlineBatch!.addGeometry(wheel) };
+    });
+  }
+
   const group = new THREE.Group();
   group.name = 'traffic';
   group.add(batched);
+  if (outlineBatch) group.add(outlineBatch);
   options.scene.add(group);
 
   // -------------------------------------------------------------------------
@@ -380,6 +433,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       if (!clash) break;
     }
     const ids = geometryIds[modelIndex];
+    const inkIds = outlineBatch ? outlineIds[modelIndex] : null;
     const agent: Agent = {
       model: modelIndex,
       lane: lane.index,
@@ -394,6 +448,10 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       waitCause: 'none',
       bodyInstance: batched.addInstance(ids.body),
       wheelInstances: model.wheelSlots.map(() => batched.addInstance(ids.wheel)),
+      outlineBodyInstance: inkIds ? outlineBatch!.addInstance(inkIds.body) : -1,
+      outlineWheelInstances: inkIds
+        ? model.wheelSlots.map(() => outlineBatch!.addInstance(inkIds.wheel))
+        : [],
     };
     agent.nextLane = pickNextLane(agent, agent.lane);
     agents.push(agent);
@@ -658,6 +716,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       position.set(sampled.x, y, sampled.z);
       matrix.compose(position, quaternion, scale);
       batched.setMatrixAt(agent.bodyInstance, matrix);
+      if (outlineBatch) outlineBatch.setMatrixAt(agent.outlineBodyInstance, matrix);
 
       // Forward is -Z, so rolling forward is a NEGATIVE rotation about local X.
       wheelSpin.makeRotationX(-agent.wheelAngle);
@@ -665,6 +724,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         wheelLocal.makeTranslation(slot.x, slot.y - bob, slot.z);
         wheelMatrix.copy(matrix).multiply(wheelLocal).multiply(wheelSpin);
         batched.setMatrixAt(agent.wheelInstances[i], wheelMatrix);
+        if (outlineBatch) outlineBatch.setMatrixAt(agent.outlineWheelInstances[i], wheelMatrix);
       });
     }
   }
@@ -687,6 +747,18 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       const delta = ctx.paused ? 0 : ctx.delta;
       if (delta > 0 && !reducedMotion) simulate(Math.min(delta, 0.1), ctx.elapsed);
       pose(reducedMotion);
+      // The ink width is screen-space, so it depends on the live fov and the CSS
+      // viewport height — refreshed here rather than frozen at construction so a
+      // resize or an fov change keeps the fleet on the same line weight as the
+      // world (`WorldOutlines.update` does the identical thing for its hulls).
+      if (outlineMaterial) {
+        const camera = ctx.camera as THREE.PerspectiveCamera;
+        if (typeof camera.fov === 'number') {
+          outlineMaterial.setPixelScale(
+            pixelScaleFor(camera.fov, typeof window === 'undefined' ? 720 : window.innerHeight),
+          );
+        }
+      }
     },
 
     diagnostics(): TrafficDiagnostics {
@@ -711,8 +783,9 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         waitingAtSignal: atSignal,
         waitingAtStop: atStop,
         yieldingToPedestrians: forPeds,
-        drawCalls: 1,
-        triangles: Math.round(triangles),
+        drawCalls: outlineBatch ? 2 : 1,
+        triangles: Math.round(outlineBatch ? triangles * 2 : triangles),
+        outlined: outlineBatch !== null,
       };
     },
 
@@ -763,6 +836,8 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       disposed = true;
       options.scene.remove(group);
       batched.dispose();
+      outlineBatch?.dispose();
+      outlineMaterial?.dispose();
       material.dispose();
       ramp.dispose();
       for (const model of catalog) {
