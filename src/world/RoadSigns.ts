@@ -11,6 +11,7 @@ import {
   type Vec2,
 } from './RoadNetwork';
 import { heightAt } from './worldMap';
+import { planBusStops } from './TransitStops';
 import { createSeededRandom } from '../utils/random';
 
 /**
@@ -67,6 +68,8 @@ export interface RoadSignsOutput {
   readonly signals: number;
   readonly stopSigns: number;
   readonly props: number;
+  /** Bus stops actually built (planned stops can lose their kerb to a sign). */
+  readonly busStops: number;
   /** Advances the signal cycle. Cheap: writes only on a state change. */
   update(elapsedSeconds: number): void;
 }
@@ -149,6 +152,13 @@ const OFFSET_PLANTER = 0.6;
 const OFFSET_BENCH = 0.7;
 const OFFSET_BIN = 0.5;
 const OFFSET_HYDRANT = 0.35;
+/** Bus stop assembly centre — matches TransitStops' KERB_OFFSET. */
+const OFFSET_BUS_STOP = 0.6;
+/**
+ * The shelter spans ~3.6 of kerb plus the flag 2.3 downstream; one circle that
+ * covers the lot keeps the §3 cadence (and the NUDGE_ALONG slides) out of it.
+ */
+const CLEAR_BUS_STOP = 3.4;
 
 /**
  * PLACEMENT clearance radii — deliberately NOT the `RoadCollider` radii pushed
@@ -559,6 +569,57 @@ export function buildRoadSigns(
   }
 
   // -------------------------------------------------------------------------
+  // Bus stops (TransitStops plan) — after the signals, before the §3 cadence.
+  //
+  // Ordering is the whole placement contract: a stop yields to the legally-
+  // legible street devices already reserved above, and then reserves its own
+  // kerb so the furniture loop below routes its lamps and bins around it. The
+  // SAME plan is read by TrafficSystem, which is what makes the microbus pull
+  // up at this exact shelter rather than at a generic patch of kerb.
+  //
+  // NOT decimated by `density`: like the signals, a stop is street meaning
+  // (the bus dwells here), not decoration — thinning them on mobile would
+  // leave buses bowing to empty pavement.
+  // -------------------------------------------------------------------------
+
+  let busStopCount = 0;
+  for (const stop of planBusStops(network)) {
+    const geom = slotFrame(network, stop);
+    if (!geom) continue;
+    const tangentX = -geom.outward.z;
+    const tangentZ = geom.outward.x;
+    const centre = {
+      x: geom.centre.x + geom.outward.x * (geom.halfWidth + OFFSET_BUS_STOP),
+      z: geom.centre.z + geom.outward.z * (geom.halfWidth + OFFSET_BUS_STOP),
+    };
+    // The whole assembly (shelter + bench + flag) needs its kerb clear; if a
+    // signal or blades already own it, the stop is dropped from the STREETSCAPE
+    // but stays in the plan — the bus still pauses there, which reads as a
+    // request stop rather than as a bug.
+    if (!isClear(centre.x, centre.z, CLEAR_BUS_STOP)) continue;
+    reserved.push({ x: centre.x, z: centre.z, radius: CLEAR_BUS_STOP });
+
+    const facing = { x: -geom.outward.x, z: -geom.outward.z };
+    const at = (along: number): THREE.Matrix4 => {
+      const px = centre.x + tangentX * along;
+      const pz = centre.z + tangentZ * along;
+      return frame(px, walkY(px, pz), pz, facing);
+    };
+    buildBusShelter(chunkFor(centre.x, centre.z), at(0), put, translate);
+    buildBusFlag(chunkFor(centre.x, centre.z), glow, at(2.3), put, translate);
+    // Physics: the two shelter posts and the flag post, not the open canopy.
+    for (const along of [-1.3, 1.3]) {
+      colliders.push({
+        x: centre.x + tangentX * along,
+        z: centre.z + tangentZ * along,
+        radius: 0.18,
+      });
+    }
+    colliders.push({ x: centre.x + tangentX * 2.3, z: centre.z + tangentZ * 2.3, radius: 0.2 });
+    busStopCount += 1;
+  }
+
+  // -------------------------------------------------------------------------
   // Street furniture on the §3 cadence
   // -------------------------------------------------------------------------
 
@@ -766,6 +827,7 @@ export function buildRoadSigns(
     signals: signalCount,
     stopSigns: stopCount,
     props,
+    busStops: busStopCount,
     update,
   };
 }
@@ -1022,6 +1084,58 @@ function buildBench(
   for (const x of [-0.72, 0.72]) {
     put(batch, slab(0.12, 0.45, 0.44), place, translate(x, 0.225, 0), IRON);
   }
+}
+
+/**
+ * The §3 bus shelter: two tapered posts, a gently pitched canopy and a low back
+ * panel, with the standard bench underneath. The whole depth lives inside the
+ * 1.00 furniture zone — the back panel's inner face sits at +0.95 from the kerb,
+ * so the 2.60 through zone behind it stays clear — and only the canopy overhangs,
+ * at 2.35 up where nothing walks. Open toward the carriageway for boarding.
+ */
+function buildBusShelter(
+  batch: PropBatch,
+  place: THREE.Matrix4,
+  put: Put,
+  translate: Translate,
+): void {
+  // Local frame: +Z faces the carriageway, so the back panel sits at -Z and the
+  // canopy leans a touch toward the kerb.
+  for (const x of [-1.3, 1.3]) {
+    // Open: foot in the pavement, head inside the canopy slab.
+    put(batch, post(0.09, 2.35, 0.8, 6, true), place, translate(x, 0, -0.25), IRON);
+  }
+  // Canopy: butter with an espresso fascia strip on the street edge.
+  put(batch, slab(3.2, 0.09, 1.2), place, translate(0, 2.38, 0.05), BUTTER);
+  put(batch, slab(3.2, 0.16, 0.1), place, translate(0, 2.33, 0.62), ESPRESSO);
+  // Back panel: mint, low enough to see over, high enough to read as a wall.
+  put(batch, slab(3.0, 0.95, 0.08), place, translate(0, 0.95, -0.31), MINT);
+  put(batch, slab(3.0, 0.08, 0.1), place, translate(0, 1.46, -0.31), IRON);
+  // The standard §3 bench under the canopy, facing the street like the shelter.
+  buildBench(batch, place, put, translate);
+}
+
+/**
+ * The bus flag: a post carrying a butter roundel with a mint bus glyph, plus a
+ * small unlit glow dot so the stop reads at dusk the way the lamps do. Stands
+ * 2.30 downstream of the shelter — where the front door of a stopped bus lands.
+ */
+function buildBusFlag(
+  batch: PropBatch,
+  glow: PropBatch,
+  place: THREE.Matrix4,
+  put: Put,
+  translate: Translate,
+): void {
+  const height = 2.7;
+  // Open: foot buried, head capped by the roundel.
+  put(batch, post(0.06, height, 0.85, 6, true), place, null, IRON);
+  put(batch, disc(0.3, 0.07, 10), place, translate(0, height - 0.28, 0.02), BUTTER);
+  // The glyph: a tiny mint bus — body slab and two hub dots — on the roundel.
+  put(batch, slab(0.34, 0.18, 0.05), place, translate(0, height - 0.25, -0.045), MINT);
+  put(batch, disc(0.045, 0.06, 6), place, translate(-0.09, height - 0.37, -0.045), ESPRESSO);
+  put(batch, disc(0.045, 0.06, 6), place, translate(0.09, height - 0.37, -0.045), ESPRESSO);
+  put(glow, blob(0.07), place, translate(0, height + 0.08, 0), BUTTER);
 }
 
 function buildBin(batch: PropBatch, place: THREE.Matrix4, put: Put, translate: Translate): void {

@@ -271,6 +271,12 @@ export const VENUES: readonly VenueSpec[] = [
     { awning: false, shopWidth: 6.0 }),
   venue('blueberry-police', 'police', 'Blueberry Police', 9.0, 7.5, 1, 'cone',
     'zenith', 'shadowViolet', 'cloudCream', 'police', ['officer'], { awning: false }),
+  // The rainbow microbus's home base. The wide shopfront is the "departures
+  // hall" window; the kerb outside is ordinary street, so whichever bus stop the
+  // plan puts nearest (TransitStops.ts) reads as the station's own stand.
+  venue('sunny-side-station', 'station', 'Sunny Side Station', 15.0, 10.5, 1, 'hip',
+    'butter', 'zenith', 'strawberry', 'station', ['conductor', 'commuter'],
+    { awning: false, shopWidth: 6.0 }),
   // 15.00 is the widest footprint any venue may take: at the *current* lattice
   // (blockSize 32) a block interior is 14.00 and the plot allowance is 16.40, so
   // anything wider is unplaceable until R lands the §1.7 pitch-48 grid. Height,
@@ -690,6 +696,12 @@ function addDoorProps(
     case 'police':
       lamp(left);
       planter(right);
+      break;
+    case 'station':
+      // Waiting benches flanking the doors and a lamp for the early service.
+      bench(left);
+      bench(right - 0.4);
+      lamp(right + 1.4);
       break;
     case 'pavilion':
       bench(left);

@@ -48,6 +48,12 @@ const PAINT = {
   horn: 0xf7c948,
   mint: 0x7fd8c9,
   coral: 0xff8e7a,
+  // Honeypot taxi. Deliberately NOT the hero bears' creams or biscuit tans
+  // (NpcAppearance IP firewall): saturated honey gold sits ΔE76 42+ from every
+  // reserved swatch, and the checker band is espresso/amber, never cream/black.
+  honeyDeep: 0xe0a53a,
+  taxiAmber: 0xffd866,
+  espresso: 0x332621,
   // Rainbow stripes, one entry per band.
   rainbow: [0xff6b6b, 0xffa94d, 0xffe066, 0x8ce99a, 0x74c0fc] as readonly number[],
 } as const;
@@ -510,6 +516,55 @@ function unicornCar(): VehicleModel {
 }
 
 // ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+
+/**
+ * The town cab: a honey pot on wheels. The user's first suggestion was "bear
+ * taxis", but bears are the reserved hero silhouette (see the NpcAppearance IP
+ * firewall and CLAUDE.md's character seam) — so the cab keeps the honey THEME
+ * without the bear: a fat golden pot with a dripping lip, a checker band in
+ * espresso/amber (not cream), and a lit roof sign. Nothing about the shape or
+ * palette can read as an off-brand Bubu.
+ */
+function honeypotTaxi(): VehicleModel {
+  const r = 0.32;
+  const parts: Part[] = [];
+  // The pot: a fat belly stretched along Z, base plinth carrying the checkers.
+  at(parts, box(1.34, 0.34, 2.5, PAINT.horn), 0, 0.42, 0);
+  at(parts, sphere(1, PAINT.horn, 14, 10), 0, 1.0, 0, undefined, new THREE.Vector3(0.82, 0.68, 1.38));
+  // Pot lip: a proud elliptical ring at the shoulder, darker honey.
+  at(parts, cyl(0.62, 0.68, 0.24, 12, PAINT.honeyDeep), 0, 1.6, 0.05, undefined, new THREE.Vector3(1.1, 1, 1.5));
+  at(parts, cyl(0.52, 0.58, 0.14, 12, PAINT.horn), 0, 1.76, 0.05, undefined, new THREE.Vector3(1.05, 1, 1.42));
+  // Drips running off the lip down the haunches.
+  for (const [x, z, len] of [[-0.62, 0.55, 0.34], [0.66, -0.2, 0.42], [-0.5, -0.75, 0.28], [0.55, 0.95, 0.3]] as const) {
+    at(parts, sphere(0.11, PAINT.honeyDeep, 8, 6), x, 1.42 - len / 2, z, undefined, new THREE.Vector3(0.8, 1 + len * 2.2, 0.8));
+  }
+  // Checker band on the plinth — espresso and amber, alternating, all four faces.
+  for (let i = 0; i < 6; i += 1) {
+    const z = -1.1 + i * 0.44;
+    const color = i % 2 === 0 ? PAINT.espresso : PAINT.taxiAmber;
+    at(parts, box(0.06, 0.24, 0.4, color), -0.68, 0.42, z);
+    at(parts, box(0.06, 0.24, 0.4, i % 2 === 0 ? PAINT.taxiAmber : PAINT.espresso), 0.68, 0.42, z);
+  }
+  for (const [x, i] of [[-0.45, 0], [0, 1], [0.45, 0]] as const) {
+    at(parts, box(0.4, 0.24, 0.06, i === 0 ? PAINT.espresso : PAINT.taxiAmber), x, 0.42, -1.26);
+    at(parts, box(0.4, 0.24, 0.06, i === 0 ? PAINT.taxiAmber : PAINT.espresso), x, 0.42, 1.26);
+  }
+  // Roof sign: an espresso lozenge with amber end caps, sitting on the lid.
+  at(parts, box(0.56, 0.22, 0.12, PAINT.espresso), 0, 1.95, 0.05);
+  for (const x of [-0.33, 0.33]) at(parts, sphere(0.07, PAINT.taxiAmber, 8, 6), x, 1.95, 0.05);
+  at(parts, box(0.34, 0.1, 0.05, PAINT.taxiAmber), 0, 1.95, -0.04);
+  const eyes = face(parts, 0.98, -1.3, 0.32);
+  return {
+    id: 'honeypot-taxi', kind: 'car', ...eyes,
+    body: merge(parts), wheel: wheelGeometry(r, 0.26, PAINT.taxiAmber),
+    wheelSlots: carWheels(r, 0.72, 0.95), wheelRadius: r,
+    halfLength: 1.55, cruise: 6.0, highwayOk: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Two-wheelers
 // ---------------------------------------------------------------------------
 
@@ -570,6 +625,9 @@ export function buildVehicleCatalog(): VehicleModel[] {
     carrotPickup(),
     rainbowMicrobus(),
     unicornCar(),
+    // At index 5 on purpose: the mobile fleet (8) takes one of each of the
+    // first eight, so the taxi exists on phones; desktop (18 over 11) gets two.
+    honeypotTaxi(),
     peapodVan(),
     cupcakeCar(),
     bananaBuggy(),

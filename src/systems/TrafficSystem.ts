@@ -12,6 +12,8 @@ import type {
 } from '../world/RoadNetwork';
 import { signalPhase } from '../world/RoadSigns';
 import { buildVehicleCatalog } from '../vehicles/VehicleCatalog';
+import { planBusStops } from '../world/TransitStops';
+import type { BusStop } from '../world/TransitStops';
 import { createOutlineMaterial, pixelScaleFor } from '../world/outline/OutlineMaterial';
 import { bakeOutlineNormals } from '../world/outline/outlineNormals';
 import { LID_FLOOR, blinkLid, blinkPhase } from '../characters/blink';
@@ -45,7 +47,7 @@ import { LID_FLOOR, blinkLid, blinkPhase } from '../characters/blink';
  * staged screenshot replays exactly.
  */
 
-/** Own RNG stream: farm +7717, city +3301, npcs +13513, traffic +9091. */
+/** Own RNG stream: farm +7717, city +3301, npcs +13513, traffic +9091, transit +15161. */
 const TRAFFIC_STREAM_OFFSET = 9091;
 
 /** m/s². Gentle toy-town driving; BRAKE is the planning envelope. */
@@ -65,6 +67,27 @@ const HIGHWAY_CRUISE_FACTOR = 2.1;
 /** How far past the crosswalk band a pedestrian still counts as "in" it. */
 const PED_ALONG_MARGIN = 0.9;
 const PED_ACROSS_MARGIN = 0.8;
+/** Transit: how long the microbus holds the kerb while its queue boards. */
+const BUS_DWELL = 3.8;
+/** How long the hailed taxi waits at the fare's kerb before rolling on. */
+const TAXI_WAIT = 4.5;
+/**
+ * Passenger queues and tints draw from their OWN stream: the 9091 stream's
+ * draw order (spawn layout, every turn decision) is baked into existing capture
+ * baselines, and adding transit must not shift it. Append-only like
+ * `SEED_OFFSET` — this offset is now taken.
+ */
+const TRANSIT_STREAM_OFFSET = 15161;
+/** The people-mover and the cab, found by id so catalog order stays free. */
+const BUS_MODEL_ID = 'rainbow-microbus';
+const TAXI_MODEL_ID = 'honeypot-taxi';
+
+interface LaneStop {
+  /** Arc position of the stop along the lane, metres. */
+  readonly s: number;
+  /** `BusStop.id` in the shared plan (see TransitStops.ts). */
+  readonly stop: number;
+}
 
 interface Lane {
   readonly index: number;
@@ -93,9 +116,11 @@ interface Lane {
   /** Outgoing lane indices at `to`, U-turn excluded unless it is the only exit. */
   next: readonly number[];
   reverse: number;
+  /** Kerb bus stops this lane serves, ascending s. Empty off the bus map. */
+  stops: readonly LaneStop[];
 }
 
-type WaitCause = 'none' | 'signal' | 'stop' | 'ped' | 'gap';
+type WaitCause = 'none' | 'signal' | 'stop' | 'ped' | 'gap' | 'dwell' | 'hail';
 
 interface Agent {
   model: number;
@@ -111,6 +136,12 @@ interface Agent {
   clearedStop: boolean;
   lockNode: number;
   waitCause: WaitCause;
+  /** Transit (buses): index into `lane.stops` of the next stop; -1 = unresolved. */
+  stopCursor: number;
+  /** Seconds spent boarding at the current stop. */
+  dwellWait: number;
+  /** `BusStop.id` being served right now, or -1. Drives the passenger pass. */
+  dwellStop: number;
   /** Constant 0..1 offset into the shared blink cycle. See `characters/blink.ts`. */
   readonly blinkPhase: number;
   readonly bodyInstance: number;
@@ -152,6 +183,16 @@ export interface TrafficDiagnostics {
   triangles: number;
   /** Whether the fleet's ink pass is drawing (its cost is in the rows above). */
   outlined: boolean;
+  /** Planned stops that actually mapped onto a serving lane. */
+  busStops: number;
+  /** Buses currently holding a kerb with their doors open. */
+  dwellingBuses: number;
+  /** Honeypot taxis in the fleet. */
+  taxis: number;
+  /** A fare is waiting at a kerb (marker up, cab en route or loading). */
+  hailActive: boolean;
+  /** Passenger figures visible this frame (queues + boarders + alighters). */
+  passengers: number;
 }
 
 export interface TrafficSystem {
@@ -164,6 +205,28 @@ export interface TrafficSystem {
    * position so the caller can frame it. Backs `setState('traffic-demo')`.
    */
   stageDemo(x: number, z: number): { x: number; z: number };
+  /**
+   * Live hail: plants the fare marker at the street kerb nearest (x, z) and
+   * sends the closest taxi to it (greedy routing, no rng consumed). Returns the
+   * marker's kerb point. Throws if the fleet has no taxi.
+   */
+  hailTaxi(x: number, z: number): { x: number; z: number };
+  /**
+   * Deterministically re-seats the nearest taxi 15 m upstream of the hail point
+   * and rolls it in — the capture-friendly version of `hailTaxi`. Returns the
+   * marker point plus the lane's travel direction there, so the caller can
+   * stand a camera on the kerb and frame the approaching cab. Backs
+   * `setState('taxi-hail')`.
+   */
+  stageTaxiHail(x: number, z: number): { x: number; z: number; dirX: number; dirZ: number };
+  /**
+   * Deterministically seats one microbus mid-dwell (doors open, queue half
+   * boarded) at the served stop nearest (x, z), any second bus rolling in
+   * behind. Returns the stop position plus the serving lane's travel direction,
+   * so the caller can frame bus, queue and shelter from the pavement. Backs
+   * `setState('bus-dwell')`.
+   */
+  stageBusDwell(x: number, z: number): { x: number; z: number; dirX: number; dirZ: number };
   dispose(): void;
 }
 
@@ -308,6 +371,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
           crosswalk: crosswalkByApproach.get(`${to.node}|${edgeId}`) ?? -1,
           next: [],
           reverse: -1,
+          stops: [],
         });
         const bucket = lanesFromNode.get(from.node);
         if (bucket) bucket.push(lanes.length - 1);
@@ -324,6 +388,37 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   for (const lane of lanes) {
     const outgoing = (lanesFromNode.get(lane.to) ?? []).filter((idx) => idx !== lane.reverse);
     (lane as { next: readonly number[] }).next = outgoing.length > 0 ? outgoing : [lane.reverse];
+  }
+
+  // -------------------------------------------------------------------------
+  // Transit plan: map each planned bus stop onto the ONE lane serving its kerb.
+  //
+  // Side convention (see the lateral note above): a stop with `side = -1` sits
+  // on the right kerb of the t-INCREASING direction, so the t-increasing lane
+  // serves it; `side = +1` is served by the t-decreasing lane. A stop whose kerb
+  // fell inside a junction deck stays unmapped — its furniture still stands
+  // (RoadSigns builds from the same plan) but no bus calls there.
+  // -------------------------------------------------------------------------
+
+  const busStopPlan = planBusStops(roads);
+  /** Stop id -> serving lane + arc position. Unmapped ids are request stops. */
+  const stopLane = new Map<number, { lane: number; s: number }>();
+  for (const lane of lanes) {
+    if (lane.profile !== 'street') continue;
+    const served = lane.t1 > lane.t0 ? -1 : 1;
+    const list: LaneStop[] = [];
+    for (const stop of busStopPlan) {
+      if (stop.edge !== lane.edge || stop.side !== served) continue;
+      const u = (stop.t - lane.t0) / (lane.t1 - lane.t0);
+      if (u <= 0 || u >= 1) continue;
+      const s = u * lane.length;
+      // Clear of the deck blend on entry and the stop bar at the far end.
+      if (s < lane.startClear + 4 || s > lane.length - lane.endClear - 5) continue;
+      list.push({ s, stop: stop.id });
+      stopLane.set(stop.id, { lane: lane.index, s });
+    }
+    list.sort((a, b) => a.s - b.s);
+    (lane as { stops: readonly LaneStop[] }).stops = list;
   }
 
   // -------------------------------------------------------------------------
@@ -414,6 +509,17 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   if (outlineBatch) group.add(outlineBatch);
   options.scene.add(group);
 
+  // Hail marker: a floating honey-gold pip over the fare's kerb point. Unlit,
+  // animation-free and usually invisible, so frozen captures hold it exactly.
+  const marker = new THREE.Mesh(
+    new THREE.SphereGeometry(0.26, 12, 10),
+    new THREE.MeshBasicMaterial({ color: 0xffd866, toneMapped: false }),
+  );
+  marker.name = 'taxi-hail-marker';
+  marker.visible = false;
+  marker.castShadow = false;
+  group.add(marker);
+
   // -------------------------------------------------------------------------
   // Fleet spawn: deterministic, spaced out, themed round-robin.
   // -------------------------------------------------------------------------
@@ -421,8 +527,29 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   const agents: Agent[] = [];
   const spawnable = lanes.filter((lane) => lane.length >= lane.startClear + lane.endClear + 10);
 
+  /** The town has one live hail at a time — a chosen cab and a kerb point. */
+  const hail = { active: false, agent: -1, lane: -1, s: 0, x: 0, z: 0, wait: 0 };
+  const hailProbe = { x: 0, z: 0 } as Vec2;
+
   function pickNextLane(agent: Agent, laneIndex: number): number {
     const lane = lanes[laneIndex];
+    // A hailed cab steers greedily toward its fare instead of rolling the dice.
+    // This branch consumes NO rng, so runs that never hail — every default run —
+    // keep the 9091 stream's draw order untouched.
+    if (hail.active && agents[hail.agent] === agent) {
+      let best = -1;
+      let bestD = Infinity;
+      for (const idx of lane.next) {
+        if (idx === hail.lane) return idx;
+        lanePoint(lanes[idx], lanes[idx].length / 2, hailProbe);
+        const d = Math.hypot(hailProbe.x - hail.x, hailProbe.z - hail.z);
+        if (d < bestD) {
+          bestD = d;
+          best = idx;
+        }
+      }
+      if (best >= 0) return best;
+    }
     const model = catalog[agent.model];
     let candidates = lane.next.filter(
       (idx) => model.highwayOk || lanes[idx].profile !== 'highway',
@@ -475,6 +602,9 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       clearedStop: false,
       lockNode: -1,
       waitCause: 'none',
+      stopCursor: -1,
+      dwellWait: 0,
+      dwellStop: -1,
       // Fleet slot, not `rng()`: the golden-ratio stride puts consecutive spawns
       // maximally far apart in the cycle, and two cars nose-to-tail at a light
       // blinking in unison is the one arrangement that reads as a bug.
@@ -491,6 +621,86 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
     agent.nextLane = pickNextLane(agent, agent.lane);
     agents.push(agent);
   }
+
+  const busAgents: number[] = [];
+  const taxiAgents: number[] = [];
+  agents.forEach((agent, i) => {
+    if (catalog[agent.model].id === BUS_MODEL_ID) busAgents.push(i);
+    if (catalog[agent.model].id === TAXI_MODEL_ID) taxiAgents.push(i);
+  });
+
+  // -------------------------------------------------------------------------
+  // Passengers: jelly-bean figures queueing at every served stop, boarding the
+  // bus that dwells there and hopping off it. ONE InstancedMesh (+1 draw call);
+  // every pose is a pure function of sim state (dwellWait, bus positions), so a
+  // frozen capture replays exactly — there is no per-passenger clock to drift.
+  //
+  // Candy tints only: nothing within reach of the hero cream/tan swatches the
+  // NpcAppearance IP firewall reserves.
+  // -------------------------------------------------------------------------
+
+  const transitRng = createSeededRandom(options.seed + TRANSIT_STREAM_OFFSET);
+  const PASSENGER_TINTS = [0xff6b8a, 0xffa94d, 0xffe066, 0x8ce99a, 0x74c0fc, 0xb197fc];
+
+  interface Passenger {
+    readonly stop: number;
+    /** Queue position, 0 boards first. */
+    readonly rank: number;
+    readonly homeX: number;
+    readonly homeZ: number;
+  }
+  const passengers: Passenger[] = [];
+  const passengerBudget = options.mobile ? 10 : 26;
+  for (const stop of busStopPlan) {
+    if (!stopLane.has(stop.id)) continue; // request stop — no service, no queue
+    if (passengers.length >= passengerBudget) break;
+    const queue = 1 + Math.floor(transitRng() * 2.6); // 1..3 waiting
+    const edge = roads.edges[stop.edge];
+    const tx = (edge.points[2] - edge.points[0]) / edge.length;
+    const tz = (edge.points[3] - edge.points[1]) / edge.length;
+    // `offsetPoint` lateral is LEFT of t-increasing, so away-from-carriageway is:
+    const ox = tz * stop.side;
+    const oz = -tx * stop.side;
+    for (let q = 0; q < queue && passengers.length < passengerBudget; q += 1) {
+      passengers.push({
+        stop: stop.id,
+        rank: q,
+        // Trailing back from the flag (the flag stands +2.3 along the kerb).
+        homeX: stop.position.x + ox * 0.35 + tx * (1.0 - q * 0.62),
+        homeZ: stop.position.z + oz * 0.35 + tz * (1.0 - q * 0.62),
+      });
+    }
+  }
+
+  // One extra reserved instance per bus: the alighter who hops off at each stop.
+  const passengerCapacity = passengers.length + busAgents.length;
+  const passengerGeometry = new THREE.CapsuleGeometry(0.17, 0.3, 3, 10);
+  passengerGeometry.translate(0, 0.47, 0);
+  const passengerMaterial = new THREE.MeshToonMaterial({ gradientMap: ramp, fog: true });
+  const passengerMesh =
+    passengerCapacity > 0
+      ? new THREE.InstancedMesh(passengerGeometry, passengerMaterial, passengerCapacity)
+      : null;
+  const passengerTriangles = passengerGeometry.getIndex()!.count / 3;
+  if (passengerMesh) {
+    passengerMesh.name = 'transit-passengers';
+    passengerMesh.castShadow = true;
+    passengerMesh.receiveShadow = false;
+    // Instances are town-wide; the geometry-local bounds would cull them wrongly.
+    passengerMesh.frustumCulled = false;
+    const tint = new THREE.Color();
+    passengers.forEach((_, i) => {
+      tint.setHex(PASSENGER_TINTS[Math.floor(transitRng() * PASSENGER_TINTS.length)]);
+      passengerMesh.setColorAt(i, tint);
+    });
+    busAgents.forEach((_, i) => {
+      tint.setHex(PASSENGER_TINTS[i % PASSENGER_TINTS.length]);
+      passengerMesh.setColorAt(passengers.length + i, tint);
+    });
+    passengerMesh.instanceColor!.needsUpdate = true;
+    group.add(passengerMesh);
+  }
+  let visiblePassengers = 0;
 
   // -------------------------------------------------------------------------
   // Law
@@ -614,6 +824,53 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         }
       }
 
+      // Transit: the microbus serves the kerb stops mapped onto this lane.
+      if (busAgents.includes(index) && lane.stops.length > 0) {
+        if (agent.stopCursor < 0) {
+          // Resolve the next stop strictly ahead of the bumper, once per lane.
+          let cursor = lane.stops.length;
+          for (let i = 0; i < lane.stops.length; i += 1) {
+            if (lane.stops[i].s > agent.s + 0.5) {
+              cursor = i;
+              break;
+            }
+          }
+          agent.stopCursor = cursor;
+        }
+        if (agent.stopCursor < lane.stops.length) {
+          const st = lane.stops[agent.stopCursor];
+          if (st.s < limit) {
+            limit = st.s;
+            cause = 'dwell';
+          }
+          if (agent.v < 0.05 && st.s - agent.s < 0.8) {
+            agent.dwellStop = st.stop;
+            agent.dwellWait += dt;
+            if (agent.dwellWait >= BUS_DWELL) {
+              agent.stopCursor += 1;
+              agent.dwellWait = 0;
+              agent.dwellStop = -1;
+            }
+          }
+        }
+      }
+
+      // The hailed taxi pulls over at the fare's kerb point and waits.
+      if (hail.active && index === hail.agent && agent.lane === hail.lane && agent.s < hail.s + 1) {
+        if (hail.s < limit) {
+          limit = hail.s;
+          cause = 'hail';
+        }
+        if (agent.v < 0.05 && hail.s - agent.s < 0.9) {
+          hail.wait += dt;
+          if (hail.wait >= TAXI_WAIT) {
+            hail.active = false;
+            hail.agent = -1;
+            marker.visible = false;
+          }
+        }
+      }
+
       // Braking envelope toward the nearest constraint; cruise otherwise.
       let target = cruiseSpeed(agent, lane);
       if (limit < Infinity) {
@@ -644,6 +901,9 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         agent.nextLane = pickNextLane(agent, agent.lane);
         agent.clearedStop = false;
         agent.stopWait = 0;
+        agent.stopCursor = -1;
+        agent.dwellWait = 0;
+        agent.dwellStop = -1;
       }
     }
   }
@@ -663,6 +923,14 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   const wheelMatrix = new THREE.Matrix4();
   const eyeLid = new THREE.Matrix4();
   const eyeMatrix = new THREE.Matrix4();
+  const passengerScale = new THREE.Vector3(1, 1, 1);
+  const IDENTITY_QUAT = new THREE.Quaternion();
+
+  /** Last posed body transforms, consumed by the passenger pass below. */
+  const posedX = new Float32Array(agents.length);
+  const posedZ = new Float32Array(agents.length);
+  const posedHX = new Float32Array(agents.length);
+  const posedHZ = new Float32Array(agents.length);
 
   /**
    * Integrated on `delta`, and only while the sim is running: reduced motion and
@@ -747,9 +1015,14 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   }
 
   function pose(reducedMotion: boolean): void {
-    for (const agent of agents) {
+    for (let ai = 0; ai < agents.length; ai += 1) {
+      const agent = agents[ai];
       const model = catalog[agent.model];
       const sampled = samplePose(agent);
+      posedX[ai] = sampled.x;
+      posedZ[ai] = sampled.z;
+      posedHX[ai] = sampled.hx;
+      posedHZ[ai] = sampled.hz;
       const bob =
         reducedMotion || agent.v < 0.3 ? 0 : 0.02 * Math.sin(agent.s * 2.2) * Math.min(1, agent.v);
       const y = ground(sampled.x, sampled.z) + 0.02 + bob;
@@ -787,10 +1060,141 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         if (outlineBatch) outlineBatch.setMatrixAt(agent.outlineWheelInstances[i], wheelMatrix);
       });
     }
+
+    // ---- Passenger pass -----------------------------------------------------
+    // Purely derived from the bus poses just written: queue figures slide to the
+    // kerb-side door and shrink aboard as `dwellWait` advances; each dwelling bus
+    // also drops one alighter who toddles onto the pavement. Hidden figures are
+    // zero-scale instances, so the count and draw calls never change.
+    if (passengerMesh) {
+      let shown = 0;
+      const smooth = (u: number): number => {
+        const c = Math.min(1, Math.max(0, u));
+        return c * c * (3 - 2 * c);
+      };
+      for (let i = 0; i < passengers.length; i += 1) {
+        const p = passengers[i];
+        const mapped = stopLane.get(p.stop)!;
+        let boarding = -1;
+        let suppressed = false;
+        for (const bi of busAgents) {
+          const bus = agents[bi];
+          if (bus.dwellStop === p.stop) boarding = bi;
+          else if (bus.lane === mapped.lane && bus.s > mapped.s && bus.s < mapped.s + 18) {
+            // The bus just pulled away with this queue aboard; the queue
+            // "respawns" once it is well down the street.
+            suppressed = true;
+          }
+        }
+        let px = p.homeX;
+        let pz = p.homeZ;
+        let size = suppressed ? 0 : 1;
+        if (boarding >= 0) {
+          const progress = agents[boarding].dwellWait / BUS_DWELL;
+          const eased = smooth((progress - 0.12 - p.rank * 0.18) / 0.4);
+          // Door on the kerb side: right of heading is (-hz, hx).
+          const doorX = posedX[boarding] - posedHZ[boarding] * 1.15;
+          const doorZ = posedZ[boarding] + posedHX[boarding] * 1.15;
+          px += (doorX - px) * eased;
+          pz += (doorZ - pz) * eased;
+          size = eased >= 1 ? 0 : 1 - 0.9 * eased;
+        }
+        if (size > 0.01) shown += 1;
+        passengerScale.setScalar(Math.max(size, 1e-3));
+        position.set(px, ground(px, pz) + 0.02, pz);
+        matrix.compose(position, IDENTITY_QUAT, passengerScale);
+        passengerMesh.setMatrixAt(i, matrix);
+      }
+      for (let b = 0; b < busAgents.length; b += 1) {
+        const bus = agents[busAgents[b]];
+        let px = 0;
+        let pz = 0;
+        let size = 0;
+        if (bus.dwellStop >= 0) {
+          const progress = bus.dwellWait / BUS_DWELL;
+          const walk = smooth((progress - 0.05) / 0.55);
+          const rx = -posedHZ[busAgents[b]];
+          const rz = posedHX[busAgents[b]];
+          px = posedX[busAgents[b]] + rx * (1.0 + 1.6 * walk);
+          pz = posedZ[busAgents[b]] + rz * (1.0 + 1.6 * walk);
+          size =
+            progress < 0.1 ? progress / 0.1 : progress > 0.85 ? Math.max(0, (1 - progress) / 0.15) : 1;
+        }
+        if (size > 0.01) shown += 1;
+        passengerScale.setScalar(Math.max(size, 1e-3));
+        position.set(px, ground(px, pz) + 0.02, pz);
+        matrix.compose(position, IDENTITY_QUAT, passengerScale);
+        passengerMesh.setMatrixAt(passengers.length + b, matrix);
+      }
+      passengerMesh.instanceMatrix.needsUpdate = true;
+      visiblePassengers = shown;
+    }
   }
 
   // Initial pose so the fleet is placed before the first simulated frame.
   pose(true);
+
+  /**
+   * Nearest street-lane point to (x, z), sampled along each lane so bowed
+   * lattice lines are handled. Each direction's lane hugs its own right kerb,
+   * so the nearest lane point IS the lane serving the kerb the caller stands on.
+   */
+  function kerbPoint(x: number, z: number): { lane: number; s: number; x: number; z: number } {
+    let bestLane = -1;
+    let bestS = 0;
+    let bestX = 0;
+    let bestZ = 0;
+    let bestD = Infinity;
+    for (const lane of lanes) {
+      if (lane.profile !== 'street') continue;
+      const sMin = lane.startClear + 3;
+      const sMax = lane.length - lane.endClear - 4;
+      if (sMax <= sMin) continue;
+      for (let k = 0; k <= 12; k += 1) {
+        const s = sMin + ((sMax - sMin) * k) / 12;
+        lanePoint(lane, s, hailProbe);
+        const d = Math.hypot(hailProbe.x - x, hailProbe.z - z);
+        if (d < bestD) {
+          bestD = d;
+          bestLane = lane.index;
+          bestS = s;
+          bestX = hailProbe.x;
+          bestZ = hailProbe.z;
+        }
+      }
+    }
+    if (bestLane < 0) throw new Error('traffic: the network has no street lane to hail on');
+    return { lane: bestLane, s: bestS, x: bestX, z: bestZ };
+  }
+
+  /** Shared by `hailTaxi` and `stageTaxiHail`: plant the marker, pick the cab. */
+  function placeHail(x: number, z: number): { x: number; z: number } {
+    if (taxiAgents.length === 0) throw new Error('traffic: the fleet has no taxi');
+    const target = kerbPoint(x, z);
+    hail.active = true;
+    hail.lane = target.lane;
+    hail.s = target.s;
+    hail.x = target.x;
+    hail.z = target.z;
+    hail.wait = 0;
+    let best = taxiAgents[0];
+    let bestD = Infinity;
+    for (const ti of taxiAgents) {
+      const d = Math.hypot(posedX[ti] - target.x, posedZ[ti] - target.z);
+      if (d < bestD) {
+        bestD = d;
+        best = ti;
+      }
+    }
+    hail.agent = best;
+    const lane = lanes[target.lane];
+    // The fare stands on the kerb, right of the lane's travel direction.
+    const mx = target.x - lane.dirZ * 1.3;
+    const mz = target.z + lane.dirX * 1.3;
+    marker.position.set(mx, ground(mx, mz) + 2.1, mz);
+    marker.visible = true;
+    return { x: mx, z: mz };
+  }
 
   // -------------------------------------------------------------------------
   // Public surface
@@ -830,6 +1234,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       let atSignal = 0;
       let atStop = 0;
       let forPeds = 0;
+      let dwelling = 0;
       let triangles = 0;
       for (const agent of agents) {
         if (agent.v > 0.15) moving += 1;
@@ -837,8 +1242,10 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         if (agent.waitCause === 'signal') atSignal += 1;
         if (agent.waitCause === 'stop') atStop += 1;
         if (agent.waitCause === 'ped') forPeds += 1;
+        if (agent.dwellStop >= 0) dwelling += 1;
         triangles += geometryIds[agent.model].triangles;
       }
+      const fleetTriangles = outlineBatch ? triangles * 2 : triangles;
       return {
         count: agents.length,
         moving,
@@ -846,9 +1253,14 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         waitingAtSignal: atSignal,
         waitingAtStop: atStop,
         yieldingToPedestrians: forPeds,
-        drawCalls: outlineBatch ? 2 : 1,
-        triangles: Math.round(outlineBatch ? triangles * 2 : triangles),
+        drawCalls: (outlineBatch ? 2 : 1) + (passengerMesh ? 1 : 0) + (marker.visible ? 1 : 0),
+        triangles: Math.round(fleetTriangles + passengerTriangles * visiblePassengers),
         outlined: outlineBatch !== null,
+        busStops: stopLane.size,
+        dwellingBuses: dwelling,
+        taxis: taxiAgents.length,
+        hailActive: hail.active,
+        passengers: visiblePassengers,
       };
     },
 
@@ -875,6 +1287,9 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       }
 
       junctionLocks.clear();
+      hail.active = false;
+      hail.agent = -1;
+      marker.visible = false;
       // Queue two per approach at the bar, then stream the rest in behind.
       agents.forEach((agent, i) => {
         const lane = approaches[i % approaches.length];
@@ -889,10 +1304,75 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         agent.clearedStop = false;
         agent.lockNode = -1;
         agent.waitCause = 'none';
+        agent.stopCursor = -1;
+        agent.dwellWait = 0;
+        agent.dwellStop = -1;
         agent.nextLane = pickNextLane(agent, agent.lane);
       });
       pose(true);
       return { x: node.x, z: node.z };
+    },
+
+    hailTaxi(x: number, z: number): { x: number; z: number } {
+      return placeHail(x, z);
+    },
+
+    stageTaxiHail(x: number, z: number): { x: number; z: number; dirX: number; dirZ: number } {
+      const spot = placeHail(x, z);
+      // Re-seat the chosen cab a short approach upstream of the fare, rolling in.
+      const agent = agents[hail.agent];
+      releaseLock(agent, hail.agent);
+      agent.lane = hail.lane;
+      agent.prevLane = -1;
+      agent.s = Math.max(1, hail.s - 15);
+      agent.v = 4;
+      agent.stopWait = 0;
+      agent.clearedStop = false;
+      agent.waitCause = 'none';
+      agent.stopCursor = -1;
+      agent.dwellWait = 0;
+      agent.dwellStop = -1;
+      agent.nextLane = pickNextLane(agent, agent.lane);
+      pose(true);
+      const hailLane = lanes[hail.lane];
+      return { ...spot, dirX: hailLane.dirX, dirZ: hailLane.dirZ };
+    },
+
+    stageBusDwell(x: number, z: number): { x: number; z: number; dirX: number; dirZ: number } {
+      if (busAgents.length === 0) throw new Error('traffic: the fleet has no microbus');
+      let chosen: BusStop | null = null;
+      let chosenD = Infinity;
+      for (const stop of busStopPlan) {
+        if (!stopLane.has(stop.id)) continue;
+        const d = Math.hypot(stop.position.x - x, stop.position.z - z);
+        if (d < chosenD) {
+          chosenD = d;
+          chosen = stop;
+        }
+      }
+      if (!chosen) throw new Error('traffic stageBusDwell: no bus stop is mapped to a lane');
+      const stop = chosen;
+      const mapped = stopLane.get(stop.id)!;
+      const lane = lanes[mapped.lane];
+      busAgents.forEach((bi, rank) => {
+        const bus = agents[bi];
+        releaseLock(bus, bi);
+        bus.lane = mapped.lane;
+        bus.prevLane = -1;
+        // Lead bus parked mid-dwell (queue half boarded, alighter on the kerb —
+        // the richest single frame); any second bus rolls in well behind.
+        bus.s = rank === 0 ? mapped.s : Math.max(1, mapped.s - 18 * rank);
+        bus.v = rank === 0 ? 0 : 3;
+        bus.stopWait = 0;
+        bus.clearedStop = false;
+        bus.waitCause = 'none';
+        bus.stopCursor = rank === 0 ? lane.stops.findIndex((st) => st.stop === stop.id) : -1;
+        bus.dwellWait = rank === 0 ? BUS_DWELL * 0.4 : 0;
+        bus.dwellStop = rank === 0 ? stop.id : -1;
+        bus.nextLane = pickNextLane(bus, bus.lane);
+      });
+      pose(true);
+      return { x: stop.position.x, z: stop.position.z, dirX: lane.dirX, dirZ: lane.dirZ };
     },
 
     dispose(): void {
@@ -903,6 +1383,11 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       outlineMaterial?.dispose();
       material.dispose();
       ramp.dispose();
+      passengerMesh?.dispose();
+      passengerGeometry.dispose();
+      passengerMaterial.dispose();
+      marker.geometry.dispose();
+      (marker.material as THREE.Material).dispose();
       for (const model of catalog) {
         model.body.dispose();
         model.wheel.dispose();

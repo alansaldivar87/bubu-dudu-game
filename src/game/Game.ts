@@ -291,6 +291,8 @@ const VENUE_STATES: Record<string, { kind: VenueKind; inside: boolean }> = {
   'clinic-interior': { kind: 'clinic', inside: true },
   'school-interior': { kind: 'school', inside: true },
   plaza: { kind: 'townhall', inside: false },
+  station: { kind: 'station', inside: false },
+  'station-interior': { kind: 'station', inside: true },
 };
 
 /** Pickups are spread one per landmark so the run crosses every biome. */
@@ -784,6 +786,8 @@ export class Game {
       'active-play',
       'complete',
       'traffic-demo',
+      'bus-dwell',
+      'taxi-hail',
       ...Object.keys(VANTAGES),
       ...Object.keys(ZONING_STATES),
       ...Object.keys(VENUE_STATES),
@@ -799,6 +803,52 @@ export class Game {
   private applyTrafficDemo(): void {
     const junction = this.world.stageTrafficDemo(CITY.centerX, CITY.centerZ);
     this.moveTo(junction.x + FOOTWAY_CENTRE, junction.z + ROW_HALF + 9);
+  }
+
+  /**
+   * Stage a microbus mid-dwell at the bus stop nearest the district centre and
+   * stand the pair on the pavement a few steps from the shelter, so the capture
+   * frames the open door, the boarding queue and the alighter in one shot.
+   * Staging before the teleport for the same reason as `applyTrafficDemo`.
+   */
+  private applyBusDwell(): void {
+    const stop = this.world.stageBusDwell(CITY.centerX, CITY.centerZ);
+    // The stop sits on the kerb RIGHT of the serving lane's travel direction
+    // (`(-dirZ, dirX)`). Stand DOWN-LANE of it on the kerb line and aim back up
+    // the street, so the sightline runs along the open road corridor and reads
+    // kerb → queue → open door → bus. Two earlier drafts failed: an unaimed
+    // teleport photographed empty grass, and standing deep on the pavement put
+    // the camera behind a shopfront facade.
+    this.applyAimedVantage({
+      x: stop.x + stop.dirX * 8 - stop.dirZ * 2.2,
+      z: stop.z + stop.dirZ * 8 + stop.dirX * 2.2,
+      look: { x: stop.x, z: stop.z },
+      camera: { distance: 11, height: 6 },
+    });
+  }
+
+  /**
+   * Plant a fare at the kerb near the district centre and roll the honeypot
+   * taxi in toward the marker; the pair stands on the pavement downstream of
+   * the fare, aimed back up the lane so marker and approaching cab share the
+   * frame (the cab is staged 15 m upstream of the hail point).
+   */
+  private applyTaxiHail(): void {
+    const spot = this.world.stageTaxiHail(CITY.centerX + 6, CITY.centerZ + 6);
+    // Stand down-lane of the fare on the kerb line and aim back up the street
+    // toward the midpoint of marker and cab, so both share the open road
+    // corridor in one frame (standing kerb-deep hid the shot behind a prop).
+    this.applyAimedVantage({
+      x: spot.x + spot.dirX * 7 - spot.dirZ * 1.5,
+      z: spot.z + spot.dirZ * 7 + spot.dirX * 1.5,
+      look: { x: spot.x - spot.dirX * 8, z: spot.z - spot.dirZ * 8 },
+      // Height 5.5 aimed flat down the boulevard and framed the far skyline —
+      // 754 k triangles, over the 750 k desktop budget (the same trap
+      // documented at 'district:alley-parking'), and the portrait mobile frame
+      // is taller still (350 k vs its 300 k at height 8). The steep pitch drops
+      // the horizon out of both frames without losing marker or cab.
+      camera: { distance: 9.5, height: 10 },
+    });
   }
 
   /**
@@ -834,6 +884,8 @@ export class Game {
         if (name === 'active-play') this.resetRun();
         else if (name === 'complete') this.completeRun();
         else if (name === 'traffic-demo') this.applyTrafficDemo();
+        else if (name === 'bus-dwell') this.applyBusDwell();
+        else if (name === 'taxi-hail') this.applyTaxiHail();
         else if (name in VENUE_STATES) this.applyVenueState(name, VENUE_STATES[name]);
         else if (name in VANTAGES) {
           const vantage = VANTAGES[name];
