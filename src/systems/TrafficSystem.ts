@@ -136,6 +136,8 @@ interface AgentRider {
   /** Index into the rider variant pool (for diagnostics/triangle accounting). */
   readonly variant: number;
   readonly instance: number;
+  /** Mirror instance in the ink batch; -1 when the outline pass is off. */
+  readonly outlineInstance: number;
 }
 
 interface Agent {
@@ -508,6 +510,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   const outlineMaterial = outlineEnabled ? createOutlineMaterial() : null;
   let outlineBatch: THREE.BatchedMesh | null = null;
   let outlineIds: readonly { body: number; wheel: number; eyes: number }[] = [];
+  let riderOutlineIds: readonly { geometry: number }[] = [];
   if (outlineMaterial) {
     outlineBatch = new THREE.BatchedMesh(
       maxInstances,
@@ -535,6 +538,14 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         wheel: outlineBatch!.addGeometry(wheel),
         eyes: outlineBatch!.addGeometry(eyes),
       };
+    });
+    // Riders need the same ink hull as the cars they ride in, or a fully
+    // outlined vehicle carries a flat, line-less passenger — the one thing in
+    // frame that reads as a different render pass from everything around it.
+    riderOutlineIds = riderVariants.map((variant) => {
+      const geometry = variant.geometry.clone();
+      bakeOutlineNormals(geometry);
+      return { geometry: outlineBatch!.addGeometry(geometry) };
     });
   }
 
@@ -636,6 +647,9 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         seat: seatIndex,
         variant,
         instance: batched.addInstance(riderGeometryIds[variant].geometry),
+        outlineInstance: outlineBatch
+          ? outlineBatch.addInstance(riderOutlineIds[variant].geometry)
+          : -1,
       });
     });
     const agent: Agent = {
@@ -1127,6 +1141,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         riderLocal.compose(riderPosition, identityQuat, riderScale);
         riderMatrix.copy(matrix).multiply(riderLocal);
         batched.setMatrixAt(rider.instance, riderMatrix);
+        if (outlineBatch) outlineBatch.setMatrixAt(rider.outlineInstance, riderMatrix);
       }
     }
 

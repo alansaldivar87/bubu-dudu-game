@@ -21,6 +21,7 @@ import {
 import { COMPANION_ACTOR, CollisionSystem, PLAYER_ACTOR } from '../systems/CollisionSystem';
 import { DebugTools, type DebugTuning } from '../systems/DebugTools';
 import { Hud } from '../systems/Hud';
+import { MapOverlay } from '../systems/MapOverlay';
 import { SettingsPanel, type GameSettings } from '../systems/SettingsPanel';
 import { createSeededRandom } from '../utils/random';
 import { doorSpan, rotateLocalToWorld, type VenueKind } from '../world/VenueCatalogue';
@@ -408,12 +409,21 @@ export class Game {
     onChange: (next) => this.applySettings(next),
     onOpenChange: (open) => {
       this.menuOpen = open;
+      // The two full-screen overlays must never stack.
+      if (open) this.mapOverlay.close();
     },
     // Not a no-op: the only save-shaped state that exists today is the run
     // itself, so "start over" starts the run over. When real save data lands,
     // this is the one line that has to grow.
     onResetSave: () => this.resetRun(),
   });
+  /**
+   * A top-down reference view of the current world state (planning tool for
+   * Alan while districts and venues are reworked — see systems/MapOverlay.ts).
+   * Full-screen and covers the canvas, so it pauses the same way the settings
+   * overlay does; the two are mutually exclusive so they never stack.
+   */
+  private readonly mapOverlay = new MapOverlay(this.getElement('#map-root'));
   // Pulled back and flattened from the arena framing: a steeper angle frames the
   // ground at the player's feet, which hides the horizon an open world is for.
   private readonly cameraRig = new CameraRig(this.camera, new THREE.Vector3(0, 8.5, 17));
@@ -519,11 +529,12 @@ export class Game {
     // graph now rather than waiting for the first change, or a muted game comes
     // back loud.
     this.applySettings(this.settings.settings);
-    // The map screen does not exist yet. A button that visibly does nothing is
-    // worse than no button for a player who cannot read the tooltip — she taps
-    // it, nothing happens, and she learns the UI lies. Unhide it in the same
-    // commit that lands the map.
-    this.getElement('#btn-map').hidden = true;
+    // The two full-screen overlays must never stack (mirrors the settings
+    // panel's own onOpenChange guard above).
+    this.getElement('#btn-map').addEventListener('click', () => {
+      if (this.settings.isOpen) this.settings.close();
+    });
+    this.mapOverlay.bindTrigger(this.getElement('#btn-map'));
 
     this.createScene();
     this.syncHud();
@@ -563,6 +574,7 @@ export class Game {
     this.loop.stop();
     this.input.dispose();
     this.settings.dispose();
+    this.mapOverlay.dispose();
     this.audio.dispose();
     this.debugTools.dispose();
     this.world.dispose();
@@ -589,13 +601,17 @@ export class Game {
       this.player.attachPhysics(this.world.physics);
       this.companion.attachPhysics(this.world.physics);
       this.collision.setTriggerWorld(this.world.physics);
+      // Buildings and venues stream in as part of `ready`; if the map happens
+      // to be open already (or was opened before this resolved), it needs to
+      // redraw with the now-complete `placedBuildings` list.
+      this.mapOverlay.invalidate();
     });
   }
 
   private update(delta: number, elapsed: number): void {
     this.frame += 1;
     resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
-    const paused = this.pausedForScreenshot || this.menuOpen;
+    const paused = this.pausedForScreenshot || this.menuOpen || this.mapOverlay.isOpen;
     // Reduced motion freezes ambient animation time so screenshots are stable.
     const animElapsed = this.reducedMotion ? 0 : elapsed;
     const animDelta = this.reducedMotion ? 0 : delta;
@@ -695,6 +711,9 @@ export class Game {
     // in one synchronous block, so a presentation pass that only ran while unpaused
     // would photograph systems still posed for the pre-jump vantage.
     this.world.updatePresentation(ctx);
+    // No-op unless the map is open (and only redraws if she has actually
+    // moved since the last frame it drew) — cheap to call unconditionally.
+    this.mapOverlay.render(this.world, this.player.group.position.x, this.player.group.position.z);
     this.publishDiagnostics();
   }
 
@@ -1050,6 +1069,7 @@ export class Game {
       'bus-dwell',
       'taxi-hail',
       'menu',
+      'map',
       'no-hearts',
       ...Object.keys(VANTAGES),
       ...Object.keys(ZONING_STATES),
@@ -1208,6 +1228,12 @@ export class Game {
           this.resetRun();
           this.settings.openPanel();
         }
+        // The map overlay over a live world — proves the toggle really pauses
+        // and lets a capture photograph the current layout.
+        else if (name === 'map') {
+          this.resetRun();
+          this.mapOverlay.openPanel();
+        }
         // Out of hearts: controls faded, vitals grown, "Wait for a hug!".
         else if (name === 'no-hearts') {
           this.resetRun();
@@ -1323,6 +1349,11 @@ export class Game {
         else this.settings.close();
       },
       isSettingsOpen: () => this.settings.isOpen,
+      setMapOpen: (open: boolean) => {
+        if (open) this.mapOverlay.openPanel();
+        else this.mapOverlay.close();
+      },
+      isMapOpen: () => this.mapOverlay.isOpen,
       // Sustained running without having to hold a pointer down for the length
       // of a capture. Drives the same latch the on-screen pill sets, so a
       // "running" screenshot goes through the real run path.
@@ -1359,8 +1390,9 @@ export class Game {
   }
 
   private resetRun(): void {
-    // A reset that left the menu up would pause the very run it just started.
+    // A reset that left an overlay up would pause the very run it just started.
     this.settings.close();
+    this.mapOverlay.close();
     this.score = 0;
     this.elapsed = 0;
     this.complete = false;

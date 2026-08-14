@@ -265,6 +265,14 @@ interface ThreeGameTestHooks {
   setSettingsOpen(open: boolean): void;
   isSettingsOpen(): boolean;
   /**
+   * Open or close the map overlay (systems/MapOverlay.ts) — a top-down
+   * reference view of the current world state (zoning, roads, every placed
+   * building/venue, transit stops, player position). Opening pauses the
+   * simulation, same as settings; the two overlays are mutually exclusive.
+   */
+  setMapOpen(open: boolean): void;
+  isMapOpen(): boolean;
+  /**
    * Latch running on without holding a pointer down — the same latch the Run
    * pill sets, so a running capture exercises the real path.
    */

@@ -2,69 +2,28 @@
   "version": "0.0.1",
   "configurations": [
     {
-      // Attach to a dev server that is ALREADY on 5188 (another chat, or a
-      // terminal running `npm run dev`). No command => nothing is spawned, so
-      // this never races for the port.
+      // The only dev server. Serves THIS clone (main) on 5188.
       //
-      // Prefer this entry whenever 5188 is occupied by a server for THIS repo.
-      // The alternative the tooling suggests -- autoPort: true -- does not work
-      // here: vite.config.ts pins `port: 5188, strictPort: true`, so Vite
-      // ignores the assigned PORT and fails outright. 5188 is also baked into
+      // 5188 is deliberately fixed, not incidental: vite.config.ts pins
+      // `port: 5188, strictPort: true`, and the same address is baked into
       // playwright.config.ts (baseURL), the canvas inspector's default --url,
-      // and CLAUDE.md, so the address is deliberately fixed rather than
-      // incidental.
-      "name": "bubu-dudu-attach",
-      "url": "http://127.0.0.1:5188",
-      "port": 5188
-    },
-    {
-      // Spawns the server. Use when 5188 is free.
+      // and CLAUDE.md. If 5188 is already held by another session's server,
+      // stop that one rather than adding a side-port entry back here.
       "name": "bubu-dudu-dev",
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev"],
       "port": 5188
     },
     {
-      // Worktree server on a side port. Use when 5188 is occupied by a server
-      // for a DIFFERENT checkout (e.g. the main clone, while you are working in
-      // .claude/worktrees/*) -- attaching there would verify the wrong code.
-      //
-      // `--port` on the CLI overrides vite.config.ts's 5188; strictPort stays on,
-      // so this still fails loudly rather than drifting to a random port. Pass
-      // the matching --url to the canvas inspector:
-      //   npm run inspect:canvas -- --url http://127.0.0.1:5189
-      "name": "bubu-dudu-worktree",
-      "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "dev", "--", "--port", "5189"],
-      "port": 5189
-    },
-    {
-      // Second side port, for when 5188 AND 5189 are both held by servers for
-      // other checkouts (parallel agent sessions). Same rules as 5189.
+      // Side port for this session: 5188 is already held by another chat's
+      // server for this same clone (per Alan's parallel-dev-servers memory
+      // note). `--port` overrides vite.config.ts's 5188; strictPort stays on.
+      // Pass the matching --url to the canvas inspector:
+      //   npm run inspect:canvas -- --url http://127.0.0.1:5190
       "name": "bubu-dudu-alt",
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev", "--", "--port", "5190"],
       "port": 5190
-    },
-    {
-      // A server for LOOKING at the integrated game, on 5191.
-      //
-      // `--prefix` is the point: every other entry serves THIS clone, which is
-      // usually mid-edit and several commits behind. This one serves the warden
-      // worktree, which sits clean on origin/main -- so what you see is the
-      // merged whole, not one session's work in progress.
-      "name": "bubu-dudu-showroom",
-      "runtimeExecutable": "npm",
-      "runtimeArgs": [
-        "--prefix",
-        ".claude/worktrees/warden",
-        "run",
-        "dev",
-        "--",
-        "--port",
-        "5191"
-      ],
-      "port": 5191
     }
   ]
 }

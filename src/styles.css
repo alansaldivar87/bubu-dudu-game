@@ -1397,6 +1397,66 @@ html.hud-dimmed .action-btn {
 }
 
 /* ---------------------------------------------------------------------------
+   7b. MAP OVERLAY
+   ---------------------------------------------------------------------------
+   A top-down reference view of the current world state (systems/MapOverlay.ts).
+   This is a planning tool, not a beautified feature yet — it deliberately
+   reuses the settings screen's scrim/panel/close chrome (.set-scrim,
+   .set-panel, .set-close) rather than inventing new frame styling, and only
+   adds what is unique to a map: a canvas area and a small legend.
+--------------------------------------------------------------------------- */
+#map-root {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-overlay);
+  pointer-events: none;
+}
+
+.map-panel {
+  width: min(1100px, 96vw);
+}
+
+.map-canvas-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--c-sand);
+  border-radius: var(--r-lg);
+  box-shadow: inset 0 0 0 var(--line-w-thin) var(--ink-faint);
+  padding: 8px;
+}
+
+.map-canvas {
+  display: block;
+  border-radius: var(--r-md);
+}
+
+.map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  font-size: var(--fs-xs);
+  color: var(--ink-soft);
+}
+
+.map-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.map-legend-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 4px;
+  display: inline-block;
+  box-shadow: 0 0 0 1px var(--ink-faint);
+}
+
+/* ---------------------------------------------------------------------------
    8. RESPONSIVE
    ---------------------------------------------------------------------------
    Four cases, in the order the audience actually holds the device:
