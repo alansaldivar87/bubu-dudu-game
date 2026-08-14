@@ -75,6 +75,10 @@ export class Npc {
   /** Integrated, never `elapsed * frequency` — see `CharacterRig.animate`. */
   gaitPhase = 0;
   breathPhase = 0;
+  /** Blink clock, also integrated — see `characters/blink.ts` on freezing. */
+  blinkClock = 0;
+  /** Constant per agent, from `blinkPhase(index)`. Keeps the crowd off-beat. */
+  blinkPhase = 0;
 
   // --- brain ---------------------------------------------------------------
   activity: Activity = 'walk';

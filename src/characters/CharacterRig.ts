@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { createPlushieGeometry } from './plushieGeometry';
+import { LID_FLOOR, LID_SPREAD, blinkLid, blinkPhase } from './blink';
 
 /** Cosmetic one-shot overlays a rig can perform on top of its gait. */
 export type RigAction = 'punch' | 'wave' | 'talk';
@@ -104,6 +105,8 @@ const MOUTH_FILL = '#ee6b8e';
  * 720p frame and left the whole game reading as flat-shaded.
  */
 const LINE = 0.04;
+/** Eyes are squashed against the skull rather than stuck on it as ping-pong balls. */
+const EYE_FLATTEN = 0.55;
 const HEAD_LUMPS = 5;
 const HEAD_LUMP_AMPLITUDE = 0.03;
 const BODY_LUMPS = 4;
@@ -168,6 +171,11 @@ export class ChibiRig implements CharacterRig {
   private readonly head = new THREE.Group();
   private readonly headBaseY: number;
   private readonly ears: { pivot: THREE.Group; baseY: number }[] = [];
+  /** Both eyes, so the blink can squash them. See `blink.ts`. */
+  private readonly eyes: THREE.Mesh[] = [];
+  /** Integrated on `delta`, so reduced motion freezes the lid mid-blink. */
+  private blinkClock = 0;
+  private readonly blinkPhase: number;
   /** Torso + rump props, scaled as one so the breath swell stays coherent. */
   private readonly bodyGroup = new THREE.Group();
   private readonly bodyTop: number;
@@ -221,6 +229,9 @@ export class ChibiRig implements CharacterRig {
     // Seeded phase offset: the two of them breathe and step out of lockstep
     // without touching Math.random.
     this.gaitPhase = spec.seed * 0.37;
+    // Same idea for the blink, on its own stride so a rig cannot end up with
+    // its gait and its blink on the same offset.
+    this.blinkPhase = blinkPhase(spec.seed);
 
     this.group.add(this.bodyGroup);
     const body = new THREE.Mesh(this.track(createPlushieGeometry(bodyParams)), fur);
@@ -444,7 +455,11 @@ export class ChibiRig implements CharacterRig {
     for (const side of [-1, 1]) {
       const eye = new THREE.Mesh(eyeGeometry, faceMaterial);
       eye.position.set(side * (spec.eye.spacing / 2), headY(spec.eye.latitude), -0.45);
-      eye.scale.set(1, 1, 0.55);
+      eye.scale.set(1, 1, EYE_FLATTEN);
+      // Kept so `animate` can squash them for the blink. The sphere is already
+      // flattened in Z, so a blink is purely `scale.y` — no lid geometry, no
+      // second material, and it works from any camera angle.
+      this.eyes.push(eye);
       this.head.add(eye);
     }
 
@@ -520,6 +535,18 @@ export class ChibiRig implements CharacterRig {
         this.action = null;
       }
     }
+    // Blink. Integrated on delta for the same reason the action clock is: a
+    // capture with `--freeze` must hold whatever lid position it caught, and an
+    // `elapsed`-driven blink would keep going and flake every baseline.
+    this.blinkClock += delta;
+    const lid = blinkLid(this.blinkClock, this.blinkPhase);
+    for (const eye of this.eyes) {
+      // A shut eye is a short dark bar, not a missing eye — LID_FLOOR keeps the
+      // espresso visible — and it spreads slightly as it closes, which is the
+      // squash-and-stretch that makes the blink read at chase-camera distance.
+      eye.scale.set(1 + LID_SPREAD * (1 - lid), LID_FLOOR + (1 - LID_FLOOR) * lid, EYE_FLATTEN);
+    }
+
     // Gait runs off an INTEGRATED phase rather than `elapsed * frequency`, so
     // speeding up or stopping changes cadence without snapping the cycle to a
     // new phase — that snap is what makes procedural walks look mechanical.

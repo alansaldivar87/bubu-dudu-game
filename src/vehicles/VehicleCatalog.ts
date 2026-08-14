@@ -128,7 +128,24 @@ function at(
  * put it on. On the carrot the front IS the taper, so an untilted face either
  * sinks into the cone or hovers off it; laid on the upper slope and pitched to
  * match, it sits on the bodywork and still reads from the play camera.
+ *
+ * BLINKING splits the eyes out of the body. The whites, pupils and glints are
+ * merged into their own geometry with its origin ON THE EYE ROW, and returned
+ * alongside the matrix that places that row on the bodywork. `TrafficSystem`
+ * registers it as one more geometry in the SAME `BatchedMesh` and scales its
+ * per-instance matrix in Y — so a car blinks for zero extra draw calls, and the
+ * squash happens about the eye centre rather than about the wheels.
+ *
+ * Cheeks and the smile stay in the body: a blink moves eyelids, not cheeks, and
+ * leaving them merged keeps the split down to the parts that actually animate.
  */
+export interface VehicleFace {
+  /** Whites, pupils and glints. Origin is the centre of the eye row. */
+  readonly eyes: THREE.BufferGeometry;
+  /** Places the eye row on the bodywork (the `y` / `z` / `tilt` arguments). */
+  readonly eyeAnchor: THREE.Matrix4;
+}
+
 function face(
   parts: Part[],
   y: number,
@@ -136,16 +153,17 @@ function face(
   spread = 0.34,
   size = 1,
   tilt = 0,
-): void {
+): VehicleFace {
   // Assembled about its own origin so `tilt` can rotate the whole face as a unit
   // -- rotating each feature in place would swing the eyes off the cheeks.
   const local: Part[] = [];
+  const eyeParts: Part[] = [];
   // Squashed along Z so the eye sits against the bodywork instead of bulging off it.
   const lidFlatten = new THREE.Vector3(1, 1.04, 0.62);
   for (const side of [-1, 1]) {
-    at(local, sphere(0.155 * size, PAINT.eyeWhite, 10, 8), side * spread, 0, 0, undefined, lidFlatten);
+    at(eyeParts, sphere(0.155 * size, PAINT.eyeWhite, 10, 8), side * spread, 0, 0, undefined, lidFlatten);
     at(
-      local,
+      eyeParts,
       sphere(0.105 * size, PAINT.pupil, 10, 8),
       side * spread, -0.012 * size, -0.055 * size,
       undefined, new THREE.Vector3(1, 1, 0.7),
@@ -153,7 +171,7 @@ function face(
     // The glint. One small light dot up and inboard on each pupil is the whole
     // difference between "eye" and "hole".
     at(
-      local,
+      eyeParts,
       sphere(0.042 * size, PAINT.eyeWhite, 6, 5),
       side * (spread - 0.045 * size), 0.05 * size, -0.1 * size,
     );
@@ -183,6 +201,9 @@ function face(
     part.geometry.applyMatrix4(place);
     parts.push(part);
   }
+  // The eyes are NOT baked through `place`; the anchor carries it instead, so the
+  // geometry stays centred on the eye row and a Y scale is a clean blink.
+  return { eyes: merge(eyeParts), eyeAnchor: place };
 }
 
 /** Merges parts into one indexed BufferGeometry with baked vertex colours. */
@@ -232,10 +253,10 @@ function wheelGeometry(radius: number, width: number, hubColor: number = PAINT.h
 
 export type VehicleKind = 'car' | 'motorcycle' | 'bicycle';
 
-export interface VehicleModel {
+export interface VehicleModel extends VehicleFace {
   readonly id: string;
   readonly kind: VehicleKind;
-  /** Vertex-coloured body, forward -Z, ground at y = 0. */
+  /** Vertex-coloured body, forward -Z, ground at y = 0. Eyes are NOT in here. */
   readonly body: THREE.BufferGeometry;
   /** One wheel, axis along X; instanced at every `wheelSlots` entry. */
   readonly wheel: THREE.BufferGeometry;
@@ -282,9 +303,9 @@ function strawberryCoupe(): VehicleModel {
     );
   }
   at(parts, cyl(0.05, 0.07, 0.3, 6, PAINT.leafGreen), 0, 1.66, 0.35);
-  face(parts, 0.82, -1.34);
+  const eyes = face(parts, 0.82, -1.34);
   return {
-    id: 'strawberry-coupe', kind: 'car',
+    id: 'strawberry-coupe', kind: 'car', ...eyes,
     body: merge(parts), wheel: wheelGeometry(r, 0.24),
     wheelSlots: carWheels(r, 0.72, 0.95), wheelRadius: r,
     halfLength: 1.55, cruise: 6.4, highwayOk: true,
@@ -307,9 +328,9 @@ function bananaBuggy(): VehicleModel {
   // Open cockpit notch: a cream seat block peeking over the middle.
   at(parts, box(0.62, 0.3, 0.5, PAINT.cream), 0, 1.1, 0.28);
   // Pitched to match the raised front segment it sits on.
-  face(parts, 1.0, -1.5, 0.28, 0.85, 0.35);
+  const eyes = face(parts, 1.0, -1.5, 0.28, 0.85, 0.35);
   return {
-    id: 'banana-buggy', kind: 'car',
+    id: 'banana-buggy', kind: 'car', ...eyes,
     body: merge(parts), wheel: wheelGeometry(r, 0.22),
     wheelSlots: carWheels(r, 0.62, 0.92), wheelRadius: r,
     halfLength: 1.6, cruise: 6.6, highwayOk: true,
@@ -356,9 +377,9 @@ function carrotPickup(): VehicleModel {
   }
   // On the flat front disc, set low and wide so the eyes and the ends of the
   // smile both clear the spike growing out of the middle of it.
-  face(parts, 0.78, FRONT_Z - 0.02, 0.27, 0.78);
+  const eyes = face(parts, 0.78, FRONT_Z - 0.02, 0.27, 0.78);
   return {
-    id: 'carrot-pickup', kind: 'car',
+    id: 'carrot-pickup', kind: 'car', ...eyes,
     body: merge(parts), wheel: wheelGeometry(r, 0.26),
     wheelSlots: carWheels(r, 0.7, 1.0), wheelRadius: r,
     halfLength: 1.8, cruise: 6.0, highwayOk: true,
@@ -374,9 +395,9 @@ function peapodVan(): VehicleModel {
   at(parts, sphere(0.8, PAINT.pea, 12, 8), 0, 0.95, 1.0);
   // Three peas peeking out of the split top.
   for (const z of [-0.7, 0, 0.7]) at(parts, sphere(0.42, PAINT.peaLight, 10, 7), 0, 1.62, z);
-  face(parts, 1.0, -1.7, 0.32);
+  const eyes = face(parts, 1.0, -1.7, 0.32);
   return {
-    id: 'peapod-van', kind: 'car',
+    id: 'peapod-van', kind: 'car', ...eyes,
     body: merge(parts), wheel: wheelGeometry(r, 0.24),
     wheelSlots: carWheels(r, 0.68, 0.95), wheelRadius: r,
     halfLength: 1.8, cruise: 5.8, highwayOk: true,
@@ -398,9 +419,9 @@ function croissantVan(): VehicleModel {
   }
   // Bake lines across the top.
   for (const x of [-0.55, 0, 0.55]) at(parts, box(0.14, 0.08, 1.4, PAINT.croissantDark), x, 1.55, 0.12);
-  face(parts, 0.95, -0.62, 0.3);
+  const eyes = face(parts, 0.95, -0.62, 0.3);
   return {
-    id: 'croissant-van', kind: 'car',
+    id: 'croissant-van', kind: 'car', ...eyes,
     body: merge(parts), wheel: wheelGeometry(r, 0.26),
     wheelSlots: carWheels(r, 0.78, 0.85), wheelRadius: r,
     halfLength: 1.5, cruise: 5.6, highwayOk: true,
@@ -427,9 +448,9 @@ function cupcakeCar(): VehicleModel {
       new THREE.Euler(0, a + 0.6, 0),
     );
   }
-  face(parts, 0.85, -1.02, 0.3, 0.9);
+  const eyes = face(parts, 0.85, -1.02, 0.3, 0.9);
   return {
-    id: 'cupcake-car', kind: 'car',
+    id: 'cupcake-car', kind: 'car', ...eyes,
     body: merge(parts), wheel: wheelGeometry(r, 0.24),
     wheelSlots: carWheels(r, 0.72, 0.7), wheelRadius: r,
     halfLength: 1.15, cruise: 4.6, highwayOk: false,
@@ -451,9 +472,9 @@ function rainbowMicrobus(): VehicleModel {
   });
   // Window band.
   at(parts, box(1.74, 0.4, 2.2, PAINT.glass), 0, 1.62, 0.2);
-  face(parts, 1.45, -1.66, 0.4, 1.1);
+  const eyes = face(parts, 1.45, -1.66, 0.4, 1.1);
   return {
-    id: 'rainbow-microbus', kind: 'car',
+    id: 'rainbow-microbus', kind: 'car', ...eyes,
     body: merge(parts), wheel: wheelGeometry(r, 0.28),
     wheelSlots: carWheels(r, 0.78, 1.15), wheelRadius: r,
     halfLength: 1.75, cruise: 5.2, highwayOk: true,
@@ -479,9 +500,9 @@ function unicornCar(): VehicleModel {
       at(parts, box(0.05, 0.09, 1.6, PAINT.rainbow[i]), side * 0.77, 0.72 + i * 0.11, 0.2);
     }
   }
-  face(parts, 0.95, -1.46, 0.32);
+  const eyes = face(parts, 0.95, -1.46, 0.32);
   return {
-    id: 'unicorn-car', kind: 'car',
+    id: 'unicorn-car', kind: 'car', ...eyes,
     body: merge(parts), wheel: wheelGeometry(r, 0.24, PAINT.horn),
     wheelSlots: carWheels(r, 0.72, 1.0), wheelRadius: r,
     halfLength: 1.55, cruise: 6.2, highwayOk: true,
@@ -505,9 +526,9 @@ function mintScooter(): VehicleModel {
   // it had its eyes and cheeks out in mid-air either side of the scooter; this
   // gives the face something to sit on and reads as a scooter's front panel.
   at(parts, box(0.72, 0.62, 0.16, PAINT.mint), 0, 0.92, -0.72);
-  face(parts, 0.95, -0.82, 0.15, 0.62);
+  const eyes = face(parts, 0.95, -0.82, 0.15, 0.62);
   return {
-    id: 'mint-scooter', kind: 'motorcycle',
+    id: 'mint-scooter', kind: 'motorcycle', ...eyes,
     body: merge(parts), wheel: wheelGeometry(r, 0.16),
     wheelSlots: [{ x: 0, y: r, z: -0.85 }, { x: 0, y: r, z: 0.85 }], wheelRadius: r,
     halfLength: 1.05, cruise: 5.4, highwayOk: true,
@@ -529,9 +550,9 @@ function sunnyBicycle(): VehicleModel {
   }
   // On the basket, not below it. A bike frame is thin bars, so the old face hung
   // in the gap above the front wheel with nothing behind it.
-  face(parts, 0.98, -0.96, 0.13, 0.5);
+  const eyes = face(parts, 0.98, -0.96, 0.13, 0.5);
   return {
-    id: 'sunny-bicycle', kind: 'bicycle',
+    id: 'sunny-bicycle', kind: 'bicycle', ...eyes,
     body: merge(parts), wheel: wheelGeometry(r, 0.09),
     wheelSlots: [{ x: 0, y: r, z: -0.62 }, { x: 0, y: r, z: 0.62 }], wheelRadius: r,
     halfLength: 1.0, cruise: 3.8, highwayOk: false,

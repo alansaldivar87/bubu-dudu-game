@@ -60,6 +60,7 @@ import type { RoadNetwork } from '../world/RoadNetwork';
 import { CITY, heightAt, pedestrianSafeAt } from '../world/worldMap';
 import { createSeededRandom } from '../utils/random';
 import { DEFAULT_OUTLINE_WIDTH_PX } from '../world/outline/OutlineMaterial';
+import { LID_FLOOR, LID_SPREAD, blinkLid, blinkPhase } from '../characters/blink';
 
 // ---------------------------------------------------------------------------
 // Local structural types
@@ -670,7 +671,12 @@ function buildChibi(level: LodLevel): ChibiGeometry {
       const eye = faceDecal(side * 0.16, 0.59, 0.092, 0.103);
       acc.add(disc(7), eye.matrix, {
         motion: MOTION_HEAD,
-        side: 0,
+        // THE EYE MARKER. `side` is dead data on a MOTION_HEAD vertex — the
+        // shader only reads it in the ear / arm / leg branches — so it is free
+        // here, and it is the only thing that distinguishes an eye from the
+        // mouth rim below, which otherwise carries an identical tag. The blink
+        // squash keys off `abs( side ) > 0.5`; do not zero this.
+        side,
         slot: SLOT_LINE,
         collapse: COLLAPSE_NONE,
         pivot: eye.pivot,
@@ -779,13 +785,23 @@ const MAX_STRIDE = 2.1;
 const ARM_SWING_AXIS_X = (-ARM_AXIS_Y).toFixed(6);
 const ARM_SWING_AXIS_Y = ARM_AXIS_X.toFixed(6);
 
+/**
+ * The hero's blink squash, inlined into GLSL so the two casts shut their eyes
+ * by the same amount. `blink.ts` owns the numbers; interpolating them here
+ * rather than adding three uniforms keeps them constant-folded and keeps the
+ * NPC material's uniform block the static thing it is.
+ */
+const NPC_LID_FLOOR = LID_FLOOR.toFixed(4);
+const NPC_LID_RANGE = (1 - LID_FLOOR).toFixed(4);
+const NPC_LID_SPREAD = LID_SPREAD.toFixed(4);
+
 const NPC_VERTEX_HEADER = /* glsl */ `
 attribute vec4 aPart;      // motion, side, colourSlot, collapseGroup
 attribute vec3 aPivot;
 attribute vec4 aAnim;      // gaitPhase, stride (speed/12), sin(breathPhase), cadenceScale
 attribute vec4 aColorPack;  // fur, accent, accessory, blush (packed sRGB bytes)
 attribute vec4 aEar;       // scaleX, scaleY, scaleZ, tiltRadians
-attribute vec4 aFlags;     // featureBits, muzzleScaleX, muzzleScaleZ, spare
+attribute vec4 aFlags;     // featureBits, muzzleScaleX, muzzleScaleZ, blinkLid (1 open .. 0 shut)
 
 uniform vec3 uHeadPivot;
 uniform vec3 uTorsoPivot;
@@ -850,6 +866,19 @@ void npcTransform( out vec3 outPos, out vec3 outNormal ) {
 
   vec3 p = position - aPivot;
   vec3 n = normal;
+
+  // Blink. \`faceDecal\` returns the decal's own centre as its pivot, so the eye
+  // disc is already centred on the origin here and the lid is a plain squash of
+  // p.y — no lid geometry, no second draw, and it costs one branch on a vertex
+  // count that is a rounding error next to the body.
+  //
+  // Eyes are the only MOTION_HEAD + SLOT_LINE part tagged with a non-zero side
+  // (see buildChibi); the mouth rim shares everything else and must NOT squash.
+  if ( motion > 0.5 && motion < 1.5 && slot > 1.5 && slot < 2.5 && abs( side ) > 0.5 ) {
+    float lid = aFlags.w;
+    p.y *= ${NPC_LID_FLOOR} + ${NPC_LID_RANGE} * lid;
+    p.x *= 1.0 + ${NPC_LID_SPREAD} * ( 1.0 - lid );
+  }
 
   // Every constant below is ChibiRig.animate transcribed to GLSL. The NPCs and the
   // heroes share a street, so they have to share a walk cycle; the old amplitudes
@@ -1091,7 +1120,7 @@ function createBatch(
 
   const bodyMaterial = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: ramp, fog: true });
   bodyMaterial.name = `${label}-body`;
-  patchBody(bodyMaterial, createUniforms(false), `npc-body-v1`);
+  patchBody(bodyMaterial, createUniforms(false), `npc-body-v2`);
 
   const mesh = new THREE.InstancedMesh(geometry, bodyMaterial, capacity);
   mesh.name = label;
@@ -1110,7 +1139,7 @@ function createBatch(
       fog: true,
     });
     outlineMaterial.name = `${label}-outline`;
-    patchOutline(outlineMaterial, createUniforms(true), `npc-outline-v1`);
+    patchOutline(outlineMaterial, createUniforms(true), `npc-outline-v2`);
     // Same BufferGeometry object, so every per-instance attribute above is shared
     // automatically; only `instanceMatrix` has to be mirrored each frame.
     outline = new THREE.InstancedMesh(geometry, outlineMaterial, capacity);
@@ -1315,6 +1344,11 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
       npc.lateral = (rng() * 2 - 1) * 1.1;
       npc.gaitPhase = rng() * Math.PI * 2;
       npc.breathPhase = rng() * Math.PI * 2;
+      // Not `rng()`: the golden-ratio stride spreads consecutive indices as far
+      // apart as possible, and neighbours on a pavement are almost always
+      // consecutive indices. A uniform draw would occasionally seat two people
+      // on the same bench blinking in lockstep, which reads as a bug.
+      npc.blinkPhase = blinkPhase(i);
       npc.heading = rng() * Math.PI * 2;
       // A freeze-frame capture shows whatever pose the spawn left behind, so the
       // population starts mid-stride at speed rather than standing to attention.
@@ -1500,7 +1534,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     flags[slot * 4] = featureBits(a);
     flags[slot * 4 + 1] = muzzle[0];
     flags[slot * 4 + 2] = muzzle[1];
-    flags[slot * 4 + 3] = 0;
+    flags[slot * 4 + 3] = blinkLid(npc.blinkClock, npc.blinkPhase);
   }
 
   function commit(batch: InstanceBatch, count: number): void {
@@ -1611,6 +1645,11 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
             30,
           );
         npc.breathPhase += delta * 2.3;
+        // Blink runs on wall-clock, not on distance covered: a townsperson
+        // standing at a shop window blinks at the same rate as one hurrying past.
+        // The lid itself is evaluated in the packer, not here, so the test-hook
+        // override lands on a frozen frame too.
+        npc.blinkClock += delta;
       }
 
       if (tier === 0) nearCandidates.push(i);

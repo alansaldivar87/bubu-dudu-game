@@ -5,6 +5,7 @@ import { Loop } from '../core/Loop';
 import { EXPOSURE, createRenderer, resizeRenderer } from '../core/Renderer';
 import { isMobileViewport } from '../core/device';
 import type { FrameContext } from '../core/types';
+import { setBlinkOverride } from '../characters/blink';
 import { Companion } from '../entities/Companion';
 import { Pickup } from '../entities/Pickup';
 import { Player, type ArenaBounds } from '../entities/Player';
@@ -669,6 +670,12 @@ export class Game {
       },
       hideDebugUi: (hidden: boolean) => {
         this.debugTools.setHidden(hidden);
+      },
+      // One switch for the whole cast: `blink.ts` is the single source the rigs,
+      // the NPC packer and the traffic poser all read, so overriding it there
+      // shuts every eye in the district on the same frame.
+      setBlinkLid: (lid: number | null) => {
+        setBlinkOverride(lid);
       },
       setCameraOffset: (x: number, y: number, z: number) => {
         this.cameraRig.setOffset(x, y, z);

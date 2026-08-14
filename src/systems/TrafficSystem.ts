@@ -14,6 +14,7 @@ import { signalPhase } from '../world/RoadSigns';
 import { buildVehicleCatalog } from '../vehicles/VehicleCatalog';
 import { createOutlineMaterial, pixelScaleFor } from '../world/outline/OutlineMaterial';
 import { bakeOutlineNormals } from '../world/outline/outlineNormals';
+import { LID_FLOOR, blinkLid, blinkPhase } from '../characters/blink';
 
 /**
  * The vehicle layer: a small pooled fleet of themed toy cars (see
@@ -110,11 +111,15 @@ interface Agent {
   clearedStop: boolean;
   lockNode: number;
   waitCause: WaitCause;
+  /** Constant 0..1 offset into the shared blink cycle. See `characters/blink.ts`. */
+  readonly blinkPhase: number;
   readonly bodyInstance: number;
   readonly wheelInstances: readonly number[];
+  readonly eyeInstance: number;
   /** Mirror instances in the ink batch; -1 when the outline pass is off. */
   readonly outlineBodyInstance: number;
   readonly outlineWheelInstances: readonly number[];
+  readonly outlineEyeInstance: number;
 }
 
 export interface TrafficSystemOptions {
@@ -325,10 +330,12 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   for (const model of catalog) {
     vertexBudget += model.body.getAttribute('position').count;
     vertexBudget += model.wheel.getAttribute('position').count;
+    vertexBudget += model.eyes.getAttribute('position').count;
     indexBudget += model.body.getIndex()!.count;
     indexBudget += model.wheel.getIndex()!.count;
+    indexBudget += model.eyes.getIndex()!.count;
   }
-  const maxInstances = fleetSize * 5; // body + up to four wheels each.
+  const maxInstances = fleetSize * 6; // body + eyes + up to four wheels each.
   const ramp = createToonRamp();
   const material = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: ramp, fog: true });
   const batched = new THREE.BatchedMesh(maxInstances, vertexBudget, indexBudget, material);
@@ -339,7 +346,14 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   const geometryIds = catalog.map((model) => ({
     body: batched.addGeometry(model.body),
     wheel: batched.addGeometry(model.wheel),
-    triangles: (model.body.getIndex()!.count + model.wheel.getIndex()!.count * model.wheelSlots.length) / 3,
+    // The eyes ride in the same batch as the body — a second geometry, not a
+    // second mesh — so the blink costs instances, never draw calls.
+    eyes: batched.addGeometry(model.eyes),
+    triangles:
+      (model.body.getIndex()!.count +
+        model.eyes.getIndex()!.count +
+        model.wheel.getIndex()!.count * model.wheelSlots.length) /
+      3,
   }));
 
   // --- Ink -------------------------------------------------------------------
@@ -357,7 +371,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   const outlineEnabled = options.outline ?? true;
   const outlineMaterial = outlineEnabled ? createOutlineMaterial() : null;
   let outlineBatch: THREE.BatchedMesh | null = null;
-  let outlineIds: readonly { body: number; wheel: number }[] = [];
+  let outlineIds: readonly { body: number; wheel: number; eyes: number }[] = [];
   if (outlineMaterial) {
     outlineBatch = new THREE.BatchedMesh(
       maxInstances,
@@ -373,9 +387,18 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
     outlineIds = catalog.map((model) => {
       const body = model.body.clone();
       const wheel = model.wheel.clone();
+      // The eyes left the body geometry when blinking split them out, so they
+      // need their own hull or the fleet loses the ink ring around every eye —
+      // exactly the line item 16 just put there.
+      const eyes = model.eyes.clone();
       bakeOutlineNormals(body);
       bakeOutlineNormals(wheel);
-      return { body: outlineBatch!.addGeometry(body), wheel: outlineBatch!.addGeometry(wheel) };
+      bakeOutlineNormals(eyes);
+      return {
+        body: outlineBatch!.addGeometry(body),
+        wheel: outlineBatch!.addGeometry(wheel),
+        eyes: outlineBatch!.addGeometry(eyes),
+      };
     });
   }
 
@@ -446,12 +469,18 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       clearedStop: false,
       lockNode: -1,
       waitCause: 'none',
+      // Fleet slot, not `rng()`: the golden-ratio stride puts consecutive spawns
+      // maximally far apart in the cycle, and two cars nose-to-tail at a light
+      // blinking in unison is the one arrangement that reads as a bug.
+      blinkPhase: blinkPhase(i),
       bodyInstance: batched.addInstance(ids.body),
       wheelInstances: model.wheelSlots.map(() => batched.addInstance(ids.wheel)),
+      eyeInstance: batched.addInstance(ids.eyes),
       outlineBodyInstance: inkIds ? outlineBatch!.addInstance(inkIds.body) : -1,
       outlineWheelInstances: inkIds
         ? model.wheelSlots.map(() => outlineBatch!.addInstance(inkIds.wheel))
         : [],
+      outlineEyeInstance: inkIds ? outlineBatch!.addInstance(inkIds.eyes) : -1,
     };
     agent.nextLane = pickNextLane(agent, agent.lane);
     agents.push(agent);
@@ -626,6 +655,15 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   const wheelLocal = new THREE.Matrix4();
   const wheelSpin = new THREE.Matrix4();
   const wheelMatrix = new THREE.Matrix4();
+  const eyeLid = new THREE.Matrix4();
+  const eyeMatrix = new THREE.Matrix4();
+
+  /**
+   * Integrated on `delta`, and only while the sim is running: reduced motion and
+   * the screenshot pause both freeze it, so a capture holds whatever lid the
+   * fleet was wearing instead of flaking between runs (see `blink.ts`).
+   */
+  let blinkClock = 0;
 
   function lanePoint(lane: Lane, s: number, out: Vec2): void {
     const t = lane.t0 + (lane.t1 - lane.t0) * (s / lane.length);
@@ -718,6 +756,22 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       batched.setMatrixAt(agent.bodyInstance, matrix);
       if (outlineBatch) outlineBatch.setMatrixAt(agent.outlineBodyInstance, matrix);
 
+      // Blink: body * anchor * squash. The anchor puts the eye row on the
+      // bodywork and the squash is about the row's own centre, so the lid closes
+      // downward onto the eye rather than sliding the eyes toward the bumper.
+      // `LID_FLOOR` keeps a visible dark bar at full close — a car whose eyes
+      // vanish for two frames reads as a texture pop, not as a blink.
+      const lid = blinkLid(blinkClock, agent.blinkPhase);
+      eyeLid.makeScale(1, LID_FLOOR + (1 - LID_FLOOR) * lid, 1);
+      eyeMatrix.copy(matrix).multiply(model.eyeAnchor).multiply(eyeLid);
+      batched.setMatrixAt(agent.eyeInstance, eyeMatrix);
+      // The ink hull rides the same non-uniform scale. `OutlineMaterial` transforms
+      // its normal with mat3(matrix), which is only exact under uniform scale, so a
+      // shut eye's hull leans slightly — it thins the line top and bottom for the
+      // ~0.1 s the eye is closed, which is the direction a squashed lid should thin
+      // anyway. Not worth an inverse-transpose in the shared world shader.
+      if (outlineBatch) outlineBatch.setMatrixAt(agent.outlineEyeInstance, eyeMatrix);
+
       // Forward is -Z, so rolling forward is a NEGATIVE rotation about local X.
       wheelSpin.makeRotationX(-agent.wheelAngle);
       model.wheelSlots.forEach((slot, i) => {
@@ -745,7 +799,10 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       if (disposed) return;
       const reducedMotion = ctx.reducedMotion ?? false;
       const delta = ctx.paused ? 0 : ctx.delta;
-      if (delta > 0 && !reducedMotion) simulate(Math.min(delta, 0.1), ctx.elapsed);
+      if (delta > 0 && !reducedMotion) {
+        simulate(Math.min(delta, 0.1), ctx.elapsed);
+        blinkClock += delta;
+      }
       pose(reducedMotion);
       // The ink width is screen-space, so it depends on the live fov and the CSS
       // viewport height — refreshed here rather than frozen at construction so a
@@ -843,6 +900,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       for (const model of catalog) {
         model.body.dispose();
         model.wheel.dispose();
+        model.eyes.dispose();
       }
     },
   };

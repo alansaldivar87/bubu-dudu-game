@@ -120,6 +120,12 @@ interface ThreeGameTestHooks {
   setReducedMotion(enabled: boolean): void;
   /** Hide debug UI (lil-gui) before capturing. */
   hideDebugUi(hidden: boolean): void;
+  /**
+   * Pin every eyelid in the world — hero, townsfolk and fleet — to `lid`
+   * (1 open .. 0 shut), or `null` to resume the natural cadence. A blink is
+   * 0.185 s in 4.2 s, so this is the only way a capture can prove it.
+   */
+  setBlinkLid(lid: number | null): void;
   /** Reposition the follow camera (portrait/inspection captures). */
   setCameraOffset(x: number, y: number, z: number): void;
   /** Throw a punch exactly as the J key would (rig cooldown still applies). */
