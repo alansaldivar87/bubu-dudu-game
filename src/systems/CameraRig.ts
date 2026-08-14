@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { fitArmToRoom, type RoomVolume } from './InteriorCamera';
 
 /** Keeps the orbit off the ground and out of the player's scalp. */
 const MIN_PITCH = THREE.MathUtils.degToRad(6);
@@ -7,6 +8,35 @@ const MAX_PITCH = THREE.MathUtils.degToRad(72);
 const LOOK_AHEAD = 1.2;
 /** Impact-shake length. Short and quadratic-decayed — a thump, not an earthquake. */
 const SHAKE_DURATION = 0.28;
+
+/**
+ * The indoor arm: 3.40 back, 1.55 up (radius 3.74, pitch 24.5°).
+ *
+ * The street arm is 17.00 back and 8.50 up, which inside a room with a 2.70
+ * ceiling means a camera on the roof looking down through a missing lid — the
+ * shop reads as a doll's house rather than a place you walked into. 3.40 is the
+ * shortest arm that still frames the pair plus the counter they are standing at,
+ * and 1.55 sits above a 1.37 character and below the 2.70 ceiling with room for
+ * the shoulder lift to work.
+ */
+const INTERIOR_DISTANCE = 3.4;
+const INTERIOR_HEIGHT = 1.55;
+
+/**
+ * Seconds to cross between the street arm and the indoor arm.
+ *
+ * Slow enough to read as the camera walking in with you, fast enough that the
+ * 13.60 m of arm is gone before a 5-year-old has crossed a 9 m shop. Below ~0.2
+ * it snaps and reads as a cut; above ~0.5 the camera is still outside when the
+ * player reaches the counter.
+ */
+const INTERIOR_BLEND_SECONDS = 0.32;
+
+/** Where the arm pivots — the pair's eyeline, not their feet. */
+const PIVOT_HEIGHT = 1.05;
+
+/** Radians per second the indoor camera swings itself back behind the player. */
+const ALIGN_RATE = 2.6;
 
 /**
  * Third-person orbit camera. The follow offset is stored in polar form
@@ -25,6 +55,15 @@ export class CameraRig {
   private horizontal = 1;
   private shakeRemaining = 0;
   private shakeAmplitude = 0;
+
+  /** The room the pair is standing in, or null on the street. */
+  private room: RoomVolume | null = null;
+  /** 0 street arm .. 1 indoor arm. Eased, so the doorway is a move and not a cut. */
+  private interiorBlend = 0;
+  /** Published for diagnostics: how much of the arm the room left standing. */
+  private armScale = 1;
+  private armThroughDoor = false;
+  private readonly pivot = new THREE.Vector3();
 
   constructor(
     private readonly camera: THREE.PerspectiveCamera,
@@ -64,18 +103,82 @@ export class CameraRig {
     this.shakeAmplitude = Math.max(this.shakeAmplitude, strength);
   }
 
+  /**
+   * Hand the rig the room the pair is standing in, or null for the street.
+   *
+   * The rig owns the *timing* and the caller owns the *fact*: `Game` answers
+   * "which shop floor is under their feet" once per frame and the blend, the arm
+   * and the wall test all live here. Setting the same room twice is free.
+   */
+  setInterior(room: RoomVolume | null): void {
+    this.room = room;
+  }
+
+  /**
+   * Finish the indoor blend immediately.
+   *
+   * Teleports and captures both need this: `setState('bakery-interior')` puts the
+   * pair on the shop floor and the inspector photographs the very next frame, so
+   * a blend still 0.3 s from home would bake a half-outdoor arm into the baseline.
+   */
+  snapInterior(): void {
+    this.interiorBlend = this.room ? 1 : 0;
+  }
+
+  /** Blend weight of the indoor arm, 0..1. Published as a diagnostic. */
+  get interiorWeight(): number {
+    return this.interiorBlend;
+  }
+
+  /** Fraction of the arm the room left standing this frame (1 = unobstructed). */
+  get armClearance(): number {
+    return this.armScale;
+  }
+
+  /** True when the arm is trailing out through the open doorway. */
+  get armInDoorway(): boolean {
+    return this.armThroughDoor;
+  }
+
+  /**
+   * Swing the indoor camera back behind a heading, at most `delta`-worth.
+   *
+   * Only ever called indoors and only while the player is walking under their own
+   * steam: a room is too small to orbit in, and a five-year-old who never touches
+   * the right stick would otherwise spend the whole shop staring at Bubu's face.
+   * Manual orbit still wins — `Game` skips this on any frame the stick moved.
+   */
+  alignBehind(heading: number, delta: number): void {
+    let error = heading - this.yawValue;
+    // Shortest way round: without this the camera takes the long way when the
+    // player turns through the -pi/pi seam, which reads as a spin, not a follow.
+    error = Math.atan2(Math.sin(error), Math.cos(error));
+    const step = Math.min(1, ALIGN_RATE * delta);
+    this.yawValue += error * step;
+    this.applyOffset();
+  }
+
   snapTo(target: THREE.Vector3): void {
     // Snaps are for captures — a mid-shake camera would wobble the baseline.
     this.shakeRemaining = 0;
     this.shakeAmplitude = 0;
-    this.desiredPosition.copy(target).add(this.offset);
+    this.snapInterior();
+    this.resolveDesired(target);
     this.camera.position.copy(this.desiredPosition);
     this.lookTarget.copy(target).add(new THREE.Vector3(0, 0.4, 0));
     this.camera.lookAt(this.lookTarget);
   }
 
   update(delta: number, target: THREE.Vector3, lag: number): void {
-    this.desiredPosition.copy(target).add(this.offset);
+    const goal = this.room ? 1 : 0;
+    if (this.interiorBlend !== goal) {
+      const step = delta / INTERIOR_BLEND_SECONDS;
+      this.interiorBlend =
+        goal > this.interiorBlend
+          ? Math.min(goal, this.interiorBlend + step)
+          : Math.max(goal, this.interiorBlend - step);
+    }
+    this.resolveDesired(target);
     const factor = 1 - Math.exp(-delta / Math.max(0.001, lag));
     this.camera.position.lerp(this.desiredPosition, factor);
     // Aim just past the player, along the camera's own heading — a fixed -Z
@@ -99,6 +202,50 @@ export class CameraRig {
       this.camera.position.y += Math.sin(t * 1.31 + 1.7) * amp * 0.6;
       if (this.shakeRemaining === 0) this.shakeAmplitude = 0;
     }
+  }
+
+  /**
+   * Where the camera wants to be this frame, room and all.
+   *
+   * Three steps, in this order. Blend the street arm toward the indoor arm in
+   * POLAR terms — lerping the two Cartesian offsets would swing the camera
+   * through the floor on the way, because the two vectors differ in length by
+   * 13.6 m. Then pull the arm in until it fits the room. Then lift what is left,
+   * so a camera crushed against the back wall becomes an over-the-shoulder shot
+   * rather than a close-up of the back of Bubu's head.
+   *
+   * The pull-in is weighted by the same blend, so nothing snaps at the threshold:
+   * on the frame the player crosses it the room is already known but its walls
+   * only get a vote worth `blend`.
+   */
+  private resolveDesired(target: THREE.Vector3): void {
+    const room = this.room;
+    const blend = this.interiorBlend;
+    if (!room || blend <= 0) {
+      this.armScale = 1;
+      this.armThroughDoor = false;
+      this.desiredPosition.copy(target).add(this.offset);
+      return;
+    }
+
+    const interiorRadius = Math.hypot(INTERIOR_DISTANCE, INTERIOR_HEIGHT);
+    const interiorPitch = Math.atan2(INTERIOR_HEIGHT, INTERIOR_DISTANCE);
+    const radius = THREE.MathUtils.lerp(this.radius, interiorRadius, blend);
+    const pitch = THREE.MathUtils.lerp(this.pitch, interiorPitch, blend);
+    const horizontal = Math.cos(pitch) * radius;
+    this.desiredPosition.set(
+      target.x + Math.sin(this.yawValue) * horizontal,
+      target.y + Math.sin(pitch) * radius,
+      target.z + Math.cos(this.yawValue) * horizontal,
+    );
+
+    this.pivot.set(target.x, target.y + PIVOT_HEIGHT, target.z);
+    const fit = fitArmToRoom(room, this.pivot, this.desiredPosition);
+    this.armScale = fit.scale;
+    this.armThroughDoor = fit.throughDoor;
+    const scale = THREE.MathUtils.lerp(1, fit.scale, blend);
+    this.desiredPosition.sub(this.pivot).multiplyScalar(scale).add(this.pivot);
+    this.desiredPosition.y += fit.lift * blend;
   }
 
   private applyOffset(): void {

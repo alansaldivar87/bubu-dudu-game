@@ -6,16 +6,22 @@ import { EXPOSURE, createRenderer, resizeRenderer } from '../core/Renderer';
 import { isMobileViewport } from '../core/device';
 import type { FrameContext } from '../core/types';
 import { setBlinkOverride } from '../characters/blink';
-import { Companion } from '../entities/Companion';
+import { Companion, FOLLOW_DISTANCE } from '../entities/Companion';
 import { Pickup } from '../entities/Pickup';
 import { Player, type ArenaBounds } from '../entities/Player';
 import { AudioSystem } from '../systems/AudioSystem';
 import { CameraRig } from '../systems/CameraRig';
+import {
+  isInsideRoom,
+  roomVolumeOf,
+  wallClearance,
+  type RoomVolume,
+} from '../systems/InteriorCamera';
 import { COMPANION_ACTOR, CollisionSystem, PLAYER_ACTOR } from '../systems/CollisionSystem';
 import { DebugTools, type DebugTuning } from '../systems/DebugTools';
 import { Hud } from '../systems/Hud';
 import { createSeededRandom } from '../utils/random';
-import type { VenueKind } from '../world/VenueCatalogue';
+import { doorSpan, rotateLocalToWorld, type VenueKind } from '../world/VenueCatalogue';
 import { World } from '../world/World';
 import { streetAt } from '../world/streetNames';
 import {
@@ -331,11 +337,15 @@ const MALLET_SPOT = { x: -6, z: 38 };
  * shop floor (the interior streams at build range 14); otherwise they land on the
  * door apron facing the street.
  */
-const VENUE_STATES: Record<string, { kind: VenueKind; inside: boolean }> = {
-  'bakery-interior': { kind: 'bakery', inside: true },
-  'clinic-interior': { kind: 'clinic', inside: true },
-  'school-interior': { kind: 'school', inside: true },
-  plaza: { kind: 'townhall', inside: false },
+const VENUE_STATES: Record<string, { kind: VenueKind; place: 'inside' | 'apron' | 'doorway' }> = {
+  'bakery-interior': { kind: 'bakery', place: 'inside' },
+  'clinic-interior': { kind: 'clinic', place: 'inside' },
+  'school-interior': { kind: 'school', place: 'inside' },
+  // The transition itself, and the only state that photographs it: one step past
+  // the threshold, where the camera is still out on the pavement and looking in
+  // through the door it is about to follow you through.
+  'bakery-doorway': { kind: 'bakery', place: 'doorway' },
+  plaza: { kind: 'townhall', place: 'apron' },
 };
 
 /** Pickups are spread one per landmark so the run crosses every biome. */
@@ -358,6 +368,12 @@ export class Game {
   private readonly input: InputController;
   private readonly lookInput = new THREE.Vector2();
   private readonly lookDrag = new THREE.Vector2();
+  /** True on any frame the player is actively orbiting; suppresses indoor auto-aim. */
+  private lookHeld = false;
+  /** The shop floor under the pair's feet, or null on the street. */
+  private interiorRoom: RoomVolume | null = null;
+  /** Scratch for `companionSlot()`; read and consumed within the same frame. */
+  private readonly companionSlotVector = new THREE.Vector3();
   private readonly player = new Player();
   private readonly companion = new Companion();
   private readonly pickups: Pickup[] = [];
@@ -522,6 +538,7 @@ export class Game {
         this.tuning.speed,
         ARENA,
         ground,
+        this.companionSlot(),
       );
 
       for (const pickup of this.pickups) {
@@ -562,6 +579,13 @@ export class Game {
       this.updateMallet(animElapsed);
 
       this.updateDashStartle();
+      this.updateInteriorCamera();
+      // Indoors, walk and the camera comes round behind you. A room is too small
+      // to orbit in and a five-year-old never touches the right stick — but a
+      // hand that IS on the stick still wins, and standing still never re-aims.
+      if (this.interiorRoom && !this.lookHeld && this.player.velocity.length() > 0.6) {
+        this.cameraRig.alignBehind(this.player.group.rotation.y, delta);
+      }
       this.cameraRig.update(delta, this.player.group.position, this.tuning.cameraLag);
       this.keepCameraAboveGround();
     }
@@ -748,14 +772,86 @@ export class Game {
   private updateCameraLook(delta: number): void {
     const stick = this.input.readLook(this.lookInput);
     const drag = this.input.consumeLookDrag(this.lookDrag);
+    // Recorded, not just applied: the indoor camera swings itself back behind the
+    // player, and it must not fight a hand that is actively orbiting.
+    this.lookHeld = stick.x !== 0 || stick.y !== 0 || drag.x !== 0 || drag.y !== 0;
     this.cameraRig.orbit(
       -(stick.x * LOOK_YAW_RATE * delta + drag.x * DRAG_YAW_RATE),
       stick.y * LOOK_PITCH_RATE * delta + drag.y * DRAG_PITCH_RATE,
     );
   }
 
-  /** Stops the chase camera from dipping into a hillside behind the player. */
+  /**
+   * Which shop floor the pair is standing on, resolved once per frame.
+   *
+   * The registry answers in plan and `isInsideRoom` re-tests in height, because
+   * "inside the bakery" and "on the bakery's roof" are the same point in plan and
+   * only one of them wants a 3.40 m camera arm.
+   *
+   * The volume is cached per venue rather than rebuilt: `floorY` is sampled from
+   * the player's own feet on the frame they walk in, so rebuilding it every frame
+   * would let a jump lift the whole room with them.
+   */
+  private updateInteriorCamera(): void {
+    const position = this.player.group.position;
+    const venue = this.world.venues?.containing(position.x, position.z) ?? null;
+    let room: RoomVolume | null = null;
+    if (venue) {
+      const candidate =
+        this.interiorRoom?.venueId === venue.spec.id
+          ? this.interiorRoom
+          : roomVolumeOf(venue, position.y);
+      if (isInsideRoom(candidate, position.x, position.y, position.z)) room = candidate;
+    }
+    this.interiorRoom = room;
+    this.cameraRig.setInterior(room);
+  }
+
+  /**
+   * Where Dudu stands while the indoor arm is in, or null to leave him trailing.
+   *
+   * The indoor arm is 3.40 m directly behind the player and Dudu's follow slot is
+   * 1.90 m directly behind the player, so outdoors-as-written he stands in the
+   * lens: the first interior captures had him filling a third of the frame in the
+   * bakery and half of it in the doorway. Indoors he is pushed onto a flank —
+   * perpendicular to the camera's own axis, which puts him beside Bubu at about
+   * 29° off-centre: still in frame, still reading as a pair, no longer the shot.
+   *
+   * The flank with more floor wins, so a player hugging the left wall gets a
+   * companion on their right rather than one shoved through the plaster.
+   */
+  private companionSlot(): THREE.Vector3 | null {
+    const room = this.interiorRoom;
+    if (!room) return null;
+    const position = this.player.group.position;
+    const yaw = this.cameraRig.yaw;
+    // The camera sits along (sin yaw, cos yaw) from the player; this is its normal.
+    const fx = Math.cos(yaw);
+    const fz = -Math.sin(yaw);
+    const left = wallClearance(
+      room,
+      position.x + fx * FOLLOW_DISTANCE,
+      position.z + fz * FOLLOW_DISTANCE,
+    );
+    const right = wallClearance(
+      room,
+      position.x - fx * FOLLOW_DISTANCE,
+      position.z - fz * FOLLOW_DISTANCE,
+    );
+    const sign = left >= right ? 1 : -1;
+    return this.companionSlotVector.set(fx * sign, 0, fz * sign);
+  }
+
+  /**
+   * Stops the chase camera from dipping into a hillside behind the player.
+   *
+   * Indoors this is exactly wrong — the terrain under a shop is the pavement
+   * outside it, and shoving the camera 3 m above that puts it through the
+   * ceiling — so the room's own walls take over (`fitArmToRoom`) and this stands
+   * down for as long as the indoor arm has any weight at all.
+   */
   private keepCameraAboveGround(): void {
+    if (this.cameraRig.interiorWeight > 0) return;
     const floor = this.world.heightAt(this.camera.position.x, this.camera.position.z) + 3;
     if (this.camera.position.y < floor) this.camera.position.y = floor;
   }
@@ -764,8 +860,15 @@ export class Game {
   private moveTo(x: number, z: number): void {
     this.player.teleport(x, this.world.walkHeightAt(x, z), z);
     this.player.velocity.set(0, 0, 0);
-    this.companion.snapBehind(this.player.group.position, this.ground);
+    // Before `snapTo`, not after: a teleport onto a shop floor must land with the
+    // indoor arm already resolved, or the inspector — which pauses on the very
+    // next frame — bakes a half-blended 17 m arm into the baseline.
+    this.updateInteriorCamera();
     this.cameraRig.snapTo(this.player.group.position);
+    // And the companion after BOTH, because indoors his slot is derived from the
+    // camera that was just resolved. A frozen capture never runs `update()`, so
+    // whatever this puts him on is what the screenshot shows.
+    this.companion.snapBehind(this.player.group.position, this.ground, this.companionSlot());
     this.keepCameraAboveGround();
     // Trigger residency is positional; carrying it across a teleport would fire a
     // spurious exit (or swallow a real enter) at the destination.
@@ -851,7 +954,10 @@ export class Game {
    * silently landing you at the spawn point — a state that does not move the pair
    * is a no-op hook, and no-op hooks produce flaky baselines (CLAUDE.md).
    */
-  private applyVenueState(name: string, target: { kind: VenueKind; inside: boolean }): void {
+  private applyVenueState(
+    name: string,
+    target: { kind: VenueKind; place: 'inside' | 'apron' | 'doorway' },
+  ): void {
     const venues = this.world.venues;
     if (!venues) {
       throw new Error(`Test state '${name}' needs the city; await world.ready before setState`);
@@ -860,7 +966,23 @@ export class Game {
     if (!venue) {
       throw new Error(`Test state '${name}': no '${target.kind}' venue was placed in the district`);
     }
-    const spot = target.inside ? venue.origin : venue.doorApron;
+    if (target.place === 'doorway') {
+      // Aim the rig out through the door BEFORE moving, exactly as
+      // `applyAimedVantage` does: the offset doubles as the heading, and the
+      // venue's local +Z is its street face, so its own yaw is the direction the
+      // arm must trail. Without this the shot depends on wherever the orbit last
+      // happened to be left, which is not a baseline.
+      const front = rotateLocalToWorld(0, 1, venue.yaw);
+      this.cameraRig.setOffset(front.x * 8, 4, front.z * 8);
+      const step = doorSpan(venue.spec);
+      const centre = (step.min + step.max) / 2;
+      // 0.35 past the wall plane: inside the room by the plan test, close enough
+      // that the arm still clears the jambs.
+      const spot = rotateLocalToWorld(centre, venue.roomBounds.max.z - 0.35, venue.yaw);
+      this.moveTo(venue.origin.x + spot.x, venue.origin.z + spot.z);
+      return;
+    }
+    const spot = target.place === 'inside' ? venue.origin : venue.doorApron;
     this.moveTo(spot.x, spot.z);
   }
 
@@ -1020,6 +1142,16 @@ export class Game {
         speed: this.player.velocity.length(),
         street:
           streetAt(this.player.group.position.x, this.player.group.position.z)?.name ?? null,
+        interior: this.interiorRoom?.venueId ?? null,
+      },
+      // The indoor arm, so a capture can assert the camera walked in with the
+      // player instead of inferring it from pixels. `clearance` below 1 means a
+      // wall pulled the arm in; `throughDoorway` means it is trailing outside.
+      camera: {
+        interiorWeight: this.cameraRig.interiorWeight,
+        clearance: this.cameraRig.armClearance,
+        throughDoorway: this.cameraRig.armInDoorway,
+        y: this.camera.position.y,
       },
       renderer: {
         calls: info.render.calls,

@@ -152,6 +152,14 @@ export interface VenueRegistry {
   byId(id: VenueId): PlacedVenue | null;
   nearest(x: number, z: number, kind?: VenueKind): PlacedVenue | null;
   anchors(id: VenueId): readonly AnchorPoint[];
+  /**
+   * The venue whose SHOP FLOOR contains this point, or null out on the street.
+   *
+   * Plan-only: the room is a box and the venues never overlap in plan, so a
+   * point is on at most one shop floor. Callers that also care about height
+   * (the camera does) re-test with `isInsideRoom`.
+   */
+  containing(x: number, z: number): PlacedVenue | null;
 }
 
 export interface VenueShellOutput {
@@ -414,13 +422,18 @@ function addFront(
     at(layout.shopCentre, SHOPFRONT_SILL + 0.3, depth / 2 + 0.12),
   );
 
-  // Door leaf, hinged open against the left pier so the hole reads as a doorway.
-  parts.add(
-    chamferBox(layout.doorWidth * 0.5, DOOR_HEAD - 0.08, 0.1),
-    accent,
-    at(doorLeft + layout.doorWidth * 0.24, 0, depth / 2 + 0.08),
-  );
-  parts.add(cylinder(0.07, 0.24, 6), trim, at(doorLeft + layout.doorWidth * 0.44, 1.0, depth / 2 + 0.14));
+  // Door leaf, hinged open FLAT AGAINST THE PIER — beside the hole, not across it.
+  //
+  // It used to sit at `doorLeft + doorWidth * 0.24`, which covered the left half of
+  // the aperture. That was invisible from the street and fatal from inside: the
+  // interior camera's arm leaves through this hole (systems/InteriorCamera.ts), so
+  // a leaf parked in it becomes a pink slab across half the frame the moment a
+  // five-year-old stands in her own doorway. Clamped at the building corner for the
+  // rare venue whose outer pier is narrower than the leaf.
+  const leafWidth = layout.doorWidth * 0.5;
+  const leafCentre = Math.max(-hw + leafWidth / 2, doorLeft - leafWidth / 2);
+  parts.add(chamferBox(leafWidth, DOOR_HEAD - 0.08, 0.1), accent, at(leafCentre, 0, depth / 2 + 0.08));
+  parts.add(cylinder(0.07, 0.24, 6), trim, at(leafCentre + leafWidth * 0.38, 1.0, depth / 2 + 0.14));
 }
 
 function addSidesAndBack(parts: PartBuilder, spec: VenueSpec, body: number, trim: number): void {
@@ -896,6 +909,21 @@ class Registry implements VenueRegistry {
   anchors(id: VenueId): readonly AnchorPoint[] {
     return this.byIdMap.get(id)?.anchors ?? [];
   }
+
+  containing(x: number, z: number): PlacedVenue | null {
+    for (const item of this.list) {
+      // Rotate the point into the venue's own frame — `rotate` is the local ->
+      // world direction map, so the inverse is the same map at -yaw.
+      const local = rotate(x - item.origin.x, z - item.origin.z, -item.yaw);
+      if (
+        Math.abs(local.x) <= item.roomBounds.max.x &&
+        Math.abs(local.z) <= item.roomBounds.max.z
+      ) {
+        return item;
+      }
+    }
+    return null;
+  }
 }
 
 /**
@@ -1009,6 +1037,23 @@ export function placeVenues(
 /** Sanity check used by the district report: no venue may pinch its own doorway. */
 export function doorGap(spec: VenueSpec): number {
   return frontLayout(spec).doorWidth;
+}
+
+/**
+ * The doorway as a hole rather than as a width: local-X span and head height.
+ *
+ * The interior camera needs the hole, not the leaf — its whole trick is knowing
+ * whether the arm behind the player leaves through the door or through a wall,
+ * and `doorGap` cannot answer that because the door is pushed off-centre
+ * (`frontLayout`) so the shopfront gets the wider half.
+ */
+export function doorSpan(spec: VenueSpec): { min: number; max: number; head: number } {
+  const layout = frontLayout(spec);
+  return {
+    min: layout.doorCentre - layout.doorWidth / 2,
+    max: layout.doorCentre + layout.doorWidth / 2,
+    head: DOOR_HEAD,
+  };
 }
 
 export { MIN_PASSABLE_GAP, rotate as rotateLocalToWorld };
