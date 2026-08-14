@@ -53,6 +53,15 @@ modeled after the real characters ("try to model them as they are"), so the curr
 - The rigs are 100% procedural (see [ASSETS.md](ASSETS.md)) — reference sticker images
   were studied but must never be committed to the repo.
 
+**OWNER OVERRIDE (2026-08-13): the whole cast looks like the heroes' world.** The
+old "NPC firewall" — no bear/panda species, hero cream/tan ΔE-reserved, deliberately
+un-hero-like supporting cast — is **revoked by Alan**. Bears, pandas, bear taxis and
+hero-family furs are allowed and wanted everywhere (townsfolk, riders, vehicles).
+Do NOT reintroduce the species ban or reserved-colour guard, and do not cite
+ART_BIBLE §10.2 / WORLD_STANDARDS §7.3 originality rules against a bear or panda —
+those sections are superseded on that point. Everything above about keeping the
+repo private stays fully in force; that is the ONLY remaining IP rule.
+
 ## Asset provenance
 
 Every external asset (model, texture, HDRI, sound) must be logged in [ASSETS.md](ASSETS.md)
