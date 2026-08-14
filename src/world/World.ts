@@ -9,6 +9,7 @@ import {
 } from '../physics/ColliderWorld';
 import { createCritterSystem, type CritterSystem } from '../systems/CritterSystem';
 import { createNpcSystem, type NpcSystem } from '../systems/NpcDirector';
+import { residentNpcSpecs } from '../characters/TownCast';
 import type { Npc } from '../entities/Npc';
 import { ParticleFx } from '../systems/ParticleFx';
 import { createTrafficSystem, type TrafficSystem } from '../systems/TrafficSystem';
@@ -662,6 +663,8 @@ export class World {
       // what the town has done until now: everyone "socialising" at a random
       // point on the pavement instead of at a bench.
       anchors: this.anchors ?? undefined,
+      // The authored eight, seated at whichever of their venues this seed built.
+      residents: residentNpcSpecs(this.venues),
     });
     this.critters = createCritterSystem({
       scene: this.group,

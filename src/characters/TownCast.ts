@@ -27,8 +27,9 @@
  * 2026-08-13). Only this file may say it: `ROLE_PROFILE` still cannot roll one.
  */
 
-import type { ScheduleEntry } from '../entities/Npc';
-import type { VenueKind } from '../world/VenueCatalogue';
+import type { NpcSpec, ScheduleEntry } from '../entities/Npc';
+import { NPC_BASE_HEIGHT, NPC_BASE_RADIUS } from '../entities/Npc';
+import type { VenueKind, VenueRegistry } from '../world/VenueCatalogue';
 import type {
   AccessoryKind,
   NpcAppearance,
@@ -377,3 +378,52 @@ function assertCast(): void {
 }
 
 assertCast();
+
+/**
+ * Clear of the crowd's 0..89: `populate` seeds a brain stream and gait phase
+ * from the id, and a shared id would sync a resident to the stranger who drew
+ * the same number.
+ */
+const RESIDENT_ID_BASE = 1000;
+
+/**
+ * Materialise the cast as director-ready specs.
+ *
+ * This is the half `World.populateInhabitants` owns and hands over: a venue
+ * KIND becomes a world point here, because only the built city knows which
+ * plots exist on this seed. A resident whose venue never got built gets no
+ * `seat`, and the director parks her on the sidewalk graph instead of throwing
+ * the whole world away (see the `TownResident.venue` doc above).
+ */
+export function residentNpcSpecs(venues: Pick<VenueRegistry, 'nearest'> | null): NpcSpec[] {
+  return TOWN_CAST.map((resident, index) => {
+    const venue = venues?.nearest(0, 0, resident.venue) ?? null;
+    let seat: NpcSpec['seat'];
+    if (venue) {
+      const work =
+        venue.anchors.find((a) => a.kind === 'counter') ??
+        venue.anchors.find((a) => a.kind === 'desk') ??
+        venue.anchors.find((a) => a.kind === 'easel');
+      const social =
+        venue.anchors.find((a) => a.kind === 'bench') ?? venue.anchors.find((a) => a.kind === 'queue');
+      seat = {
+        door: { x: venue.doorApron.x, z: venue.doorApron.z },
+        face: venue.doorApron.yaw,
+        ...(work ? { work: { x: work.x, z: work.z } } : {}),
+        ...(social ? { social: { x: social.x, z: social.z } } : {}),
+      };
+    }
+    return {
+      id: RESIDENT_ID_BASE + index,
+      appearance: resident.appearance,
+      walkSpeed: resident.walkSpeed,
+      schedule: resident.schedule,
+      homeNode: -1,
+      workNode: -1,
+      radius: NPC_BASE_RADIUS * resident.appearance.sizeScale,
+      height: NPC_BASE_HEIGHT * resident.appearance.sizeScale,
+      resident: { name: resident.name, title: resident.title, venue: resident.venue },
+      ...(seat ? { seat } : {}),
+    };
+  });
+}
