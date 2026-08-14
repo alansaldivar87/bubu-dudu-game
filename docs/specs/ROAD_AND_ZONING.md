@@ -567,7 +567,9 @@ Measured hill: **crest 10.92 m, prominence 6.07 m over the mean of its four boun
 (W 6.13, E 3.76, S 4.15, N 5.37). 6.07 m is 4.4× Bubu's height — a landmark, visible from the
 town square 107 m away.
 
-**Getting up it at a legal grade:** one authored `path`-class spiral, 2.60 m wide, from the
+**Getting up it at a legal grade:** — *this is the "§C.9" that eight code comments cite; the
+spiral has never had a section of its own and the number is a leftover from an earlier draft.
+Follow those references here.* — one authored `path`-class spiral, 2.60 m wide, from the
 park's east entrance (−150, −160) around the crest, radius 48 → 12 m over 1.5 turns —
 **50 edges, 204.8 m** — parametrised `r(s) = 48 − 36·s`, `θ(s) = 1.5·2π·s³`. It enters the
 road graph as a `path` polyline so it gets the same corridor flattening, the same ribbon and
@@ -754,8 +756,98 @@ The real costs are elsewhere, and each needs a fix landed with the terrain:
    next person does not "fix" it.
 5. **Scatter.** Trees on the park lawn (now 21.5 % at its steepest) are the point of the park.
    `ScatterField`'s slope gate is not the blocker — **every scatter layer rejects inside the
-   city mask outright**, so Bellflower Hill is bald as landed and stays bald until park content
-   gets its own placement pass. Open, tracked with the pavilion/pond/bandstand in item 9 below.
+   city mask outright**, so Bellflower Hill landed bald. **Fixed in Phase 5** by a second,
+   additive weight channel rather than by poking a hole in the city mask; see §C.8. The
+   pavilion, pond and bandstand are still open (item 9 below).
+
+### C.8 Park planting — a second weight channel, not a hole in the city mask
+
+The obvious fix is to exempt the park rectangle from `cityMaskAt`. It is the wrong fix twice
+over: the city mask is also what keeps trees out of the *streets* bounding the park, and every
+wild layer's weight function is tuned for open country — feeding it park ground gives a
+woodland, not a lawn.
+
+Instead `parkMaskAt(x, z)` is a separate 0–1 field and `Layer` gains an optional `park(c)`
+weight. The acceptance test sums them:
+
+```ts
+const parkWeight = layer.park && context.park > 0 ? layer.park(context) * context.park : 0;
+if (roll > layer.weight(context) + parkWeight) continue;
+```
+
+The sum needs no branch and produces no seam, because `weight` is already 0 wherever `park`
+is non-zero — every wild layer rejects on `city`, and a park is `city` 1.0.
+
+Two constants, and **they are deliberately different numbers**:
+
+- `PARK_MASK_FEATHER` = `arterial.rightOfWay / 2 + 4.0` = **16.5 m** — the keep-out from the
+  park's edge, so nothing plants into the bounding streets' pavements or sight lines.
+- `PARK_MASK_RAMP` = **8.0 m** — how far past the keep-out the mask takes to saturate. Reusing
+  16.5 here would be the easy mistake: the rectangle is 96 m across, so its inset only reaches
+  48, and ramping over another 16.5 would leave the mask below 1 outside a 30 × 30 core — a
+  park whose planting never reaches full density anywhere it can be seen from the street.
+
+Which layers get a `park` weight is a design statement, and absence is meaningful: **`rocks`,
+`outcrops` and `deadwood` deliberately have none.** A municipal park does not have scree or
+fallen timber in it.
+
+| Layer | Park weight | Reads as |
+|---|---|---|
+| `trees` | `0.5 · (1 − 0.82·crest)`, rejected above slope 0.4 | planted, not clustered; the summit is a clearing at 18 % of the skirt's density, leaving room for the pavilion |
+| `shrubs` | `0.55 · smoothstep(0.36, 0.72, bed)` | beds, from the same scrub noise the wild layer uses |
+| `tufts` | flat `0.07` | a fifth of the meadow rate — park grass is mown |
+| `flowers` | `(0.3 + 0.45·crest) · smoothstep(0.3, 0.66, bed)` | densest at the crest, so the landmark reads as flowering |
+
+`crest = smoothstep(26, 12, |p − parkCentre|)`. Its inner edge is `PARK_PATH_INNER_RADIUS`, so
+the tree clearing is exactly the ground the spiral encircles. `parkCrestDistance` derives the
+centre from `cityParkRect()` rather than writing (−198, −160) down a third time.
+
+Planting also needs a keep-out from the spiral itself, and this is the one place where
+`path`'s absence from `CITY_CLASSES` (§C.4) bites: the distance field cannot see footpaths, so
+`plantableAt` could not either. `buildGraph` now packs `pathSegments` and exports
+`footpathDistanceAt`; `plantableAt` rejects within `FOOTPATH_PLANTING_CLEARANCE` =
+`path.rightOfWay / 2 + 0.4` = **1.70 m**. Nothing else consumes the new pack, so the field's
+class-blindness is unchanged for every other caller.
+
+**Measured** (mobile capture, `district:hilltop`): props 4,279 → **4,346** (+67), prop
+triangles 458,083 → **464,212** (+6,129), prop chunks 52 → 54, colliders 1,455 → 1,462.
+`gradeReport()` is bit-identical — `samplesOverCap 0`, `maxCarriageway 0.0750690`,
+`maxSidewalk 0.0728540`, 3262 / 5400 samples — and `zoningReport()` is unchanged (24 blocks,
+68 plots, `violations 0`, `downgraded 0`).
+
+#### The float32 endpoint defect this uncovered
+
+Planting the park is what made a pre-existing graph bug visible: the first capture showed
+**~10 cream quads scattered across the lawn** and gaps where the spiral drew no ribbon at all.
+
+The cause is not in the park code. `buildGraph` decides whether a node sits at an edge's *end*
+or in its *interior*, and it was testing that in the parametric coordinate `t` against a 1e-6
+relative epsilon. But `edge.points` is a `Float32Array` while the node table is float64, so a
+node sitting exactly on an endpoint reproduces with ~1.5e-5 m of coordinate error at
+coordinates of order 200 — and dividing that by a **short** edge inflates it into a `t` error
+far larger than 1e-6. On the spiral's 2.4 m chords, **24 shared vertices read as mid-edge**.
+Each grew a phantom third leg direction, which promoted a mitred bend into a full
+intersection; the intersection's deck laid a sidewalk patch (the cream quad), and its
+approach trim swallowed the tiny edges either side, which is where the ribbon vanished.
+
+The fix is to test the endpoint **in metres**: `ENDPOINT_EPSILON` = 1 mm, three orders of
+magnitude above the float32 noise and three below the smallest real T-junction offset.
+
+| Metric | before | **after** |
+|---|---:|---:|
+| `world.roads.intersections` | 71 | **47** |
+| `world.roads.spans` | 161 | **188** |
+| `world.roads.triangles` | 67,156 | **65,752** |
+
+Read the 47 against the **pre-park baseline of 59**: the fix removes 12 phantom decks that
+were already sitting on ordinary city streets before the park existed. Everything else is
+unchanged — crosswalks 122, signals 41, stop signs 81, `roads.props` 340, curvature
+`{curvedEdges 80, maxTurnDeg 28.96, maxStreetTurnDeg 5.589, maxTrim 11.92}`, footpaths
+`{edges 50, length 204.8}`.
+
+The general lesson, which applies to any future authored polyline: **a tolerance that is
+relative to edge length is not a tolerance on a graph with mixed edge lengths.** The lattice's
+24–48 m edges hid this for four phases.
 
 ---
 
@@ -1070,6 +1162,8 @@ no new geometry family is introduced. `geometries` and `textures` counts are unc
 | Building plinths on levelled pads (~60 × 16) | C | +960 | +960 |
 | Bellflower Park dressing: spiral path ribbon + pavilion | C | +1,400 | +1,400 |
 | — ribbon **measured** (50 edges, 204.8 m, no pavilion yet) | C | **+2,128** | **+2,128** |
+| — hill planting **measured** (§C.8, +67 props) | C | — | **+6,129** |
+| — phantom-deck fix **measured** (§C.8, road row 67,156 → 65,752) | R | — | **−1,404** |
 | **C subtotal** | | **+2,360** | **+2,360** |
 | Terrain (resolution unchanged) | H | 0 | 0 |
 | **TOTAL** | | **+10,140** | **+8,490** |
@@ -1084,6 +1178,21 @@ mobile**, not just the frame total. If the road row goes over 20,000, the reclai
 row, per §6.3 rule 8) is: drop the alley ribbon's two 0.80 m verge bands on mobile — a lane's
 verges are flush with the running surface, so merging them into the travel quad is invisible
 and saves ~40 % of the alley ribbon.
+
+> **Open defect — `district:hilltop` is over the mobile triangle budget.** Measured on the
+> live world: **381,091 / 300,000**. This is not caused by the park planting and must not be
+> attributed to it: with the planting stashed out, the same capture reads **370,123**, so
+> Phase 5 adds 3.3 % to an overrun that was already 23 % over. It landed unmeasured with the
+> hill itself, because that phase verified only the spawn captures. The gating spawn states
+> are comfortable — desktop 449,431 / 750,000 and mobile 276,578 / 300,000 — so this is a
+> vantage-specific failure: standing on the crest puts the whole planted lawn plus the
+> downtown skyline in one frustum.
+>
+> **It is deliberately not fixed here.** The remedy is a renderer/LOD change — either a
+> mobile-only draw-distance cull on prop chunks (fog is 190 → 620, so a ~260 m cull would pop
+> only faintly) or passing `density < 1` to `buildScatter` on mobile, a parameter that already
+> exists and that `World.ts` currently never passes. Both are worth measuring against each
+> other, and neither belongs in a planting diff. Track as its own change.
 
 ### E.3 CPU / world build
 
@@ -1311,10 +1420,11 @@ landable edit.
    placement and marking.
 7. Pad levelling with a ≤ 0.60 m plinth skirt, ≤ 1.20 m step, reject beyond (§C.7 item 1).
 8. `placeVenues`: claim by zone eligibility then rank (§D.6).
-9. Bellflower Park content: ~~the spiral `path` polyline~~ **landed**; pavilion, pond,
-   bandstand and hill planting still open. Note `VENUE_ZONES.pavilion` is `['park',
-   'residential']` but `Zoning.ts` skips plot enumeration for park blocks, so the pavilion
-   needs a placement route that does not go through plots.
+9. Bellflower Park content: ~~the spiral `path` polyline~~ **landed**; ~~hill planting~~
+   **landed** (§C.8 — it is a `ScatterField` change, not a `CityDistrict` one); pavilion, pond
+   and bandstand still open. Note `VENUE_ZONES.pavilion` is `['park', 'residential']` but
+   `Zoning.ts` skips plot enumeration for park blocks, so the pavilion needs a placement route
+   that does not go through plots.
 10. Publish `world.zoning` (§F.3).
 
 ### Owner H — `worldMap.ts`, `Terrain.ts`, `Game.ts`, `World.ts`

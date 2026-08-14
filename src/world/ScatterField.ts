@@ -3,6 +3,7 @@ import { createSeededRandom } from '../utils/random';
 import { AssetLibrary, GeometryBatch, ModelAsset } from './AssetLibrary';
 import type { HittableKind, HittablePlacement } from './HittableProps';
 import { clamp01, createFbm, smoothstep } from './noise';
+import { cityParkRect, parkMaskAt } from './RoadNetwork';
 import {
   FIELDS,
   WORLD,
@@ -137,6 +138,14 @@ type SampleContext = {
   city: number;
   field: number;
   roadDistance: number;
+  /**
+   * How far inside a city park this sample is, 0 outside. Every `weight` below
+   * gates on `city`, and `cityMaskAt` is a flat 1.0 across the whole district
+   * interior — including the 96 x 96 park. That is why Bellflower Hill landed
+   * bald: the test that correctly keeps trees out of the streets rejected the
+   * lawn with them. A park is city AND plantable, which no single scalar says.
+   */
+  park: number;
 };
 
 /**
@@ -167,6 +176,20 @@ type Layer = {
   tilt: number;
   models: readonly string[];
   weight: (context: SampleContext) => number;
+  /**
+   * Weight inside a city park, ADDED to `weight` rather than replacing it and
+   * already scaled by `context.park` at the call site.
+   *
+   * Added, not branched, because `weight` is already zero everywhere a park can
+   * be — every layer gates on `city`, and a park is city 1.0 — so the sum needs
+   * no `if` and cannot produce a seam at the park's feathered edge.
+   *
+   * **Absent means "does not belong in a municipal park", and that is a
+   * deliberate answer for four of the seven layers**, not an omission: rocks,
+   * outcrops and deadwood read as neglect on a mown lawn, and a park that
+   * scatters fallen logs looks abandoned rather than green.
+   */
+  park?: (context: SampleContext) => number;
   pick?: (context: SampleContext, random: () => number) => string;
   /**
    * Props big enough to walk into become colliders. Receives the prop's actual
@@ -211,6 +234,20 @@ function woodlandDensity(x: number, z: number): number {
   return clamp01(clusterNoise(x * 0.0062, z * 0.0062) * 0.5 + 0.5);
 }
 
+/**
+ * Distance from Bellflower Hill's summit, or Infinity when there is no park.
+ *
+ * Derived from `cityParkRect()` rather than written down, because the dome in
+ * `worldMap.landformsAt` is the circle inscribed in that rectangle and the two
+ * are already documented as not being allowed to drift apart. Hard-coding
+ * (-198, -160) here would be a third place to keep in step.
+ */
+function parkCrestDistance(x: number, z: number): number {
+  const park = cityParkRect();
+  if (!park) return Infinity;
+  return Math.hypot(x - (park.x0 + park.x1) / 2, z - (park.z0 + park.z1) / 2);
+}
+
 const LAYERS: readonly Layer[] = [
   {
     id: 'trees',
@@ -226,6 +263,22 @@ const LAYERS: readonly Layer[] = [
       const cluster = smoothstep(0.44, 0.84, woodlandDensity(c.x, c.z));
       const moist = smoothstep(0.6, -0.3, c.dryness);
       return clamp01(cluster * (0.3 + 0.7 * moist));
+    },
+    /**
+     * A park's trees are PLANTED, so they read as planted: an even lawn density
+     * instead of the woodland's clustered one, and thinning toward the crest so
+     * the hill stays a hill you can see over rather than a wood you are inside.
+     *
+     * `crest` runs 0 at the skirt to 1 on the plateau, and its inner edge is
+     * `PARK_PATH_INNER_RADIUS` — where the spiral stops climbing. So the summit
+     * the path delivers you to is a clearing at 18 % of the skirt's density,
+     * which is what makes 204.8 m of walking worth doing and what leaves the
+     * crest free for the pavilion (§C.9).
+     */
+    park: (c) => {
+      if (c.slope > 0.4) return 0;
+      const crest = smoothstep(26, 12, parkCrestDistance(c.x, c.z));
+      return 0.5 * (1 - 0.82 * crest);
     },
     pick: (c, random) => {
       const roll = random();
@@ -256,6 +309,16 @@ const LAYERS: readonly Layer[] = [
       const dry = smoothstep(-0.4, 0.5, c.dryness);
       return clamp01(smoothstep(0.4, 0.8, scrub) * (0.25 + 0.6 * dry));
     },
+    /**
+     * Bedding, not scrub — so it keeps the wild layer's patchiness but at a
+     * higher frequency, which is what makes a planted bed read as a bed rather
+     * than as the meadow leaking over the kerb. No crest term: low planting on
+     * the summit does not block the view the climb is for.
+     */
+    park: (c) => {
+      const bed = clamp01(scrubNoise(c.x * 0.05 + 11, c.z * 0.05 - 27) * 0.5 + 0.5);
+      return 0.55 * smoothstep(0.36, 0.72, bed);
+    },
   },
   {
     id: 'tufts',
@@ -281,6 +344,14 @@ const LAYERS: readonly Layer[] = [
       // Everywhere, but noticeably thicker in the moist meadow.
       return clamp01(0.34 + 0.34 * smoothstep(0.5, -0.4, c.dryness) - c.field * 0.5);
     },
+    /**
+     * Sparse on purpose — a fifth of the meadow's rate. Park grass is MOWN, and
+     * the tuft models are the coarse-leaf punctuation that reads as unmown; at
+     * meadow density they would turn the lawn into rough. What this rate buys is
+     * a silhouette break every few metres so the mown ground is not a flat plane
+     * of one green, which is the same job the layer does out in the country.
+     */
+    park: () => 0.07,
   },
   {
     id: 'flowers',
@@ -309,6 +380,20 @@ const LAYERS: readonly Layer[] = [
       const cluster = clamp01(scrubNoise(c.x * 0.14 - 12, c.z * 0.14 + 63) * 0.5 + 0.5);
       const bloom = smoothstep(0.4, 0.74, patch) * (0.35 + 0.85 * smoothstep(0.42, 0.82, cluster));
       return clamp01(bloom * smoothstep(0.72, -0.35, c.dryness));
+    },
+    /**
+     * The park's loudest layer, and the only one that gets DENSER toward the
+     * crest. The meadow version gates on `dryness` and on two noise bands so
+     * blossom appears where blossom would grow; a flower bed is the opposite
+     * claim — someone chose this spot — so the noise here only decides bed
+     * shape, and the crest term makes the top of the climb the most colourful
+     * place in the district. Bellflower Park is named after them.
+     */
+    park: (c) => {
+      if (c.slope > 0.4) return 0;
+      const bed = clamp01(scrubNoise(c.x * 0.07 - 63, c.z * 0.07 + 8) * 0.5 + 0.5);
+      const crest = smoothstep(30, 10, parkCrestDistance(c.x, c.z));
+      return (0.3 + 0.45 * crest) * smoothstep(0.3, 0.66, bed);
     },
   },
   {
@@ -504,6 +589,7 @@ export function buildScatter(library: AssetLibrary, density = 1): ScatterOutput 
           city: cityMaskAt(px, pz),
           field: fieldMaskAt(px, pz),
           roadDistance: roadDistanceAt(px, pz),
+          park: parkMaskAt(px, pz),
         };
         // Hard paving gate, applied centrally rather than per layer: a layer's
         // `roadDistance` threshold is an AESTHETIC spacing preference, and no
@@ -512,7 +598,12 @@ export function buildScatter(library: AssetLibrary, density = 1): ScatterOutput 
         // after every roll is drawn, so rejecting here cannot re-phase the
         // sequence and shift the rest of the layer.
         if (!plantableAt(px, pz)) continue;
-        if (roll > layer.weight(context)) continue;
+        // Wild weight plus park weight. `weight` is already 0 anywhere `park`
+        // is non-zero (every layer rejects on `city`, and a park is city 1.0),
+        // so the sum needs no branch and produces no seam where the park mask
+        // feathers out. See `Layer.park`.
+        const parkWeight = layer.park && context.park > 0 ? layer.park(context) * context.park : 0;
+        if (roll > layer.weight(context) + parkWeight) continue;
 
         // `pick` draws more than once; hand it the two rolls already reserved
         // for this candidate so model choice stays varied and deterministic.
