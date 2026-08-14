@@ -9,6 +9,7 @@
 
 import type { NpcAppearance, NpcRole, PaletteBook } from '../characters/NpcAppearance';
 import { makeAppearance, NPC_ROLES } from '../characters/NpcAppearance';
+import type { VenueKind } from '../world/VenueCatalogue';
 
 export type Rng = () => number;
 
@@ -38,6 +39,33 @@ export interface NpcSpec {
   /** §1.5: capsule radius 0.55 x sizeScale, height 1.40 x sizeScale. */
   readonly radius: number;
   readonly height: number;
+  /**
+   * Set only on the eight AUTHORED residents (`characters/TownCast.ts`).
+   * `undefined` on every anonymous agent, and that asymmetry is the whole point:
+   * a resident is seated at her venue before the crowd is placed, sorts ahead of
+   * the crowd for render slots, and greets the player. Nothing reads `name` for
+   * display — no on-screen name text ships in this PR (GAME_DESIGN §12.1).
+   */
+  readonly resident?: {
+    readonly name: string;
+    readonly title: string;
+    readonly venue: VenueKind;
+  };
+  /**
+   * Where a resident belongs, in world units — her venue's door apron and, when
+   * the shell registered them, the anchors she works and socialises at. The
+   * director turns these into sidewalk nodes (it owns the nav graph; `World`
+   * does not), which is why they are points and not node ids.
+   */
+  readonly seat?: {
+    readonly door: { readonly x: number; readonly z: number };
+    /** Door-apron yaw — the way you face stepping out of the shop. */
+    readonly face?: number;
+    readonly work?: { readonly x: number; readonly z: number };
+    readonly social?: { readonly x: number; readonly z: number };
+  };
+  /** Resolved from `seat.social`. -1 (or absent) falls back to the anchor search. */
+  readonly socialNode?: number;
 }
 
 /** Distance tier. §7.3: T0 <12, T1 12-40, T2 40-90, T3 >90 or off-screen. */
@@ -97,6 +125,22 @@ export class Npc {
   crossingWait = 0;
   /** True while the current path edge cuts a carriageway. */
   crossing = false;
+
+  // --- greeting (residents only) -------------------------------------------
+  /**
+   * Seconds left in the current greeting, 0 when not greeting. Counts down; the
+   * mitten flap and the bob are driven off it, so one number is the whole state.
+   */
+  greetTimer = 0;
+  /**
+   * Seconds until this resident may greet again. It suppresses the REPEAT bob
+   * and squeak only — a resident on cooldown still turns to face the player and
+   * holds a soft idle, because a townsperson who ignores you reads as rejection
+   * to a five-year-old (GAME_DESIGN §12).
+   */
+  greetCooldown = 0;
+  /** Heading the greeting is easing toward — the bearing to the player. */
+  greetHeading = 0;
 
   // --- rendering -----------------------------------------------------------
   tier: NpcTier = 3;

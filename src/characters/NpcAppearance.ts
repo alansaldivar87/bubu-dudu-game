@@ -339,7 +339,7 @@ export function reservedMargin(hex: string, book: PaletteBook): number {
 // Species tables — silhouette, not markings (ART_BIBLE §10.2 rule 2)
 // ---------------------------------------------------------------------------
 
-interface SpeciesShape {
+export interface SpeciesShape {
   readonly ear: EarShape;
   readonly muzzle: MuzzleShape;
   readonly tail: TailShape;
@@ -407,6 +407,23 @@ const EAR_MORPH: Record<EarShape, readonly [number, number, number, number]> = {
   tuft: [0.6, 1.3, 0.48, -0.3],
   none: [0.0001, 0.0001, 0.0001, 0],
 };
+
+/**
+ * The two tables above, opened up for AUTHORED residents.
+ *
+ * `TownCast.ts` writes its eight appearance literals by hand — it must not call
+ * `makeAppearance`, or every authored resident would re-phase the generator and
+ * `auditPalette` would be auditing a different crowd. It still has to agree with
+ * the renderer about what a `round` ear or a `deer` silhouette IS, so it reads
+ * the same tables instead of restating their numbers.
+ */
+export function speciesShapeOf(species: Species): SpeciesShape {
+  return SPECIES_SHAPE[species];
+}
+
+export function earMorphOf(ear: EarShape): readonly [number, number, number, number] {
+  return EAR_MORPH[ear];
+}
 
 // ---------------------------------------------------------------------------
 // Roles -> job-naming accessory (ART_BIBLE §10.2 rule 4)
