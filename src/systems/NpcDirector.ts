@@ -84,6 +84,8 @@ export interface NpcFrameContext {
   readonly reducedMotion?: boolean;
   /** Screenshot pause: brains stop, the frame still renders. */
   readonly paused?: boolean;
+  /** Calm switch (GAME_DESIGN §12.7): animated motion removed, meaning kept. */
+  readonly calm?: boolean;
   /** Local hour 0..24. Defaults to noon, the only preset baselines are shot in. */
   readonly hour?: number;
   readonly mobile?: boolean;
@@ -1313,6 +1315,9 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
   let diagnostics: NpcDiagnostics = {
     simulated: 0,
     rendered: 0,
+    named: 0,
+    namedRendered: 0,
+    greeting: 0,
     drawCalls: 0,
     triangles: 0,
     tierCounts: [0, 0, 0, 0],
@@ -1412,6 +1417,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
       npc.velocityZ = 0;
       npc.activity = 'idle';
       agents.push(npc);
+      residents.push(npc);
       brains.push(createSeededRandom((NPC_STREAM_OFFSET + spec.id * 7919) >>> 0));
       archetypes.add(archetypeKey(npc.appearance));
     }
@@ -1421,6 +1427,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     agents.length = 0;
     brains.length = 0;
     archetypes.clear();
+    residents.length = 0;
 
     seatResidents();
 
@@ -1702,6 +1709,20 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     return THREE.MathUtils.clamp(Math.min(elapsed / 0.22, remaining / 0.3), 0, 1);
   }
 
+  /** See `NpcSystem.greetNear` — the Wave button's reach, not the normal path. */
+  function greetNear(x: number, z: number, radius: number): number {
+    let began = 0;
+    for (let i = 0; i < agents.length; i += 1) {
+      const npc = agents[i];
+      if (!npc.spec.resident) continue;
+      // Mid-greeting residents are already answering; nothing new begins.
+      if (npc.greetTimer > 0) continue;
+      if (Math.hypot(npc.x - x, npc.z - z) > radius) continue;
+      if (startGreeting(i)) began += 1;
+    }
+    return began;
+  }
+
   // -------------------------------------------------------------------------
   // Render
   // -------------------------------------------------------------------------
@@ -1888,9 +1909,14 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
       }
     }
 
-    nearCandidates.sort((a, b) => agents[a].distanceToCamera - agents[b].distanceToCamera);
-    midCandidates.sort((a, b) => agents[a].distanceToCamera - agents[b].distanceToCamera);
-    farCandidates.sort((a, b) => agents[a].distanceToCamera - agents[b].distanceToCamera);
+    // Residents sort ahead of the crowd inside their tier (`NpcDiagnostics.
+    // namedRendered`): the render budget drops strangers before it drops the cast.
+    const residentsFirst = (a: number, b: number) =>
+      (agents[b].spec.resident ? 1 : 0) - (agents[a].spec.resident ? 1 : 0) ||
+      agents[a].distanceToCamera - agents[b].distanceToCamera;
+    nearCandidates.sort(residentsFirst);
+    midCandidates.sort(residentsFirst);
+    farCandidates.sort(residentsFirst);
 
     const nearCount = Math.min(nearCandidates.length, lod0.capacity, renderBudget);
     const midCount = Math.min(midCandidates.length, lod1.capacity, Math.max(0, renderBudget - nearCount));
@@ -1900,19 +1926,23 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
       Math.max(0, renderBudget - nearCount - midCount),
     );
 
+    let namedRendered = 0;
     for (let slot = 0; slot < nearCount; slot += 1) {
       const npc = agents[nearCandidates[slot]];
       npc.slot = slot;
+      if (npc.spec.resident) namedRendered += 1;
       writeInstance(lod0, slot, npc, reducedMotion);
     }
     for (let slot = 0; slot < midCount; slot += 1) {
       const npc = agents[midCandidates[slot]];
       npc.slot = slot;
+      if (npc.spec.resident) namedRendered += 1;
       writeInstance(lod1, slot, npc, reducedMotion);
     }
     for (let slot = 0; slot < farCount; slot += 1) {
       const npc = agents[farCandidates[slot]];
       npc.slot = slot;
+      if (npc.spec.resident) namedRendered += 1;
       writeInstance(lod2, slot, npc, reducedMotion);
     }
     commit(lod0, nearCount);
@@ -1932,13 +1962,18 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     }
 
     let waiting = 0;
+    let greeting = 0;
     for (const npc of agents) {
       if (npc.crossingWait > 0) waiting += 1;
+      if (npc.spec.resident && npc.greetTimer > 0) greeting += 1;
     }
 
     diagnostics = {
       simulated: agents.length,
       rendered: nearCount + midCount + farCount,
+      named: residents.length,
+      namedRendered,
+      greeting,
       drawCalls,
       triangles,
       tierCounts: [tierCounts[0], tierCounts[1], tierCounts[2], tierCounts[3]],
@@ -1970,6 +2005,8 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
       renderBudget = Math.max(0, Math.floor(count));
     },
     update,
+    greetNear,
+    residents,
     diagnostics: () => diagnostics,
     dispose,
   };

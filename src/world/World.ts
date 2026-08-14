@@ -12,6 +12,7 @@ import { createNpcSystem, type NpcSystem } from '../systems/NpcDirector';
 import type { Npc } from '../entities/Npc';
 import { ParticleFx } from '../systems/ParticleFx';
 import { createTrafficSystem, type TrafficSystem } from '../systems/TrafficSystem';
+import { indexVenueAnchors, type AnchorIndex } from './AnchorIndex';
 import { AssetLibrary } from './AssetLibrary';
 import { HittableProps, type HittableKind, type PunchResult } from './HittableProps';
 import { COMMERCIAL_MODELS, SUBURBAN_MODELS, buildCity, type CityDiagnostics } from './CityDistrict';
@@ -135,6 +136,8 @@ export type WorldSubsystemStats = {
   hittables: ReturnType<HittableProps['diagnostics']> | null;
   particles: ReturnType<ParticleFx['diagnostics']>;
   vehicles: ReturnType<TrafficSystem['diagnostics']> | null;
+  /** Venue anchor claims (world/AnchorIndex.ts). Null until the city lands. */
+  anchors: ReturnType<AnchorIndex['diagnostics']> | null;
 };
 
 /**
@@ -199,6 +202,12 @@ export class World {
 
   /** §7.3 seams, populated when the city lands. */
   venues: VenueRegistry | null = null;
+  /**
+   * Claimable stools, counters and queue spots over `venues`. Built with the city
+   * and handed to the NPC director, which has queried an `AnchorRegistry` since it
+   * was written without one ever being passed.
+   */
+  anchors: AnchorIndex | null = null;
   placedBuildings: readonly PlacedBuilding[] = [];
 
   private roadMesh: RoadMeshOutput | null = null;
@@ -390,6 +399,7 @@ export class World {
       hittables: this.hittables ? this.hittables.diagnostics() : null,
       particles: this.particles.diagnostics(),
       vehicles: this.fleet ? this.fleet.diagnostics() : null,
+      anchors: this.anchors ? this.anchors.diagnostics() : null,
     };
   }
 
@@ -593,6 +603,8 @@ export class World {
     this.stats.buildings = city.buildings;
     this.stats.cityTriangles = city.triangles;
     this.venues = city.venues;
+    // Before `populateInhabitants`, which hands this to the NPC director.
+    this.anchors = indexVenueAnchors(city.venues);
     this.placedBuildings = city.placedBuildings;
     this.interiors = city.interiors;
     this.cityDiagnostics = city.diagnostics;
@@ -629,6 +641,10 @@ export class World {
       ground,
       seed: WORLD_SEED,
       mobile: this.mobile,
+      // `anchorNode` falls back to `wanderTarget` when this is absent, which is
+      // what the town has done until now: everyone "socialising" at a random
+      // point on the pavement instead of at a bench.
+      anchors: this.anchors ?? undefined,
     });
     this.critters = createCritterSystem({
       scene: this.group,
