@@ -242,7 +242,9 @@ Do your job on that branch, running from ${WARDEN_DIR} (never from ${REPO}):
 2. If and only if it exits 0, land it: push the branch, open the PR with a real title and
    a body that says what a player will notice, then squash-merge and delete the branch.
    One shell command per call. Use GH_TOKEN=$(gh auth token --user alansaldivar87) per
-   command; never gh auth switch.
+   command; never gh auth switch. Run the merge from OUTSIDE any checkout with
+   --repo alansaldivar87/bubu-dudu-game (see your agent brief — inside a checkout it
+   fails after the merge already succeeded, and retrying reports a false failure).
 3. If it fails, do not fix it and do not merge it. Report the failing stage and the tail
    of its output so the next iteration can pick it up.
 

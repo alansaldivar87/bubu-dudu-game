@@ -75,8 +75,15 @@ git -C "<dir>" push origin <branch>
 GH_TOKEN=$(gh auth token --user alansaldivar87) gh pr create --head <branch> --base main --fill
 ```
 ```bash
-GH_TOKEN=$(gh auth token --user alansaldivar87) gh pr merge --squash --delete-branch
+cd <any dir outside the repo> && GH_TOKEN=$(gh auth token --user alansaldivar87) gh pr merge <N> --squash --delete-branch --repo alansaldivar87/bubu-dudu-game
 ```
+
+That last one **must** run from outside any checkout, with `--repo`. Run inside one and
+`--delete-branch` tries to switch the local clone to `main`, which fails with
+`'main' is already used by worktree at ...` — because it is, permanently, by the main
+clone. Worse, it fails *after* the merge has already gone through server-side, so the
+merge looks failed when it succeeded. Never retry a merge on that error: check
+`gh pr view <N> --json state` first, or you will report a failure that did not happen.
 
 `gh`'s active account on this machine is `cgc-church`, which cannot see this private
 repo. Pass `GH_TOKEN` per command rather than running `gh auth switch` — switching is

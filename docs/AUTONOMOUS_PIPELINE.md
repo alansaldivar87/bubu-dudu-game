@@ -55,6 +55,13 @@ commands, so those steps stay explicit shell calls the hooks can inspect. A scri
 pushed from inside node would slip past both. That hook also blocks the *entire* chained
 command, so never chain a commit onto a push — the commit dies with it.
 
+**Merge from outside the repo.** `gh pr merge --delete-branch` run inside any checkout
+tries to switch the local clone to `main` and dies with `'main' is already used by
+worktree at ...` — the main clone holds `main` permanently. It fails *after* the
+server-side merge succeeds, so the error is a lie about the outcome. Always merge from a
+directory outside the repo with `--repo alansaldivar87/bubu-dudu-game`, and on that error
+check `gh pr view <N> --json state` rather than retrying.
+
 **`gh` account.** The machine default is `cgc-church`, which cannot see this private repo.
 Pass `GH_TOKEN=$(gh auth token --user alansaldivar87)` per command rather than
 `gh auth switch`, which is global and would yank the account out from under every other
