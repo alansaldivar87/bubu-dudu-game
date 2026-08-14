@@ -39,17 +39,32 @@
       "port": 5189
     },
     {
-      // A server for LOOKING at the game, not for verifying it. Point it at a
-      // clean checkout of origin/main (e.g. .claude/worktrees/warden) when Alan
-      // wants to see the integrated whole rather than one branch's change.
-      //
-      // 5190 on purpose: 5188/5189 belong to interactive sessions and the night
-      // shift's gate takes 5200-5260, so a showroom server can sit here for hours
-      // without colliding with anything or being mistaken for a gate run.
-      "name": "bubu-dudu-showroom",
+      // Second side port, for when 5188 AND 5189 are both held by servers for
+      // other checkouts (parallel agent sessions). Same rules as 5189.
+      "name": "bubu-dudu-alt",
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev", "--", "--port", "5190"],
       "port": 5190
+    },
+    {
+      // A server for LOOKING at the integrated game, on 5191.
+      //
+      // `--prefix` is the point: every other entry serves THIS clone, which is
+      // usually mid-edit and several commits behind. This one serves the warden
+      // worktree, which sits clean on origin/main -- so what you see is the
+      // merged whole, not one session's work in progress.
+      "name": "bubu-dudu-showroom",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        ".claude/worktrees/warden",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5191"
+      ],
+      "port": 5191
     }
   ]
 }

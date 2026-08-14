@@ -213,13 +213,19 @@ export class VoiceBank {
     return this.utterances;
   }
 
-  /** Hand over the unlocked context; decoding starts here and runs in background. */
-  attach(context: AudioContext): void {
+  /**
+   * Hand over the unlocked context; decoding starts here and runs in background.
+   * `destination` lets the caller park the voice on a shared bus (AudioSystem
+   * puts it on the SFX bus so the settings panel's Sound slider actually moves
+   * the babble too, instead of leaving voices pinned at full behind a fader
+   * that claims to control them).
+   */
+  attach(context: AudioContext, destination?: AudioNode): void {
     if (this.context === context) return;
     this.context = context;
     this.output = context.createGain();
     this.output.gain.value = 1;
-    this.output.connect(context.destination);
+    this.output.connect(destination ?? context.destination);
     void this.decodeAll();
   }
 

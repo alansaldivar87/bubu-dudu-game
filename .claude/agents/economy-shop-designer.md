@@ -54,8 +54,8 @@ buying something cute with it.
   occupy the same slots and are granted, never sold.
 - Every item ships in **at least 4 colourways** — recolouring is the cheapest fun in the
   game and this audience will use all of them.
-- Colours come from the ART_BIBLE palette. `PaletteBook.reserved` colours are off-limits so
-  a player can never accidentally dress as Bubu or Dudu.
+- Colours come from the ART_BIBLE palette. `PaletteBook.reserved` ships empty since the
+  2026-08-13 owner override — hero cream/tan colourways are allowed in the catalogue.
 
 ## Deliverable format
 

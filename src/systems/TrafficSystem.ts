@@ -11,7 +11,7 @@ import type {
   Vec2,
 } from '../world/RoadNetwork';
 import { signalPhase } from '../world/RoadSigns';
-import { buildVehicleCatalog } from '../vehicles/VehicleCatalog';
+import { buildRiderVariants, buildVehicleCatalog } from '../vehicles/VehicleCatalog';
 import { createOutlineMaterial, pixelScaleFor } from '../world/outline/OutlineMaterial';
 import { bakeOutlineNormals } from '../world/outline/outlineNormals';
 import { LID_FLOOR, blinkLid, blinkPhase } from '../characters/blink';
@@ -21,10 +21,16 @@ import { LID_FLOOR, blinkLid, blinkPhase } from '../characters/blink';
  * [VehicleCatalog.ts](../vehicles/VehicleCatalog.ts)) driving the road network
  * lawfully.
  *
- * Rendering: ONE `THREE.BatchedMesh` holds every body and every wheel — ten unique
- * geometries, ~100 instances, one draw call (+1 in the shadow pass). Wheels are
- * separate instances of a per-model wheel geometry so they can spin. A second,
- * mirrored BatchedMesh draws the fleet's cartoon ink (`outline` option).
+ * Rendering: ONE `THREE.BatchedMesh` holds every body, every wheel and every
+ * rider — ten vehicle geometries + six rider figures, ~150 instances, one draw
+ * call (+1 in the shadow pass). Wheels are separate instances of a per-model
+ * wheel geometry so they can spin; riders are instances of the shared seated
+ * figures from `buildRiderVariants()`, parented to the body matrix each frame.
+ * A second, mirrored BatchedMesh draws the fleet's cartoon ink (`outline` option).
+ *
+ * Occupancy: the driver seat is always filled (a scooter cannot ride itself);
+ * extra seats fill with seeded probability so the fleet reads as townsfolk going
+ * places, not a parade.
  *
  * Driving law, all read from the public `RoadNetwork` API (this module never
  * touches signal-head placement or NPC crossing logic — it *consumes*
@@ -65,6 +71,8 @@ const HIGHWAY_CRUISE_FACTOR = 2.1;
 /** How far past the crosswalk band a pedestrian still counts as "in" it. */
 const PED_ALONG_MARGIN = 0.9;
 const PED_ACROSS_MARGIN = 0.8;
+/** Chance each non-driver seat is occupied at spawn (driver seats always are). */
+const PASSENGER_CHANCE = 0.55;
 
 interface Lane {
   readonly index: number;
@@ -97,6 +105,14 @@ interface Lane {
 
 type WaitCause = 'none' | 'signal' | 'stop' | 'ped' | 'gap';
 
+interface AgentRider {
+  /** Index into the model's `seats`. */
+  readonly seat: number;
+  /** Index into the rider variant pool (for diagnostics/triangle accounting). */
+  readonly variant: number;
+  readonly instance: number;
+}
+
 interface Agent {
   model: number;
   lane: number;
@@ -120,6 +136,7 @@ interface Agent {
   readonly outlineBodyInstance: number;
   readonly outlineWheelInstances: readonly number[];
   readonly outlineEyeInstance: number;
+  readonly riders: readonly AgentRider[];
 }
 
 export interface TrafficSystemOptions {
@@ -148,6 +165,8 @@ export interface TrafficDiagnostics {
   waitingAtSignal: number;
   waitingAtStop: number;
   yieldingToPedestrians: number;
+  /** Townsfolk seated across the fleet — drivers plus passengers. */
+  riders: number;
   drawCalls: number;
   triangles: number;
   /** Whether the fleet's ink pass is drawing (its cost is in the rows above). */
@@ -196,6 +215,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   const { roads, ground } = options;
   const rng = createSeededRandom(options.seed + TRAFFIC_STREAM_OFFSET);
   const catalog = buildVehicleCatalog();
+  const riderVariants = buildRiderVariants();
   const crosswalks = roads.crosswalks();
 
   // -------------------------------------------------------------------------
@@ -341,7 +361,14 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
     indexBudget += model.wheel.getIndex()!.count;
     indexBudget += model.eyes.getIndex()!.count;
   }
-  const maxInstances = fleetSize * 6; // body + eyes + up to four wheels each.
+  for (const variant of riderVariants) {
+    vertexBudget += variant.geometry.getAttribute('position').count;
+    indexBudget += variant.geometry.getIndex()!.count;
+  }
+  let maxSeats = 0;
+  for (const model of catalog) maxSeats = Math.max(maxSeats, model.seats.length);
+  // Body + eyes + up to four wheels + a rider per seat, each.
+  const maxInstances = fleetSize * (6 + maxSeats);
   const ramp = createToonRamp();
   const material = new THREE.MeshToonMaterial({ vertexColors: true, gradientMap: ramp, fog: true });
   const batched = new THREE.BatchedMesh(maxInstances, vertexBudget, indexBudget, material);
@@ -360,6 +387,10 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         model.eyes.getIndex()!.count +
         model.wheel.getIndex()!.count * model.wheelSlots.length) /
       3,
+  }));
+  const riderGeometryIds = riderVariants.map((variant) => ({
+    geometry: batched.addGeometry(variant.geometry),
+    triangles: variant.geometry.getIndex()!.count / 3,
   }));
 
   // --- Ink -------------------------------------------------------------------
@@ -463,6 +494,19 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
     }
     const ids = geometryIds[modelIndex];
     const inkIds = outlineBatch ? outlineIds[modelIndex] : null;
+    // Seat the townsfolk: the driver always, extra seats by seeded coin flip,
+    // rotating variants so a full cabin never seats identical twins.
+    const riders: AgentRider[] = [];
+    const firstVariant = Math.floor(rng() * riderVariants.length);
+    model.seats.forEach((_, seatIndex) => {
+      if (seatIndex > 0 && rng() >= PASSENGER_CHANCE) return;
+      const variant = (firstVariant + riders.length) % riderVariants.length;
+      riders.push({
+        seat: seatIndex,
+        variant,
+        instance: batched.addInstance(riderGeometryIds[variant].geometry),
+      });
+    });
     const agent: Agent = {
       model: modelIndex,
       lane: lane.index,
@@ -487,6 +531,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         ? model.wheelSlots.map(() => outlineBatch!.addInstance(inkIds.wheel))
         : [],
       outlineEyeInstance: inkIds ? outlineBatch!.addInstance(inkIds.eyes) : -1,
+      riders,
     };
     agent.nextLane = pickNextLane(agent, agent.lane);
     agents.push(agent);
@@ -663,6 +708,11 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   const wheelMatrix = new THREE.Matrix4();
   const eyeLid = new THREE.Matrix4();
   const eyeMatrix = new THREE.Matrix4();
+  const riderLocal = new THREE.Matrix4();
+  const riderMatrix = new THREE.Matrix4();
+  const riderPosition = new THREE.Vector3();
+  const riderScale = new THREE.Vector3();
+  const identityQuat = new THREE.Quaternion();
 
   /**
    * Integrated on `delta`, and only while the sim is running: reduced motion and
@@ -786,6 +836,21 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         batched.setMatrixAt(agent.wheelInstances[i], wheelMatrix);
         if (outlineBatch) outlineBatch.setMatrixAt(agent.outlineWheelInstances[i], wheelMatrix);
       });
+
+      // Riders inherit the body matrix (so they bob with it) plus a small
+      // per-seat bounce, phase-offset by seat so a full bus jiggles unevenly.
+      for (const rider of agent.riders) {
+        const seat = model.seats[rider.seat];
+        const bounce =
+          reducedMotion || agent.v < 0.3
+            ? 0
+            : 0.02 * Math.sin(agent.s * 2.6 + rider.seat * 1.9) * Math.min(1, agent.v);
+        riderPosition.set(seat.x, seat.y + bounce, seat.z);
+        riderScale.setScalar(seat.scale);
+        riderLocal.compose(riderPosition, identityQuat, riderScale);
+        riderMatrix.copy(matrix).multiply(riderLocal);
+        batched.setMatrixAt(rider.instance, riderMatrix);
+      }
     }
   }
 
@@ -830,6 +895,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
       let atSignal = 0;
       let atStop = 0;
       let forPeds = 0;
+      let riders = 0;
       let triangles = 0;
       for (const agent of agents) {
         if (agent.v > 0.15) moving += 1;
@@ -837,7 +903,9 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         if (agent.waitCause === 'signal') atSignal += 1;
         if (agent.waitCause === 'stop') atStop += 1;
         if (agent.waitCause === 'ped') forPeds += 1;
+        riders += agent.riders.length;
         triangles += geometryIds[agent.model].triangles;
+        for (const rider of agent.riders) triangles += riderGeometryIds[rider.variant].triangles;
       }
       return {
         count: agents.length,
@@ -846,6 +914,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         waitingAtSignal: atSignal,
         waitingAtStop: atStop,
         yieldingToPedestrians: forPeds,
+        riders,
         drawCalls: outlineBatch ? 2 : 1,
         triangles: Math.round(outlineBatch ? triangles * 2 : triangles),
         outlined: outlineBatch !== null,
@@ -908,6 +977,7 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
         model.wheel.dispose();
         model.eyes.dispose();
       }
+      for (const variant of riderVariants) variant.geometry.dispose();
     },
   };
 }
