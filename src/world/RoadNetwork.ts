@@ -579,6 +579,147 @@ export function cityParkRect(): { x0: number; x1: number; z0: number; z1: number
 }
 
 // ---------------------------------------------------------------------------
+// Bellflower Park's spiral path (§C.9)
+//
+// The hill is a 21.2 % dome (`worldMap.landformsAt`). Nothing at that grade is
+// walkable under §C.5's 8 % cap, so the path does not climb it — it WINDS round
+// it, trading 39 m of radius for 1.5 turns of arc and paying 210 m of walking
+// for a 4.19 m climb. That is the whole reason the path exists as authored
+// geometry rather than as a straight line the ribbon happens to drape.
+//
+// It is a `path`-class road in the graph, not a decorative strip, for exactly
+// the reason the service alleys are `lane`-class (§D.3): pushing it into `raw`
+// buys the ribbon, the deck, the distance field, the walk network and NPC
+// routing in one move, and every one of those systems stays ignorant that a
+// footpath is a different kind of thing from a street.
+// ---------------------------------------------------------------------------
+
+/** Where the spiral stops. Inside this the crest is a plateau, not a path. */
+const PARK_PATH_INNER_RADIUS = 12.0;
+/** Angular sweep. 1.5 turns — see the grade note on `bellflowerPathPolyline`. */
+const PARK_PATH_SWEEP = 3 * Math.PI;
+/** Longest chord the resampler emits. */
+const PARK_PATH_MAX_CHORD = 6.0;
+/**
+ * Shortest chord the resampler emits. Without it the forced final vertex lands
+ * 2 cm from its anchor, and a 2 cm graph edge has an ill-conditioned direction:
+ * its bearing swings freely, which showed up as a 21° joint on a polyline whose
+ * turn cap is 11.5°. Under this length the vertex is dropped, except for the
+ * terminal one, which REPLACES its predecessor so the spiral still ends on the
+ * curve rather than one chord short of it.
+ */
+const PARK_PATH_MIN_CHORD = 1.0;
+/**
+ * The FIRST chord is longer, and the reason is the walk network, not the look.
+ *
+ * `buildSidewalkGraph` trims a shared-surface run back by the crossing road's
+ * half right-of-way so its terminal node does not land in the carriageway — and
+ * it drops the run outright when the trim is longer than the edge. A 6 m first
+ * chord against a street's 9.00 half-ROW would therefore delete the run on the
+ * one path edge that touches the junction, and with it the only link the corner
+ * loop could have used: 205 m of drawn footpath, unreachable on foot. The lead
+ * is derived from the profile rather than written out so it tracks §1.6.
+ */
+const PARK_PATH_LEAD_CHORD = PROFILES.street.rightOfWay / 2 + 4.0;
+/**
+ * Largest heading change between consecutive chords, radians. **This constant is
+ * a grade control, not a smoothness preference.**
+ *
+ * A chord cuts INSIDE the arc it spans, so the radius along it dips by the
+ * sagitta and comes back. Over a chord subtending angle `φ` the sagitta is
+ * `r·φ²/8`, which means the radial rate at the chord's ENDS is inflated by
+ * `4·sagitta/L = φ/2` above the curve's true `dr/dl`. The spiral's true radial
+ * fraction is only 0.129, so at `φ = 0.35` the ends run at `0.129 + 0.175`,
+ * i.e. 2.4× the true grade — and `gradeReport` samples the ribbon, not the
+ * curve. That is what convicted 19 samples on the first cut of this path: the
+ * design grade was 2.70 % and the built grade was 6.4 %.
+ *
+ * At 0.20 (11.5°) the inflation is 0.10, the built grade is 3.44 %, and the
+ * joint is still well inside `COLLINEAR_DOT`'s 31.8° so every vertex mitres
+ * instead of becoming a two-leg deck node. Raising it steepens the ribbon
+ * without touching the terrain; see the H note in worldMap.ts's `landformsAt`.
+ */
+const PARK_PATH_MAX_TURN = 0.2;
+/** Dense samples the resampler walks. Fine enough that chord error is < 1 cm. */
+const PARK_PATH_SAMPLES = 720;
+
+/**
+ * The spiral, as a polyline, or null if the park does not exist.
+ *
+ * Parametrised on `s ∈ [0,1]` with **radius linear and angle cubic**:
+ *
+ *     r(s) = 48 − 36·s          θ(s) = 1.5·2π·s³
+ *
+ * The cubic angle is not decoration. `dθ/ds = 0` at `s = 0`, so the path's
+ * tangent where it meets the street is purely RADIAL — it leaves the junction at
+ * (−150, −160) heading due west, exactly continuing the `z = −160` street that
+ * the park truncates, and the first 14 m stay within 2.5 m of that heading. A
+ * spiral parametrised on angle instead would leave the junction TANGENTIALLY,
+ * i.e. running 2.8 m off the `x = −150` carriageway and parallel to it, laying a
+ * footpath down the middle of that street's pavement.
+ *
+ * Grade, sampled against the dome's analytic `|dh/dd| = H·t·sin(πd/R)·π/R`:
+ * the CURVE peaks at 2.16 % near r = 16, where the dome is steepest (17.0 %),
+ * because the spiral trades radius fastest exactly where the dome is shallowest.
+ * The RIBBON is steeper than the curve it approximates — that gap is set by
+ * `PARK_PATH_MAX_TURN`, and it is the number `gradeReport` actually measures.
+ * Built peak is 3.44 % on the dome alone; the park's underlying terrain adds
+ * ~3 %, which is why neither H nor the turn cap has much slack left.
+ */
+function bellflowerPathPolyline(): Polyline | null {
+  const park = cityParkRect();
+  if (!park) return null;
+  const cx = (park.x0 + park.x1) / 2;
+  const cz = (park.z0 + park.z1) / 2;
+  const outer = Math.min(park.x1 - cx, park.z1 - cz);
+  if (outer <= PARK_PATH_INNER_RADIUS + 1) return null;
+
+  const at = (s: number): [number, number] => {
+    const r = outer + (PARK_PATH_INNER_RADIUS - outer) * s;
+    const theta = PARK_PATH_SWEEP * s * s * s;
+    return [cx + r * Math.cos(theta), cz + r * Math.sin(theta)];
+  };
+
+  // Resampled adaptively rather than at a fixed step: a fixed angular step gives
+  // 12 m chords at the rim and 2 m chords at the crest, and a fixed arc step
+  // turns 68° per chord where the spiral tightens. Emitting on whichever budget
+  // runs out first keeps both the chord length and the joint angle bounded.
+  const points: [number, number][] = [at(0)];
+  let anchor = points[0];
+  let heading: number | null = null;
+  let previous = anchor;
+  for (let i = 1; i <= PARK_PATH_SAMPLES; i += 1) {
+    const sample = at(i / PARK_PATH_SAMPLES);
+    const budget = points.length === 1 ? PARK_PATH_LEAD_CHORD : PARK_PATH_MAX_CHORD;
+    const chord = Math.hypot(sample[0] - anchor[0], sample[1] - anchor[1]);
+    const bearing = Math.atan2(sample[1] - anchor[1], sample[0] - anchor[0]);
+    // The lead chord answers to length only: capping its turn would split it and
+    // reintroduce the short first edge it exists to prevent.
+    const turn =
+      heading === null
+        ? 0
+        : Math.abs(Math.atan2(Math.sin(bearing - heading), Math.cos(bearing - heading)));
+    const last = i === PARK_PATH_SAMPLES;
+    if (last || chord >= budget || turn >= PARK_PATH_MAX_TURN) {
+      // Commit the PREVIOUS sample on an over-budget step so the emitted chord is
+      // the last one that fit, not the first one that did not.
+      const vertex = last ? sample : previous;
+      if (Math.hypot(vertex[0] - anchor[0], vertex[1] - anchor[1]) >= PARK_PATH_MIN_CHORD) {
+        points.push(vertex);
+        heading = Math.atan2(vertex[1] - anchor[1], vertex[0] - anchor[0]);
+        anchor = vertex;
+      } else if (last && points.length > 1) {
+        // Too short to stand on its own, but this is the end of the curve: slide
+        // the last vertex onto it rather than leaving the spiral truncated.
+        points[points.length - 1] = vertex;
+      }
+    }
+    previous = sample;
+  }
+  return points;
+}
+
+// ---------------------------------------------------------------------------
 // Curved streets (§B)
 //
 // A curved street is a POLYLINE of straight sub-segments, exactly like a
@@ -913,6 +1054,24 @@ function buildGraph(): Graph {
       profile: 'lane',
       route: alley.route,
     });
+  }
+
+  // §C.9: the park's spiral, on the same terms as the alleys above. Its first
+  // vertex is EXACTLY the `x = -150` / `z = -160` junction, so `addNode` folds it
+  // into the existing node rather than creating a coincident twin, and the path
+  // becomes a fourth leg on a junction that already had three.
+  const parkPath = bellflowerPathPolyline();
+  if (parkPath) {
+    for (let i = 1; i < parkPath.length; i += 1) {
+      raw.push({
+        ax: parkPath[i - 1][0],
+        az: parkPath[i - 1][1],
+        bx: parkPath[i][0],
+        bz: parkPath[i][1],
+        profile: 'path',
+        route: 'park:bellflower',
+      });
+    }
   }
 
   // --- node set: every endpoint plus every proper crossing -------------------
@@ -1699,6 +1858,7 @@ function nearestDistance(x: number, z: number, index: SegmentIndex): number {
 export function roadFieldStats(): {
   segments: number;
   profiles: Record<'highway' | 'arterial' | 'street' | 'lane', number>;
+  footpaths: { edges: number; length: number };
   bucketMax: number;
   distanceQueries: number;
 } {
@@ -1709,6 +1869,18 @@ export function roadFieldStats(): {
     roads.streetSegments,
     roads.laneSegments,
   ];
+  // `path` is absent from `profiles` because it is absent from `CITY_CLASSES`:
+  // footpaths are deliberately not packed into the distance field, so no plot,
+  // plant or NPC placement is pushed away from one. That makes them invisible to
+  // every counter above, which is why they get their own row — otherwise §C.9's
+  // spiral could vanish entirely and no diagnostic would move.
+  let footpathEdges = 0;
+  let footpathLength = 0;
+  for (const edge of roads.edges) {
+    if (edge.profile !== 'path') continue;
+    footpathEdges += 1;
+    footpathLength += edge.length;
+  }
   return {
     segments: packs.reduce((total, pack) => total + pack.segments.length / 4, 0),
     profiles: {
@@ -1717,6 +1889,7 @@ export function roadFieldStats(): {
       street: roads.streetSegments.segments.length / 4,
       lane: roads.laneSegments.segments.length / 4,
     },
+    footpaths: { edges: footpathEdges, length: Math.round(footpathLength * 10) / 10 },
     bucketMax: packs.reduce((most, pack) => Math.max(most, pack.maxPerCell), 0),
     distanceQueries,
   };
@@ -2341,6 +2514,11 @@ function buildSidewalkGraph(): SidewalkGraph {
   // shared surface the walkable line IS the centre line, so a lane gets ONE run
   // at lateral 0, registered under side `0`.
   //
+  // A `path` is the same shape of thing and takes the same treatment: 2.60 of
+  // gravel, no kerb, walkable end to end. Skipping it would make Bellflower
+  // Park's spiral (§C.9) a ribbon nobody can be routed onto — 210 m of drawn
+  // footpath with no pedestrian on it, which is worse than not building it.
+  //
   // Both ends are trimmed back by the crossing road's half right-of-way, which
   // is not cosmetic: an untrimmed run would put its terminal node in the middle
   // of the street's carriageway, and the corner loop below would then measure
@@ -2356,7 +2534,7 @@ function buildSidewalkGraph(): SidewalkGraph {
     return widest;
   };
   for (const edge of roads.edges) {
-    if (edge.profile !== 'lane') continue;
+    if (edge.profile !== 'lane' && edge.profile !== 'path') continue;
     const t0 = majorHalfWidthAt(edge.a) / edge.length;
     const t1 = 1 - majorHalfWidthAt(edge.b) / edge.length;
     if (t1 - t0 < 1e-3) continue;

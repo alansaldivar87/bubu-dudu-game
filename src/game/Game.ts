@@ -106,9 +106,9 @@ const VANTAGES: Record<string, { x: number; z: number }> = {
   'district:boulevard-cross': { x: CITY.centerX + FOOTWAY_CENTRE, z: CITY.centerZ + ROW_HALF + 2 },
   // §C. On the east-west boulevard where it rides over Sunrise Rise, 3.76 m up
   // from the dome alone — the authored relief seen from the road that climbs it.
-  // §F.1's `district:hill` and `district:hilltop` are NOT registered yet: both
-  // frame Bellflower Hill, which lands with the park super-block, and a state
-  // that shows nothing it claims to show is the no-op hook CLAUDE.md bans.
+  // `district:hill` and `district:hilltop` frame the OTHER landform, Bellflower
+  // Hill, and live in `ZONING_STATES` below because they resolve off the park
+  // rectangle rather than off a literal.
   'district:relief': { x: CITY.centerX - 108, z: CITY.centerZ },
   // The footway beside the main street, where the sidewalk graph is busiest.
   'npc-crowd': { x: CITY.centerX - 16, z: CITY.centerZ + FOOTWAY_CENTRE },
@@ -231,6 +231,51 @@ const ZONING_STATES: Record<string, (world: World) => AimedVantage> = {
       // stops and grass starts — and the default 45° photographs the roofs of
       // the street wall behind instead.
       camera: { distance: 14, height: 6.5 },
+    };
+  },
+  // §F.1. The landmark sightline: the park's east entrance, looking west at
+  // Bellflower Hill. `district:park` stands in the same doorway but photographs
+  // the GROUND six metres ahead of it — where paving stops and lawn starts. This
+  // one photographs the horizon, so it is a long lens, not a short one: 26 back
+  // and 11 up puts the whole 96 m dome plus the spiral climbing it inside the
+  // frame, which is the thing a five-year-old is meant to steer towards.
+  //
+  // 3.00 in from the nominal edge, not on it: `x = -150` bows by up to 4.00 (§B),
+  // so standing on the line can put the pair in the gutter of a street that
+  // moved. Three is enough to clear it and still read as "at the gate".
+  'district:hill': () => {
+    const rect = cityParkRect();
+    if (!rect) {
+      throw new Error("Test state 'district:hill': the lattice produced no park super-block");
+    }
+    const centreZ = (rect.z0 + rect.z1) / 2;
+    return {
+      x: rect.x1 - 3,
+      z: centreZ,
+      look: { x: (rect.x0 + rect.x1) / 2, z: centreZ },
+      camera: { distance: 26, height: 11 },
+    };
+  },
+  // §F.1. The crest, looking back east over the town — the reverse of the shot
+  // above, and the one that has to prove the follow camera survives a 21.2 %
+  // lawn. It is the safest point on the dome for that (the ground falls away in
+  // every direction, so the camera's own ground is always BELOW the player's),
+  // which is exactly why it is the baseline: if it clips here, it clips
+  // everywhere, and §C.7's terrain-clearance item is not a maybe.
+  'district:hilltop': () => {
+    const rect = cityParkRect();
+    if (!rect) {
+      throw new Error("Test state 'district:hilltop': the lattice produced no park super-block");
+    }
+    const centreX = (rect.x0 + rect.x1) / 2;
+    const centreZ = (rect.z0 + rect.z1) / 2;
+    return {
+      x: centreX,
+      z: centreZ,
+      look: { x: rect.x1 + 96, z: centreZ },
+      // Low pitch (20°) on purpose: from 5.00 up, a 45° camera photographs the
+      // lawn at the player's feet. The town below is the subject.
+      camera: { distance: 17, height: 6 },
     };
   },
   // ART_BIBLE §7.3/§7.4: the roof-and-wall capture. The frame must contain at
