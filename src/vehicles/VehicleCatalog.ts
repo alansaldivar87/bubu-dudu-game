@@ -16,7 +16,11 @@ import * as THREE from 'three';
  *    reads as toys, not traffic.
  *
  * Every model gets the same face treatment (eyes, pupils, cheeks, smile): the
- * vehicles are characters, so no drivers are modelled.
+ * vehicles are characters — AND they carry townsfolk. Each model declares
+ * `seats` (driver first) in vehicle-local space; `TrafficSystem` fills them with
+ * the seated rider figures from `buildRiderVariants()`. Enclosed bodies use the
+ * classic peg-people toy read: the rider's lower half sinks into the shell and
+ * the head peeks out of the top.
  */
 
 /** Pastel paint, sampled to sit beside the Kenney nature palette and the NPC wardrobe. */
@@ -50,6 +54,26 @@ const PAINT = {
   coral: 0xff8e7a,
   // Rainbow stripes, one entry per band.
   rainbow: [0xff6b6b, 0xffa94d, 0xffe066, 0x8ce99a, 0x74c0fc] as readonly number[],
+} as const;
+
+/**
+ * Rider fur swatches, mirroring `NpcAppearance.ts`'s TOWN_FUR. The hero-family
+ * creams and tans are in the pool since the 2026-08-13 owner override — the cast
+ * is supposed to read like the heroes' world (bears and pandas included), and
+ * the old "never hero-adjacent" ΔE rule is revoked. Only hard rule left: the
+ * repo stays private (CLAUDE.md).
+ */
+const RIDER_FUR = {
+  cream: 0xfff8f0,
+  tan: 0xc89878,
+  cocoa: 0x8a6b4f,
+  espresso: 0x332621,
+  mint: 0xa6e3cb,
+  butter: 0xffd866,
+  lilac: 0xc6b6f0,
+  peach: 0xffbfa0,
+  strawberry: 0xf1738c,
+  sky: 0x8fcbf0,
 } as const;
 
 type Part = { geometry: THREE.BufferGeometry; color: number };
@@ -149,6 +173,18 @@ function wheelGeometry(radius: number, width: number, hubColor: number = PAINT.h
 
 export type VehicleKind = 'car' | 'motorcycle' | 'bicycle';
 
+/**
+ * A rider anchor in vehicle-local space (forward -Z): where a seated figure's
+ * bottom rests. `scale` shrinks the rider to fit the cabin; enclosed shells sit
+ * riders low so only head and ears peek above the bodywork.
+ */
+export interface SeatSlot {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly scale: number;
+}
+
 export interface VehicleModel {
   readonly id: string;
   readonly kind: VehicleKind;
@@ -164,6 +200,87 @@ export interface VehicleModel {
   readonly cruise: number;
   /** Slow, small vehicles keep off the highways. */
   readonly highwayOk: boolean;
+  /** Rider anchors, driver first. Two-wheelers have exactly one; it is always filled. */
+  readonly seats: readonly SeatSlot[];
+}
+
+// ---------------------------------------------------------------------------
+// Riders — seated townsfolk figures for the seats above.
+// ---------------------------------------------------------------------------
+
+export interface RiderVariant {
+  readonly id: string;
+  /** Vertex-coloured seated figure, forward -Z, bottom at y = 0, ~1.0 tall. */
+  readonly geometry: THREE.BufferGeometry;
+}
+
+type RiderEar = 'round' | 'tall' | 'droop' | 'tuft';
+
+/**
+ * One seated plushie: pear body, stubby paws reaching for the wheel, big head
+ * with a species-flavoured ear silhouette, and the same face treatment as the
+ * vehicles so cast and fleet share a style. Origin is the seat contact point.
+ */
+function riderFigure(id: string, fur: number, ear: RiderEar, earColor = fur): RiderVariant {
+  const parts: Part[] = [];
+  // Seated pear body, slightly forward-leaning.
+  at(parts, sphere(0.26, fur, 10, 8), 0, 0.22, 0.02, undefined, new THREE.Vector3(1.05, 0.8, 0.95));
+  // Paw stubs, raised toward the (imaginary) wheel.
+  for (const side of [-1, 1]) at(parts, sphere(0.085, fur, 7, 6), side * 0.22, 0.3, -0.16);
+  // Head — wider than tall, like the whole cast.
+  at(parts, sphere(0.3, fur, 12, 9), 0, 0.62, 0, undefined, new THREE.Vector3(1.05, 0.95, 0.95));
+  // Ears: the one silhouette cue that keeps a bus full of riders from twinning.
+  if (ear === 'round') {
+    for (const side of [-1, 1]) {
+      at(parts, sphere(0.105, earColor, 8, 6), side * 0.18, 0.88, 0, undefined, new THREE.Vector3(1, 1, 0.6));
+    }
+  } else if (ear === 'tall') {
+    for (const side of [-1, 1]) {
+      at(parts, sphere(0.1, fur, 8, 6), side * 0.13, 0.98, 0, undefined, new THREE.Vector3(0.55, 2.0, 0.5));
+    }
+  } else if (ear === 'droop') {
+    for (const side of [-1, 1]) {
+      at(
+        parts,
+        sphere(0.1, fur, 8, 6),
+        side * 0.24, 0.78, 0,
+        new THREE.Euler(0, 0, side * 1.1),
+        new THREE.Vector3(0.6, 1.5, 0.5),
+      );
+    }
+  } else {
+    for (const side of [-1, 1]) {
+      at(parts, cone(0.07, 0.18, 6, fur), side * 0.16, 0.94, 0, new THREE.Euler(0, 0, -side * 0.35));
+    }
+  }
+  // Face on the -Z hemisphere.
+  for (const side of [-1, 1]) {
+    at(parts, sphere(0.055, PAINT.eyeWhite, 7, 5), side * 0.11, 0.66, -0.25);
+    at(parts, sphere(0.028, PAINT.pupil, 6, 4), side * 0.11, 0.66, -0.29);
+    at(parts, sphere(0.045, PAINT.cheek, 6, 4), side * 0.2, 0.57, -0.2);
+  }
+  at(parts, box(0.1, 0.03, 0.04, PAINT.smile), 0, 0.55, -0.28);
+  return { id, geometry: merge(parts) };
+}
+
+/**
+ * The rider pool, in assignment-rotation order. Nine figures — bears and pandas
+ * first (2026-08-13 owner override: the cast reads like the heroes' world), the
+ * pastel townsfolk interleaved so a full bus still shows variety and never
+ * seats two identical riders side by side.
+ */
+export function buildRiderVariants(): RiderVariant[] {
+  return [
+    riderFigure('rider-cream-bear', RIDER_FUR.cream, 'round'),
+    riderFigure('rider-butter-tall', RIDER_FUR.butter, 'tall'),
+    riderFigure('rider-tan-bear', RIDER_FUR.tan, 'round'),
+    riderFigure('rider-lilac-droop', RIDER_FUR.lilac, 'droop'),
+    riderFigure('rider-panda', RIDER_FUR.cream, 'round', RIDER_FUR.espresso),
+    riderFigure('rider-peach-tuft', RIDER_FUR.peach, 'tuft'),
+    riderFigure('rider-cocoa-bear', RIDER_FUR.cocoa, 'round'),
+    riderFigure('rider-sky-tall', RIDER_FUR.sky, 'tall'),
+    riderFigure('rider-strawberry-round', RIDER_FUR.strawberry, 'round'),
+  ];
 }
 
 function carWheels(r: number, halfTrack: number, halfBase: number): { x: number; y: number; z: number }[] {
@@ -205,6 +322,11 @@ function strawberryCoupe(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.24),
     wheelSlots: carWheels(r, 0.72, 0.95), wheelRadius: r,
     halfLength: 1.55, cruise: 6.4, highwayOk: true,
+    // Two peg-riders sunk into the berry, heads clearing the leafy cap line.
+    seats: [
+      { x: 0.3, y: 1.02, z: 0.35, scale: 0.8 },
+      { x: -0.3, y: 1.02, z: 0.35, scale: 0.8 },
+    ],
   };
 }
 
@@ -225,6 +347,11 @@ function bananaBuggy(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.22),
     wheelSlots: carWheels(r, 0.62, 0.92), wheelRadius: r,
     halfLength: 1.6, cruise: 6.6, highwayOk: true,
+    // Open cockpit: driver on the cream seat block, pillion up the rear curve.
+    seats: [
+      { x: 0, y: 1.22, z: 0.28, scale: 0.85 },
+      { x: 0, y: 1.28, z: 0.9, scale: 0.75 },
+    ],
   };
 }
 
@@ -254,6 +381,8 @@ function carrotPickup(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.26),
     wheelSlots: carWheels(r, 0.7, 1.0), wheelRadius: r,
     halfLength: 1.8, cruise: 6.0, highwayOk: true,
+    // Solo driver behind the glass band; the bed belongs to the leaves.
+    seats: [{ x: 0, y: 1.12, z: -0.45, scale: 0.8 }],
   };
 }
 
@@ -272,6 +401,8 @@ function peapodVan(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.24),
     wheelSlots: carWheels(r, 0.68, 0.95), wheelRadius: r,
     halfLength: 1.8, cruise: 5.8, highwayOk: true,
+    // Driver peeks out ahead of the front pea; the peas stay the cargo.
+    seats: [{ x: 0, y: 1.25, z: -1.25, scale: 0.75 }],
   };
 }
 
@@ -296,6 +427,11 @@ function croissantVan(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.26),
     wheelSlots: carWheels(r, 0.78, 0.85), wheelRadius: r,
     halfLength: 1.5, cruise: 5.6, highwayOk: true,
+    // Bench pair between the bake lines.
+    seats: [
+      { x: 0.35, y: 1.2, z: 0.45, scale: 0.8 },
+      { x: -0.35, y: 1.2, z: 0.45, scale: 0.8 },
+    ],
   };
 }
 
@@ -325,6 +461,8 @@ function cupcakeCar(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.24),
     wheelSlots: carWheels(r, 0.72, 0.7), wheelRadius: r,
     halfLength: 1.15, cruise: 4.6, highwayOk: false,
+    // Driver rides the frosting like a topper, tucked ahead of the swirl.
+    seats: [{ x: 0, y: 1.48, z: -0.62, scale: 0.7 }],
   };
 }
 
@@ -349,6 +487,12 @@ function rainbowMicrobus(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.28),
     wheelSlots: carWheels(r, 0.78, 1.15), wheelRadius: r,
     halfLength: 1.75, cruise: 5.2, highwayOk: true,
+    // The people-mover: three peg-riders down the aisle, heads above the roof rack.
+    seats: [
+      { x: 0, y: 1.55, z: -0.9, scale: 0.85 },
+      { x: 0.38, y: 1.55, z: 0.05, scale: 0.85 },
+      { x: -0.38, y: 1.55, z: 0.9, scale: 0.85 },
+    ],
   };
 }
 
@@ -377,6 +521,11 @@ function unicornCar(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.24, PAINT.horn),
     wheelSlots: carWheels(r, 0.72, 1.0), wheelRadius: r,
     halfLength: 1.55, cruise: 6.2, highwayOk: true,
+    // Pair either side of the mane midline.
+    seats: [
+      { x: 0.3, y: 1.1, z: 0.25, scale: 0.75 },
+      { x: -0.3, y: 1.1, z: 0.6, scale: 0.75 },
+    ],
   };
 }
 
@@ -399,6 +548,8 @@ function mintScooter(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.16),
     wheelSlots: [{ x: 0, y: r, z: -0.85 }, { x: 0, y: r, z: 0.85 }], wheelRadius: r,
     halfLength: 1.05, cruise: 5.4, highwayOk: true,
+    // A scooter cannot ride itself: one rider, always seated.
+    seats: [{ x: 0, y: 1.0, z: 0.6, scale: 0.95 }],
   };
 }
 
@@ -421,6 +572,8 @@ function sunnyBicycle(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.09),
     wheelSlots: [{ x: 0, y: r, z: -0.62 }, { x: 0, y: r, z: 0.62 }], wheelRadius: r,
     halfLength: 1.0, cruise: 3.8, highwayOk: false,
+    // One rider on the saddle.
+    seats: [{ x: 0, y: 1.1, z: 0.62, scale: 0.95 }],
   };
 }
 

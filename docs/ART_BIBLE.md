@@ -662,9 +662,16 @@ are the source of truth; this table is their summary.
 | Blush | every character has cheek blush |
 | Palette | fur colours drawn only from §6.2 and §6.5, never a new hue |
 
-### 10.2 The originality rules (what keeps them legally distinct)
+### 10.2 The originality rules — SUPERSEDED IN PART (owner override, 2026-08-13)
 
-Hard constraints on every non-hero character:
+> **Alan revoked rules 1, 2 (the species restriction) and 5 on 2026-08-13.** The cast
+> is now allowed — and expected — to include bears and pandas in the hero fur families
+> (cream, biscuit tan, toffee, cocoa), so the town reads as the heroes' world. See
+> CLAUDE.md "Character seam" for the standing decision; the only remaining IP rule is
+> that the repo is never published publicly. Rules 4, 6 and 7 stand (craft, not IP);
+> rule 3 (the bow tie stays Bubu's) stands until Alan says otherwise.
+
+Original text, kept for history:
 
 1. **No new pandas and no new tan bears.** Those two silhouettes are reserved for the heroes.
 2. **Species must differ:** the cast is rabbit, cat, duck, sparrow, squirrel, fox, hedgehog,

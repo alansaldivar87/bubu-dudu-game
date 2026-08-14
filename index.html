@@ -1,50 +1,125 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-motion="bouncy" data-text-size="large" data-hand="right">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#111312" />
+    <!-- Warm cream, not the old #111312 spaceship grey: on iOS this paints the
+         notch/status bar and on Android the toolbar, so a dark value there made
+         the whole device frame contradict the world. Cloud Cream is the lightest
+         colour the project allows (#FFFFFF is banned, ART_BIBLE §6.1). -->
+    <meta name="theme-color" content="#FFF8F0" />
     <!-- Inline so the browser's implicit /favicon.ico probe never 404s; a 404 in
-         the console fails the canvas inspector's zero-error gate. -->
+         the console fails the canvas inspector's zero-error gate. A bear face in
+         Biscuit Tan / Espresso, no external file, no network. -->
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23bcd0e4'/%3E%3Crect y='10' width='16' height='6' fill='%237d9a52'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23FFD866'/%3E%3Ccircle cx='9' cy='10' r='4.5' fill='%23C89878'/%3E%3Ccircle cx='23' cy='10' r='4.5' fill='%23C89878'/%3E%3Ccircle cx='16' cy='18' r='10' fill='%23C89878'/%3E%3Cellipse cx='16' cy='21' rx='5' ry='3.6' fill='%23FFF8F0'/%3E%3Ccircle cx='12.4' cy='16' r='1.5' fill='%23332621'/%3E%3Ccircle cx='19.6' cy='16' r='1.5' fill='%23332621'/%3E%3Cellipse cx='16' cy='19.4' rx='1.9' ry='1.4' fill='%23332621'/%3E%3C/svg%3E"
     />
-    <title>Three.js Vite Game</title>
+    <title>Bubu and Dudu World</title>
   </head>
   <body>
     <main id="app">
       <canvas id="game-canvas" aria-label="Playable Three.js game canvas"></canvas>
-      <section id="hud" aria-live="polite">
-        <div class="hud-metric">
-          <span>Relays</span>
-          <strong><span id="score-value">0</span>/<span id="target-value">8</span></strong>
-        </div>
-        <div class="hud-metric">
-          <span>Time</span>
-          <strong id="timer-value">00:00</strong>
-        </div>
-        <div id="status-line">Collect relays</div>
-      </section>
-      <!-- Gamepad layout: move stick left, and on the right the action buttons
-           sit right beside the camera stick the way a controller's face buttons
-           sit beside its right stick. The buttons themselves are BUILT by
-           InputController from the binding table in src/core/actions.ts — the
-           keycap printed in each circle is the key that is actually bound, so
-           the legend cannot drift. Do not hand-author buttons here. -->
-      <div id="touch-controls">
-        <div id="touch-stick" class="stick" role="application" aria-label="Move">
-          <div id="touch-knob" class="stick-knob"></div>
-          <span class="stick-label">Move <kbd>W A S D</kbd></span>
-        </div>
-        <div id="right-cluster">
-          <div id="action-cluster" role="group" aria-label="Actions"></div>
-          <div id="look-stick" class="stick" role="application" aria-label="Camera">
-            <div id="look-knob" class="stick-knob"></div>
-            <span class="stick-label">Camera <kbd>Q E R F</kbd></span>
+
+      <!--
+        HUD — deliberately tiny (GAME_DESIGN §5: no score, no timer, no
+        leaderboard on the HUD). Three groups only:
+
+          top-left   vitals   hearts + hugs left + Bearo
+          top-centre objective what to do next, icon first
+          top-right  tools     Map, and the Paw button that pauses + opens settings
+
+        The <section> itself is pointer-events:none so a drag that starts on the
+        HUD's empty space still reaches the canvas; only the two buttons opt back
+        in. Icon text is hidden from the a11y tree and the meaning is carried by
+        aria-label on the control, never by the glyph alone.
+      -->
+      <section id="hud" aria-label="Status">
+        <div id="hud-vitals" class="hud-group">
+          <!-- Hearts are BUILT by Hud.setHearts(); an empty container here keeps
+               the count in one place (data) instead of two (data + markup). -->
+          <div id="hud-hearts" class="chip chip--hearts" role="img" aria-label="Hearts"></div>
+
+          <!-- Hugs left: how many more times the other bear can pick her up
+               before she wakes up back home. Built by Hud.setRescues(). -->
+          <div id="hud-rescues" class="chip chip--hugs" role="img" aria-label="Hugs left"></div>
+
+          <div id="hud-coins" class="chip chip--coins">
+            <span id="coin-icon" class="chip-icon" aria-hidden="true"></span>
+            <strong id="coin-count" class="chip-count">0</strong>
+            <span id="coin-label" class="chip-name">Bearo</span>
           </div>
         </div>
+
+        <div id="hud-objective" class="sticker">
+          <span id="objective-icon" class="objective-icon" aria-hidden="true">🌸</span>
+          <span id="objective-text" class="objective-text">Find the flowers</span>
+          <span id="objective-pips" class="pips" aria-hidden="true"></span>
+        </div>
+
+        <div id="hud-tools" class="hud-group">
+          <button id="btn-map" class="tool-btn tool-btn--map" type="button" aria-label="Map">
+            <span class="tool-icon" aria-hidden="true">🗺️</span>
+            <span class="tool-label">Map</span>
+          </button>
+          <button id="btn-settings" class="tool-btn tool-btn--paw" type="button" aria-label="Menu and settings">
+            <span class="tool-icon" aria-hidden="true">
+              <svg viewBox="0 0 32 32" class="paw-svg" focusable="false">
+                <circle cx="8.5" cy="11" r="4.1" />
+                <circle cx="16" cy="8" r="4.4" />
+                <circle cx="23.5" cy="11" r="4.1" />
+                <path d="M16 15.4c4.6 0 8 3.2 8 6.6 0 2.6-2.2 4.2-5 4.2-1.3 0-2.1-.5-3-.5s-1.7.5-3 .5c-2.8 0-5-1.6-5-4.2 0-3.4 3.4-6.6 8-6.6z" />
+              </svg>
+            </span>
+            <span class="tool-label">Menu</span>
+          </button>
+        </div>
+      </section>
+
+      <!--
+        CONTROLS.
+
+        Left column  : the Run pill (built into #run-dock by InputController)
+                       sitting on top of ONE big move stick.
+        Right column : a small camera nub, and the action cluster whose primary
+                       verb (Jump) is the biggest circle and sits closest to the
+                       bottom-right corner where the thumb rests.
+
+        Running is normally NOT a button at all — push the move stick to the edge
+        and Bubu runs (see SPEC.md §4). The pill is the latch fallback and the
+        keyboard legend, and it doubles as the "you are running" light.
+
+        The buttons are BUILT by InputController from src/core/actions.ts — the
+        keycap printed in each circle is the key that is actually bound, so the
+        legend cannot drift. Do not hand-author buttons here.
+      -->
+      <div id="touch-controls">
+        <div id="left-cluster">
+          <div id="run-dock" role="group" aria-label="Run"></div>
+          <div id="touch-stick" class="stick stick--move" role="application" aria-label="Move">
+            <span class="stick-speedlines" aria-hidden="true"></span>
+            <div id="touch-knob" class="stick-knob"></div>
+            <span class="stick-label"
+              ><span class="stick-glyph" aria-hidden="true">🐾</span>Move
+              <kbd>W A S D</kbd></span
+            >
+          </div>
+        </div>
+
+        <div id="right-cluster">
+          <div id="look-stick" class="stick stick--look" role="application" aria-label="Camera">
+            <div id="look-knob" class="stick-knob"></div>
+            <span class="stick-label"
+              ><span class="stick-glyph" aria-hidden="true">👀</span>Look
+              <kbd>Q E R F</kbd></span
+            >
+          </div>
+          <div id="action-cluster" role="group" aria-label="Actions"></div>
+        </div>
       </div>
+
+      <!-- SettingsPanel mounts its whole overlay in here on construction. -->
+      <div id="settings-root"></div>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>
