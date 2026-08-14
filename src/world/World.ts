@@ -72,6 +72,8 @@ export type WorldSubsystemStats = {
     signals: number;
     stopSigns: number;
     props: number;
+    /** Bus stops actually built on the kerb (see TransitStops.ts). */
+    busStops: number;
     /**
      * The analytic distance field behind every plot, plant and NPC placement:
      * how many segments it indexes, per class; the fullest broadphase cell
@@ -357,6 +359,7 @@ export class World {
             signals: this.roadSigns.signals,
             stopSigns: this.roadSigns.stopSigns,
             props: this.roadSigns.props,
+            busStops: this.roadSigns.busStops,
             field: roadFieldStats(),
             curvature: roadCurvatureReport(),
             centreSignal: centre
@@ -687,6 +690,30 @@ export class World {
       throw new Error("Test state 'traffic-demo' needs the fleet; await world.ready before setState");
     }
     return this.fleet.stageDemo(x, z);
+  }
+
+  /**
+   * Seats a microbus mid-dwell at the served bus stop nearest (x, z), queue half
+   * boarded. Backs the `bus-dwell` test state; throws before `ready` so the
+   * hook can never silently no-op (CLAUDE.md).
+   */
+  stageBusDwell(x: number, z: number): { x: number; z: number; dirX: number; dirZ: number } {
+    if (!this.fleet) {
+      throw new Error("Test state 'bus-dwell' needs the fleet; await world.ready before setState");
+    }
+    return this.fleet.stageBusDwell(x, z);
+  }
+
+  /**
+   * Plants a fare marker at the street kerb nearest (x, z) and rolls the
+   * honeypot taxi in toward it. Backs the `taxi-hail` test state; throws before
+   * `ready` so the hook can never silently no-op (CLAUDE.md).
+   */
+  stageTaxiHail(x: number, z: number): { x: number; z: number; dirX: number; dirZ: number } {
+    if (!this.fleet) {
+      throw new Error("Test state 'taxi-hail' needs the fleet; await world.ready before setState");
+    }
+    return this.fleet.stageTaxiHail(x, z);
   }
 
   private adopt(group: THREE.Object3D, colliders: readonly Collider[]): void {
