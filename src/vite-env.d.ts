@@ -29,6 +29,20 @@ interface ThreeGameDiagnostics {
     speed: number;
     /** Named street whose right-of-way contains the player, or null off-road (streetNames.ts). */
     street: string | null;
+    /** Venue id whose shop floor the player is standing on, or null on the street. */
+    interior: string | null;
+  };
+  /**
+   * The follow camera's indoor state (systems/InteriorCamera.ts). `interiorWeight`
+   * is 0 outdoors and 1 once the short indoor arm is fully in; `clearance` is the
+   * fraction of that arm the room's walls left standing; `throughDoorway` is true
+   * while the arm is trailing out through the open door instead of being cut.
+   */
+  camera: {
+    interiorWeight: number;
+    clearance: number;
+    throughDoorway: boolean;
+    y: number;
   };
   renderer: {
     calls: number;
