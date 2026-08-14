@@ -350,7 +350,11 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
   // Rendering: one BatchedMesh for the whole fleet.
   // -------------------------------------------------------------------------
 
-  const fleetSize = options.fleet ?? (options.mobile ? 8 : 18);
+  // 8 cars spread over the whole road network meant the street in front of you
+  // was almost always empty — the fleet only ever read as "alive" in the staged
+  // demo. Both numbers are up; the batch is one draw call either way, so the
+  // only cost is triangles (~5.7k per car, outline included).
+  const fleetSize = options.fleet ?? (options.mobile ? 16 : 28);
   let vertexBudget = 0;
   let indexBudget = 0;
   for (const model of catalog) {
