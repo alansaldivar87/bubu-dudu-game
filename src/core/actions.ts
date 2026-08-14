@@ -25,6 +25,14 @@ export type ActionSpec = {
   slot: ActionSlot;
   /** True for verbs that are held (run) rather than tapped. */
   hold: boolean;
+  /**
+   * Touch behaviour: `true` means the on-screen button TOGGLES (tap on, tap
+   * off) instead of needing a sustained press. Keyboard is unaffected — Shift
+   * stays momentary. A five-year-old cannot hold one thumb still on a trigger
+   * while steering with the other, so a hold-only run is a control she
+   * effectively does not have.
+   */
+  latch?: boolean;
   /** How Bubu babbles when this fires (§11: babble, never words). */
   voice: VoiceFlavor;
 };
@@ -45,10 +53,16 @@ export const ACTIONS: readonly ActionSpec[] = [
     label: 'Run',
     icon: '💨',
     keyLabel: 'SHIFT',
-    description: 'Hold to run',
+    // The screen reader speaks this and the tooltip shows it, so it has to
+    // describe how running ACTUALLY works now — primarily the stick, with the
+    // pill as the latch fallback. "Hold to run" would leave the one player most
+    // dependent on this string reaching for a control that no longer behaves
+    // that way on touch.
+    description: 'Tap to run. Or push the move stick all the way',
     codes: ['ShiftLeft', 'ShiftRight'],
     slot: 'trigger',
     hold: true,
+    latch: true,
     voice: 'happy',
   },
   {

@@ -278,22 +278,42 @@ function dome(x: number, z: number, cx: number, cz: number, R: number, H: number
 }
 
 /**
- * The authored relief. Two broad landforms the boulevards climb and descend.
+ * The authored relief. Three landforms: two broad ones the boulevards climb and
+ * descend, and one steep one nothing drives over.
  *
- * Bellflower Hill — a 5.0 m dome at (−198, −160) with R = 48 — is NOT here yet.
- * Its radius is exactly the block size, so it is flat and level at all four of
- * its bounding streets, but only if the two lattice lines through its centre are
- * truncated into a park super-block. That truncation changes node degrees and
- * therefore the signal set, and removes four blocks from the plot enumerator, so
- * it lands with the park zone rather than ahead of it. Until then the hill would
- * be a 21.2 % grade laid across two live streets.
+ * **Bellflower Hill is the steep one, and it is legal only because of where it
+ * is.** At 2.0396 · 4.0 / 48 = 17.0 % it is over twice the 8 % cap, so a
+ * street crossing it would be an instant §C.5 violation. It does not cross one:
+ * its radius is EXACTLY the block pitch, so it is inscribed in Bellflower Park's
+ * 96 × 96 super-block and reaches value 0 *and slope 0* on all four bounding
+ * lattice lines. The two interior lines that used to run through its centre were
+ * truncated out of the super-block in §C.4 — until that landed, this dome would
+ * have laid a 21.2 % grade across two live streets, which is why it is arriving
+ * three landings after the other two.
+ *
+ * The park's corners are flat: a circle of R = 48 inscribed in a 96 square
+ * touches the edge midpoints and leaves the four corners at d = 67.9, well past
+ * the dome's support. That is deliberate — it gives the spiral path (§C.9) an
+ * outer run at near-zero grade and keeps the park readable as *a lawn with a
+ * hill in it* rather than as a dome that fills its plot edge to edge.
+ *
+ * **H is 4.0 and not 5.0 because of the path, not because of the hill.** The
+ * spiral's grade is `|dh/dr| · radialFraction`, and both terms scale with H. At
+ * H = 5.0 the ribbon measured 6.4 % where the surrounding terrain already
+ * contributes ~3 %, and `gradeReport` convicted 19 samples. See the note on
+ * `PARK_PATH_MAX_TURN` in RoadNetwork.ts for the other half of that fix — the
+ * two constants were tuned together and moving either one alone re-opens the gate.
  */
 function landformsAt(x: number, z: number): number {
   return (
     // Sunrise Rise — max slope 2.0396 · 4.5 / 200 = 4.59 %.
     dome(x, z, -210, -150, 200, 4.5) -
     // Willow Dip — max slope 2.0396 · 3.5 / 170 = 4.20 %.
-    dome(x, z, -30, -56, 170, 3.5)
+    dome(x, z, -30, -56, 170, 3.5) +
+    // Bellflower Hill — max slope 2.0396 · 4.0 / 48 = 17.0 %, all of it inside
+    // the park. `cityParkRect()` is the authority on the rectangle; this is the
+    // circle inscribed in it, and the two must not drift apart.
+    dome(x, z, -198, -160, 48, 4.0)
   );
 }
 

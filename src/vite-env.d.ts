@@ -18,11 +18,31 @@ interface ThreeGameDiagnostics {
   score: number;
   targetScore: number;
   complete: boolean;
+  /**
+   * Time of day (core/WorldClock.ts). Present from frame one and the input every
+   * NPC schedule resolves against, so a capture can assert the hour it asked for
+   * rather than inferring it from what the town happens to be doing.
+   */
+  clock: import('./core/WorldClock').WorldClockDiagnostics;
   player: {
     position: { x: number; y: number; z: number };
     speed: number;
     /** Named street whose right-of-way contains the player, or null off-road (streetNames.ts). */
     street: string | null;
+    /** Venue id whose shop floor the player is standing on, or null on the street. */
+    interior: string | null;
+  };
+  /**
+   * The follow camera's indoor state (systems/InteriorCamera.ts). `interiorWeight`
+   * is 0 outdoors and 1 once the short indoor arm is fully in; `clearance` is the
+   * fraction of that arm the room's walls left standing; `throughDoorway` is true
+   * while the arm is trailing out through the open door instead of being cut.
+   */
+  camera: {
+    interiorWeight: number;
+    clearance: number;
+    throughDoorway: boolean;
+    y: number;
   };
   renderer: {
     calls: number;
@@ -180,6 +200,11 @@ interface ThreeGameTestHooks {
    * frame. `surface` is the road band under their feet from
    * `surfaceAt`, so a probe can assert "no stationary NPC on a carriageway"
    * without re-deriving the road cross-section.
+   *
+   * `road` is the CLASS that band belongs to, and the band alone is not enough
+   * without it: a service alley (§D.3) is a shared surface whose whole width is
+   * a `travel` band, and standing on one is the intended behaviour, not the bug.
+   * `'offroad'` when the point is past every right of way.
    */
   npcCensus(): {
     x: number;
@@ -188,11 +213,21 @@ interface ThreeGameTestHooks {
     speed: number;
     crossing: boolean;
     surface: string;
+    road: string;
   }[];
   /** Freeze the simulation while continuing to render the current frame. */
   setPausedForScreenshot(paused: boolean): void;
-  /** Freeze ambient/idle animation time so screenshots are stable. */
+  /**
+   * Freeze ambient/idle animation time so screenshots are stable. Also LATCHES
+   * the world clock at the current hour — it does not rewind it.
+   */
   setReducedMotion(enabled: boolean): void;
+  /**
+   * Jump the town to a local hour, 0..24 fractional, keeping the day. THROWS
+   * outside that range. Shop hours, staffing and NPC schedules all key off this,
+   * so it is how a capture reaches "the bakery at opening time".
+   */
+  setHour(hour: number): void;
   /** Hide debug UI (lil-gui) before capturing. */
   hideDebugUi(hidden: boolean): void;
   /**
@@ -219,6 +254,23 @@ interface ThreeGameTestHooks {
     codes: string[];
     slot: import('./core/actions').ActionSlot;
   }[];
+  /**
+   * Set life directly. `hearts` 0 puts her in the sat-down "wait for a hug"
+   * state; `rescues` is how many hugs the companion has left before she wakes
+   * up at home. THROWS outside 0..max — a clamped setter would bake a capture
+   * script's typo into a plausible-looking baseline.
+   */
+  setHearts(hearts: number, rescues?: number): void;
+  /** Open or close the settings overlay. Opening pauses the simulation. */
+  setSettingsOpen(open: boolean): void;
+  isSettingsOpen(): boolean;
+  /**
+   * Latch running on without holding a pointer down — the same latch the Run
+   * pill sets, so a running capture exercises the real path.
+   */
+  setRunLatched(on: boolean): void;
+  /** True if ANY run source is live: the latch, the stick at the rim, or Shift. */
+  isRunning(): boolean;
   /** Skip the meadow walk: put the mallet straight into the player's hand. */
   giveMallet(): void;
   /**

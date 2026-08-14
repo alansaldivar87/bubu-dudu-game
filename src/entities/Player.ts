@@ -132,6 +132,17 @@ export class Player {
     return this.controller.ground.grounded;
   }
 
+  /**
+   * True once per footfall, but only while grounded — mid-air the legs keep
+   * animating from residual speed, and a footstep sound then would land on
+   * nothing. Always drains the rig's pending flag so an airborne cycle can't
+   * queue up a sound for the moment she lands.
+   */
+  consumeFootstep(): boolean {
+    const stepped = this.rig.consumeFootstep();
+    return stepped && this.grounded;
+  }
+
   /** Hand the motor the real baked world once `World` has populated and baked it. */
   attachPhysics(world: ColliderWorld): void {
     this.controller.setWorld(world);

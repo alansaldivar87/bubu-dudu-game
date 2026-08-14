@@ -21,7 +21,7 @@ import type { ArenaBounds } from './Player';
  * against each other. 1.90 leaves 0.74 of daylight: they read as a pair, not as one
  * model clipping through the other.
  */
-const FOLLOW_DISTANCE = 1.9;
+export const FOLLOW_DISTANCE = 1.9;
 /** Below this the companion stops chasing, so it settles instead of buzzing. */
 const SETTLE_RADIUS = 0.4;
 /** Past this it breaks into a run to catch up. */
@@ -95,6 +95,12 @@ export class Companion {
     return this.controller.ground.grounded;
   }
 
+  /** See the matching note on `Player.consumeFootstep` — same edge-triggered gate. */
+  consumeFootstep(): boolean {
+    const stepped = this.rig.consumeFootstep();
+    return stepped && this.grounded;
+  }
+
   /** Hand the motor the real baked world once `World` has populated and baked it. */
   attachPhysics(world: ColliderWorld): void {
     this.controller.setWorld(world);
@@ -105,10 +111,18 @@ export class Companion {
    * sampler is only adopted in `update()`, so before frame one it is still the
    * `() => 0` default and Dudu would be seated at sea level inside a hillside.
    */
-  snapBehind(playerPosition: THREE.Vector3, ground?: GroundSampler): void {
+  snapBehind(
+    playerPosition: THREE.Vector3,
+    ground?: GroundSampler,
+    slot: THREE.Vector3 | null = null,
+  ): void {
     if (ground) this.groundSampler = ground;
-    const x = playerPosition.x - FOLLOW_DISTANCE;
-    const z = playerPosition.z + FOLLOW_DISTANCE * 0.4;
+    // `slot` is a direction, same contract as `update`'s. A frozen capture never
+    // runs `update()`, so a teleport onto a shop floor has to seat him correctly
+    // here or the screenshot keeps the old lens-filling placement.
+    const reach = slot ? FOLLOW_DISTANCE / Math.max(1e-4, Math.hypot(slot.x, slot.z)) : 0;
+    const x = slot ? playerPosition.x + slot.x * reach : playerPosition.x - FOLLOW_DISTANCE;
+    const z = slot ? playerPosition.z + slot.z * reach : playerPosition.z + FOLLOW_DISTANCE * 0.4;
     this.controller.teleport(x, this.groundSampler(x, z), z);
     this.stepper.reset();
     this.squash = 0;
@@ -118,6 +132,13 @@ export class Companion {
     this.writePose(1);
   }
 
+  /**
+   * `slot` overrides where Dudu wants to stand, as a direction from the player
+   * (length ignored — always `FOLLOW_DISTANCE` out). It exists because the
+   * indoor camera arm is 3.40 m directly behind the player, which is the same
+   * place the trailing slot puts Dudu: left alone he fills a third of the frame
+   * in every shop. `Game` hands him a flank direction while that arm is in.
+   */
   update(
     delta: number,
     elapsed: number,
@@ -126,13 +147,21 @@ export class Companion {
     maxSpeed: number,
     bounds: ArenaBounds,
     ground: GroundSampler,
+    slot: THREE.Vector3 | null = null,
   ): void {
     this.groundSampler = ground;
     this.adoptExternalMoves();
     this.applyTuning(maxSpeed);
 
-    // Aim for a point trailing the player's motion (or just beside them at rest).
-    if (playerVelocity.x * playerVelocity.x + playerVelocity.z * playerVelocity.z > 0.01) {
+    // Aim for a point trailing the player's motion (or just beside them at rest)
+    // — unless the caller has claimed the trailing slot for something else.
+    if (slot) {
+      this.targetPoint
+        .set(slot.x, 0, slot.z)
+        .normalize()
+        .multiplyScalar(FOLLOW_DISTANCE)
+        .add(playerPosition);
+    } else if (playerVelocity.x * playerVelocity.x + playerVelocity.z * playerVelocity.z > 0.01) {
       this.targetPoint
         .set(playerVelocity.x, 0, playerVelocity.z)
         .normalize()

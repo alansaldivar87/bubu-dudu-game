@@ -18,6 +18,12 @@ export interface CharacterRig {
   /** Per-frame cosmetic animation. `speed` is the owner's current velocity length. */
   animate(delta: number, elapsed: number, speed: number): void;
   /**
+   * True once per footfall (a gait zero-crossing) since the last call, then
+   * resets — edge-triggered like `consumeJumpPressed`. False while standing
+   * still, even though the gait keeps a slow idle pulse.
+   */
+  consumeFootstep(): boolean;
+  /**
    * Start a one-shot action overlay. Returns its duration in seconds, or 0 if
    * an action is already playing (the caller treats 0 as "swing refused").
    */
@@ -89,6 +95,9 @@ const ACTION_DURATION: Record<RigAction, number> = {
   wave: 0.95,
   talk: 0.7,
 };
+
+/** Below this ground speed, gait is just the idle pulse — no footstep sound. */
+const FOOTSTEP_SPEED_THRESHOLD = 0.5;
 
 const OUTLINE = '#332621';
 /** Face marks share the outline's espresso — the stickers never use pure black. */
@@ -183,6 +192,10 @@ export class ChibiRig implements CharacterRig {
   private readonly arms: { pivot: THREE.Group; side: number; axis: THREE.Vector3 }[] = [];
   private readonly legs: { pivot: THREE.Group; side: number; baseY: number }[] = [];
   private gaitPhase: number;
+  /** Sign of the last gait `step` sample while moving; 0 means "not walking". */
+  private lastStepSign = 0;
+  /** Set on a gait zero-crossing, cleared by `consumeFootstep`. */
+  private stepPending = false;
   /** The right (side === +1) arm — the one that throws punches. */
   private punchArm!: { pivot: THREE.Group; side: number; axis: THREE.Vector3 };
   /** Hand-tip anchor inside the punch arm's pivot; held items parent here. */
@@ -560,6 +573,18 @@ export class ChibiRig implements CharacterRig {
     this.gaitPhase += delta * THREE.MathUtils.clamp((speed / STEP_LENGTH) * Math.PI, 3, 30);
     const step = Math.sin(this.gaitPhase);
 
+    // A footfall is a zero-crossing of the swing — the moment a leg passes under the
+    // body, alternating feet every half-cycle. Gated on real ground speed because the
+    // gait keeps a slow idle pulse (see STEP_LENGTH's clamp floor above) that must
+    // never itself sound like walking.
+    if (speed > FOOTSTEP_SPEED_THRESHOLD) {
+      const sign = step >= 0 ? 1 : -1;
+      if (this.lastStepSign !== 0 && sign !== this.lastStepSign) this.stepPending = true;
+      this.lastStepSign = sign;
+    } else {
+      this.lastStepSign = 0;
+    }
+
     // `stride` is normalised on the WALK speed (12) and deliberately left free
     // to run past 1 — the dash multiplier is 2.1×, so a sprint reaches ~2.1 and
     // gets genuinely bigger arcs instead of saturating at the walk's clamp.
@@ -620,6 +645,12 @@ export class ChibiRig implements CharacterRig {
     // A waddle roll sells the walk. It leans a little further at a sprint, but
     // nowhere near proportionally — past a couple of degrees it reads drunk.
     this.group.rotation.z = step * Math.min(stride, 1.6) * THREE.MathUtils.degToRad(1.2);
+  }
+
+  consumeFootstep(): boolean {
+    if (!this.stepPending) return false;
+    this.stepPending = false;
+    return true;
   }
 
   dispose(): void {

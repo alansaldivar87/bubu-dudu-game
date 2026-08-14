@@ -578,6 +578,183 @@ export function cityParkRect(): { x0: number; x1: number; z0: number; z1: number
   return { x0: x[0], x1: x[2], z0: z[0], z1: z[2] };
 }
 
+/**
+ * How far INSIDE the park rectangle a point is, feathered, in [0,1].
+ *
+ * The counterpart to `cityMaskAt`, and the reason it has to exist: every scatter
+ * layer gates on `city > 0.05..0.2`, and `cityMaskAt` returns a flat 1.0 across
+ * the whole district interior. The park is district interior. So the park lawn
+ * was rejected by the same test that (correctly) keeps trees out of the streets,
+ * and Bellflower Hill landed bald.
+ *
+ * The feather is `ARTERIAL_ROW / 2 + 4`, so the mask reaches 0 at the widest
+ * possible boundary kerb line and stays 0 for a further 4 m of verge. A planter
+ * that only checked the rectangle would put trunks in the gutter of the four
+ * streets that bound it.
+ */
+const PARK_MASK_FEATHER = PROFILES.arterial.rightOfWay / 2 + 4.0;
+
+/**
+ * How far past the keep-out the mask takes to saturate. Deliberately much
+ * shorter than the keep-out itself: the rectangle is 96 m across, so its inset
+ * only reaches 48, and ramping over another 16.5 would leave the mask below 1
+ * everywhere outside a 30 x 30 core — a park whose planting never reaches full
+ * density anywhere it can be seen from the street.
+ */
+const PARK_MASK_RAMP = 8.0;
+
+export function parkMaskAt(x: number, z: number): number {
+  const park = cityParkRect();
+  if (!park) return 0;
+  const inset = Math.min(x - park.x0, park.x1 - x, z - park.z0, park.z1 - z);
+  if (inset <= PARK_MASK_FEATHER) return 0;
+  // Linear, then saturated. A smoothstep would be prettier and would also push
+  // the first ring of trees several metres further in, which on a lawn this
+  // size is real park spent on nothing.
+  return Math.min(1, (inset - PARK_MASK_FEATHER) / PARK_MASK_RAMP);
+}
+
+// ---------------------------------------------------------------------------
+// Bellflower Park's spiral path (§C.9)
+//
+// The hill is a 17.0 % dome (`worldMap.landformsAt`). Nothing at that grade is
+// walkable under §C.5's 8 % cap, so the path does not climb it — it WINDS round
+// it, trading 36 m of radius for 1.5 turns of arc and paying 204.8 m of walking
+// for a 2.91 m climb. That is the whole reason the path exists as authored
+// geometry rather than as a straight line the ribbon happens to drape.
+//
+// It is a `path`-class road in the graph, not a decorative strip, for exactly
+// the reason the service alleys are `lane`-class (§D.3): pushing it into `raw`
+// buys the ribbon, the deck, the distance field, the walk network and NPC
+// routing in one move, and every one of those systems stays ignorant that a
+// footpath is a different kind of thing from a street.
+// ---------------------------------------------------------------------------
+
+/** Where the spiral stops. Inside this the crest is a plateau, not a path. */
+const PARK_PATH_INNER_RADIUS = 12.0;
+/** Angular sweep. 1.5 turns — see the grade note on `bellflowerPathPolyline`. */
+const PARK_PATH_SWEEP = 3 * Math.PI;
+/** Longest chord the resampler emits. */
+const PARK_PATH_MAX_CHORD = 6.0;
+/**
+ * Shortest chord the resampler emits. Without it the forced final vertex lands
+ * 2 cm from its anchor, and a 2 cm graph edge has an ill-conditioned direction:
+ * its bearing swings freely, which showed up as a 21° joint on a polyline whose
+ * turn cap is 11.5°. Under this length the vertex is dropped, except for the
+ * terminal one, which REPLACES its predecessor so the spiral still ends on the
+ * curve rather than one chord short of it.
+ */
+const PARK_PATH_MIN_CHORD = 1.0;
+/**
+ * The FIRST chord is longer, and the reason is the walk network, not the look.
+ *
+ * `buildSidewalkGraph` trims a shared-surface run back by the crossing road's
+ * half right-of-way so its terminal node does not land in the carriageway — and
+ * it drops the run outright when the trim is longer than the edge. A 6 m first
+ * chord against a street's 9.00 half-ROW would therefore delete the run on the
+ * one path edge that touches the junction, and with it the only link the corner
+ * loop could have used: 205 m of drawn footpath, unreachable on foot. The lead
+ * is derived from the profile rather than written out so it tracks §1.6.
+ */
+const PARK_PATH_LEAD_CHORD = PROFILES.street.rightOfWay / 2 + 4.0;
+/**
+ * Largest heading change between consecutive chords, radians. **This constant is
+ * a grade control, not a smoothness preference.**
+ *
+ * A chord cuts INSIDE the arc it spans, so the radius along it dips by the
+ * sagitta and comes back. Over a chord subtending angle `φ` the sagitta is
+ * `r·φ²/8`, which means the radial rate at the chord's ENDS is inflated by
+ * `4·sagitta/L = φ/2` above the curve's true `dr/dl`. The spiral's true radial
+ * fraction is only 0.129, so at `φ = 0.35` the ends run at `0.129 + 0.175`,
+ * i.e. 2.4× the true grade — and `gradeReport` samples the ribbon, not the
+ * curve. That is what convicted 19 samples on the first cut of this path: the
+ * design grade was 2.70 % and the built grade was 6.4 %.
+ *
+ * At 0.20 (11.5°) the inflation is 0.10, the built grade is 3.44 %, and the
+ * joint is still well inside `COLLINEAR_DOT`'s 31.8° so every vertex mitres
+ * instead of becoming a two-leg deck node. Raising it steepens the ribbon
+ * without touching the terrain; see the H note in worldMap.ts's `landformsAt`.
+ */
+const PARK_PATH_MAX_TURN = 0.2;
+/** Dense samples the resampler walks. Fine enough that chord error is < 1 cm. */
+const PARK_PATH_SAMPLES = 720;
+
+/**
+ * The spiral, as a polyline, or null if the park does not exist.
+ *
+ * Parametrised on `s ∈ [0,1]` with **radius linear and angle cubic**:
+ *
+ *     r(s) = 48 − 36·s          θ(s) = 1.5·2π·s³
+ *
+ * The cubic angle is not decoration. `dθ/ds = 0` at `s = 0`, so the path's
+ * tangent where it meets the street is purely RADIAL — it leaves the junction at
+ * (−150, −160) heading due west, exactly continuing the `z = −160` street that
+ * the park truncates, and the first 14 m stay within 2.5 m of that heading. A
+ * spiral parametrised on angle instead would leave the junction TANGENTIALLY,
+ * i.e. running 2.8 m off the `x = −150` carriageway and parallel to it, laying a
+ * footpath down the middle of that street's pavement.
+ *
+ * Grade, sampled against the dome's analytic `|dh/dd| = H·t·sin(πd/R)·π/R`:
+ * the CURVE peaks at 2.16 % near r = 16, where the dome is steepest (17.0 %),
+ * because the spiral trades radius fastest exactly where the dome is shallowest.
+ * The RIBBON is steeper than the curve it approximates — that gap is set by
+ * `PARK_PATH_MAX_TURN`, and it is the number `gradeReport` actually measures.
+ * Built peak is 3.44 % on the dome alone; the park's underlying terrain adds
+ * ~3 %, which is why neither H nor the turn cap has much slack left.
+ */
+function bellflowerPathPolyline(): Polyline | null {
+  const park = cityParkRect();
+  if (!park) return null;
+  const cx = (park.x0 + park.x1) / 2;
+  const cz = (park.z0 + park.z1) / 2;
+  const outer = Math.min(park.x1 - cx, park.z1 - cz);
+  if (outer <= PARK_PATH_INNER_RADIUS + 1) return null;
+
+  const at = (s: number): [number, number] => {
+    const r = outer + (PARK_PATH_INNER_RADIUS - outer) * s;
+    const theta = PARK_PATH_SWEEP * s * s * s;
+    return [cx + r * Math.cos(theta), cz + r * Math.sin(theta)];
+  };
+
+  // Resampled adaptively rather than at a fixed step: a fixed angular step gives
+  // 12 m chords at the rim and 2 m chords at the crest, and a fixed arc step
+  // turns 68° per chord where the spiral tightens. Emitting on whichever budget
+  // runs out first keeps both the chord length and the joint angle bounded.
+  const points: [number, number][] = [at(0)];
+  let anchor = points[0];
+  let heading: number | null = null;
+  let previous = anchor;
+  for (let i = 1; i <= PARK_PATH_SAMPLES; i += 1) {
+    const sample = at(i / PARK_PATH_SAMPLES);
+    const budget = points.length === 1 ? PARK_PATH_LEAD_CHORD : PARK_PATH_MAX_CHORD;
+    const chord = Math.hypot(sample[0] - anchor[0], sample[1] - anchor[1]);
+    const bearing = Math.atan2(sample[1] - anchor[1], sample[0] - anchor[0]);
+    // The lead chord answers to length only: capping its turn would split it and
+    // reintroduce the short first edge it exists to prevent.
+    const turn =
+      heading === null
+        ? 0
+        : Math.abs(Math.atan2(Math.sin(bearing - heading), Math.cos(bearing - heading)));
+    const last = i === PARK_PATH_SAMPLES;
+    if (last || chord >= budget || turn >= PARK_PATH_MAX_TURN) {
+      // Commit the PREVIOUS sample on an over-budget step so the emitted chord is
+      // the last one that fit, not the first one that did not.
+      const vertex = last ? sample : previous;
+      if (Math.hypot(vertex[0] - anchor[0], vertex[1] - anchor[1]) >= PARK_PATH_MIN_CHORD) {
+        points.push(vertex);
+        heading = Math.atan2(vertex[1] - anchor[1], vertex[0] - anchor[0]);
+        anchor = vertex;
+      } else if (last && points.length > 1) {
+        // Too short to stand on its own, but this is the end of the curve: slide
+        // the last vertex onto it rather than leaving the spiral truncated.
+        points[points.length - 1] = vertex;
+      }
+    }
+    previous = sample;
+  }
+  return points;
+}
+
 // ---------------------------------------------------------------------------
 // Curved streets (§B)
 //
@@ -803,9 +980,19 @@ interface Graph {
   readonly arterialSegments: SegmentIndex;
   readonly streetSegments: SegmentIndex;
   readonly laneSegments: SegmentIndex;
+  /**
+   * Footpaths, packed but held OUT of `CITY_CLASSES` on purpose. Nothing should
+   * be pushed away from a footpath the way it is pushed away from a carriageway
+   * — a lawn is supposed to come right up to a park path — so this index exists
+   * for exactly one question, `footpathDistanceAt`, and no distance field,
+   * splat or profile query may consult it.
+   */
+  readonly pathSegments: SegmentIndex;
 }
 
 const NODE_EPSILON = 1e-4;
+/** How close to an edge's end a node has to be to BE that end, in metres. */
+const ENDPOINT_EPSILON = 1e-3;
 
 function nodeKey(x: number, z: number): string {
   return `${Math.round(x / NODE_EPSILON)}|${Math.round(z / NODE_EPSILON)}`;
@@ -915,6 +1102,24 @@ function buildGraph(): Graph {
     });
   }
 
+  // §C.9: the park's spiral, on the same terms as the alleys above. Its first
+  // vertex is EXACTLY the `x = -150` / `z = -160` junction, so `addNode` folds it
+  // into the existing node rather than creating a coincident twin, and the path
+  // becomes a fourth leg on a junction that already had three.
+  const parkPath = bellflowerPathPolyline();
+  if (parkPath) {
+    for (let i = 1; i < parkPath.length; i += 1) {
+      raw.push({
+        ax: parkPath[i - 1][0],
+        az: parkPath[i - 1][1],
+        bx: parkPath[i][0],
+        bz: parkPath[i][1],
+        profile: 'path',
+        route: 'park:bellflower',
+      });
+    }
+  }
+
   // --- node set: every endpoint plus every proper crossing -------------------
   const nodeIndex = new Map<string, number>();
   const nodeX: number[] = [];
@@ -974,15 +1179,28 @@ function buildGraph(): Graph {
     const dz = bz - az;
     const lengthSq = dx * dx + dz * dz;
     if (lengthSq === 0) continue;
-    const inverse = 1 / Math.sqrt(lengthSq);
+    const edgeLength = Math.sqrt(lengthSq);
+    const inverse = 1 / edgeLength;
     const ux = dx * inverse;
     const uz = dz * inverse;
     for (let id = 0; id < nodeX.length; id += 1) {
       if (distanceToSegment(nodeX[id], nodeZ[id], ax, az, bx, bz) > NODE_EPSILON) continue;
       const t = ((nodeX[id] - ax) * dx + (nodeZ[id] - az) * dz) / lengthSq;
       const directions: Vec2[] = [];
-      if (t > 1e-6) directions.push({ x: -ux, z: -uz });
-      if (t < 1 - 1e-6) directions.push({ x: ux, z: uz });
+      // Endpoint test in METRES, not in t. `edge.points` is a Float32Array while
+      // the node table is float64, so a node sitting exactly on an endpoint
+      // reproduces with ~1e-5 m of coordinate error — and dividing that by a
+      // SHORT edge turns it into a t error far larger than a 1e-6 relative
+      // epsilon. On the 2.4 m chords of §C.9's park spiral that made 24 shared
+      // vertices read as mid-edge: each grew a phantom third leg-direction,
+      // which promoted a mitred bend into a full intersection with a deck, and
+      // the deck's sidewalk patch painted a 10 m cream quad across the lawn.
+      // 1 mm is three orders of magnitude above the float32 noise and three
+      // below the smallest real T-junction offset.
+      const fromA = t * edgeLength;
+      const fromB = (1 - t) * edgeLength;
+      if (fromA > ENDPOINT_EPSILON) directions.push({ x: -ux, z: -uz });
+      if (fromB > ENDPOINT_EPSILON) directions.push({ x: ux, z: uz });
       legs[id].push({ edge: edge.id, t: Math.min(1, Math.max(0, t)), directions });
     }
   }
@@ -1061,6 +1279,7 @@ function buildGraph(): Graph {
     arterialSegments: pack('arterial'),
     streetSegments: pack('street'),
     laneSegments: pack('lane'),
+    pathSegments: pack('path'),
   };
 }
 
@@ -1699,6 +1918,7 @@ function nearestDistance(x: number, z: number, index: SegmentIndex): number {
 export function roadFieldStats(): {
   segments: number;
   profiles: Record<'highway' | 'arterial' | 'street' | 'lane', number>;
+  footpaths: { edges: number; length: number };
   bucketMax: number;
   distanceQueries: number;
 } {
@@ -1709,6 +1929,18 @@ export function roadFieldStats(): {
     roads.streetSegments,
     roads.laneSegments,
   ];
+  // `path` is absent from `profiles` because it is absent from `CITY_CLASSES`:
+  // footpaths are deliberately not packed into the distance field, so no plot,
+  // plant or NPC placement is pushed away from one. That makes them invisible to
+  // every counter above, which is why they get their own row — otherwise §C.9's
+  // spiral could vanish entirely and no diagnostic would move.
+  let footpathEdges = 0;
+  let footpathLength = 0;
+  for (const edge of roads.edges) {
+    if (edge.profile !== 'path') continue;
+    footpathEdges += 1;
+    footpathLength += edge.length;
+  }
   return {
     segments: packs.reduce((total, pack) => total + pack.segments.length / 4, 0),
     profiles: {
@@ -1717,6 +1949,7 @@ export function roadFieldStats(): {
       street: roads.streetSegments.segments.length / 4,
       lane: roads.laneSegments.segments.length / 4,
     },
+    footpaths: { edges: footpathEdges, length: Math.round(footpathLength * 10) / 10 },
     bucketMax: packs.reduce((most, pack) => Math.max(most, pack.maxPerCell), 0),
     distanceQueries,
   };
@@ -1771,6 +2004,24 @@ function nearestCityRoad(x: number, z: number): { cls: CityClass; lateral: numbe
     }
   }
   return { cls: best, lateral: nearest };
+}
+
+/**
+ * Distance to the nearest `path`-class centre line, or `Infinity` if the world
+ * has no footpaths.
+ *
+ * Separate from `roadDistanceAt` because footpaths are separate from the road
+ * distance field by design (see `Graph.pathSegments`). This is the query a
+ * *planter* wants and a road query never does: park scatter has to keep its
+ * trunks off the spiral's 2.60 m ribbon, and until this existed it could not
+ * even tell the ribbon was there — `roadProfileAt` iterates `CITY_CLASSES` and
+ * would happily report the nearest street 39 m away while the planter stood on
+ * the footpath.
+ */
+export function footpathDistanceAt(x: number, z: number): number {
+  const pack = graph().pathSegments;
+  if (pack.segments.length === 0) return Infinity;
+  return nearestDistance(x, z, pack);
 }
 
 /** Distance in world units to the nearest paved surface. */
@@ -2020,8 +2271,16 @@ export function pedestrianSafeAt(x: number, z: number): boolean {
  * verge is FOR), or in the kerbside strip of a sidewalk wide enough to carry
  * one. Never on travel, parking, shoulder, median, gutter or curb, and never in
  * a narrow sidewalk, which is through-zone end to end.
+ *
+ * **Footpaths are checked separately, and have to be.** `nearestRoad` resolves
+ * through `CITY_CLASSES`, which excludes `path` so that nothing is pushed away
+ * from a park path — correct for plots and NPCs, wrong for exactly this
+ * function. Without the second test the band lookup would answer "48 m from the
+ * nearest street, plant away" for a candidate standing on the middle of
+ * Bellflower Park's spiral.
  */
 export function plantableAt(x: number, z: number): boolean {
+  if (footpathDistanceAt(x, z) < FOOTPATH_PLANTING_CLEARANCE) return false;
   const { cls, lateral } = nearestRoad(x, z);
   const band = bandAt(PROFILES[cls], lateral);
   if (!band) return true;
@@ -2030,6 +2289,13 @@ export function plantableAt(x: number, z: number): boolean {
   if (band.outer - band.inner < PLANTING_STRIP_MIN) return false;
   return lateral <= band.inner + PLANTING_STRIP_WIDTH;
 }
+
+/**
+ * Keep-out from a footpath centre line. Half the 2.60 m ribbon is 1.30; the
+ * extra 0.40 is because a prop's ORIGIN is what gets tested and its canopy is
+ * not a point — at exactly 1.30 a shrub's skirt overhangs the gravel.
+ */
+const FOOTPATH_PLANTING_CLEARANCE = PROFILES.path.rightOfWay / 2 + 0.4;
 
 /**
  * The painted half-width the analytic mask uses. Both classes now agree with
@@ -2341,6 +2607,11 @@ function buildSidewalkGraph(): SidewalkGraph {
   // shared surface the walkable line IS the centre line, so a lane gets ONE run
   // at lateral 0, registered under side `0`.
   //
+  // A `path` is the same shape of thing and takes the same treatment: 2.60 of
+  // gravel, no kerb, walkable end to end. Skipping it would make Bellflower
+  // Park's spiral (§C.9) a ribbon nobody can be routed onto — 210 m of drawn
+  // footpath with no pedestrian on it, which is worse than not building it.
+  //
   // Both ends are trimmed back by the crossing road's half right-of-way, which
   // is not cosmetic: an untrimmed run would put its terminal node in the middle
   // of the street's carriageway, and the corner loop below would then measure
@@ -2356,7 +2627,7 @@ function buildSidewalkGraph(): SidewalkGraph {
     return widest;
   };
   for (const edge of roads.edges) {
-    if (edge.profile !== 'lane') continue;
+    if (edge.profile !== 'lane' && edge.profile !== 'path') continue;
     const t0 = majorHalfWidthAt(edge.a) / edge.length;
     const t1 = 1 - majorHalfWidthAt(edge.b) / edge.length;
     if (t1 - t0 < 1e-3) continue;

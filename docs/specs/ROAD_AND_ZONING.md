@@ -534,12 +534,17 @@ function landformsAt(x: number, z: number): number {
   return (
     dome(x, z, -210, -150, 200, 4.5)    // Sunrise Rise   — max slope 4.59 %
     - dome(x, z,  -30,  -56, 170, 3.5)  // Willow Dip     — max slope 4.20 %
-    + dome(x, z, -198, -160,  48, 5.0)  // Bellflower Hill — max slope 21.2 %, park only
+    + dome(x, z, -198, -160,  48, 4.0)  // Bellflower Hill — max slope 17.0 %, park only
   );
 }
 ```
 
 ### C.4 Bellflower Hill and the park super-block
+
+> **Correction (landed in Phase 3).** H is **4.0**, not the 5.0 written throughout this
+> section, and the spiral's geometry is not the one described below. Both changes come from
+> the same measurement; see the Phase 3 block at the end of §C.6 before trusting any number
+> in the next four paragraphs.
 
 The 5.0 m dome at (−198, −160) with R = 48 is centred on the lattice node at the middle of a
 **2 × 2 block park** spanning `x ∈ [−246, −150]`, `z ∈ [−208, −112]`. Its four bounding streets
@@ -562,11 +567,34 @@ Measured hill: **crest 10.92 m, prominence 6.07 m over the mean of its four boun
 (W 6.13, E 3.76, S 4.15, N 5.37). 6.07 m is 4.4× Bubu's height — a landmark, visible from the
 town square 107 m away.
 
-**Getting up it at a legal grade:** one authored `path`-class spiral, 2.60 m wide, from the
-park's east entrance (−150, −160) anticlockwise around the crest, radius 46 → 6 m over 1.5
-turns ≈ 245 m of path for a 7.16 m climb = **2.9 % mean grade**, max 6.0 % after conforming to
-the local field. It enters the road graph as a `path` polyline so it gets the same corridor
-flattening, the same ribbon and the same grade audit as every other route.
+**Getting up it at a legal grade:** — *this is the "§C.9" that eight code comments cite; the
+spiral has never had a section of its own and the number is a leftover from an earlier draft.
+Follow those references here.* — one authored `path`-class spiral, 2.60 m wide, from the
+park's east entrance (−150, −160) around the crest, radius 48 → 12 m over 1.5 turns —
+**50 edges, 204.8 m** — parametrised `r(s) = 48 − 36·s`, `θ(s) = 1.5·2π·s³`. It enters the
+road graph as a `path` polyline so it gets the same corridor flattening, the same ribbon and
+the same grade audit as every other route.
+
+The angle is **cubic on purpose**: `dθ/ds = 0` at `s = 0`, so the path leaves the junction
+heading due west, exactly continuing the `z = −160` street the park truncates. Parametrised
+on angle instead it would leave *tangentially* — running 2.8 m off the `x = −150` carriageway
+and parallel to it, laying a footpath down the middle of that street's pavement.
+
+Two constraints on the resampler that are not aesthetic:
+
+- The **first chord is 13.0 m** (`street.rightOfWay / 2 + 4.0`), because `buildSidewalkGraph`
+  trims a shared-surface run back by the crossing road's half right-of-way and *drops it
+  outright* if the trim exceeds the edge. A 6 m first chord would delete the run on the one
+  path edge touching the junction — and the corner loop only links runs registered for edges
+  incident to that node, so the whole 204.8 m would be drawn but unreachable on foot.
+- The **turn cap is a grade control**; see the Phase 3 block in §C.6.
+
+Measured grades are in §C.6. Note that `path` is deliberately absent from `CITY_CLASSES`, so
+footpaths are not packed into the distance field and nothing is pushed away from one — which
+also means `roadProfileAt`, `surfaceAt` and `pedestrianSafeAt` cannot see them. Harmless
+today (a path's band is `sidewalk`, the surrounding park is `offroad`, both restable), but it
+is why `world.roads.field.footpaths` exists: it is the only counter that would move if the
+spiral disappeared.
 
 ### C.5 Grade budget — the numbers to gate on
 
@@ -653,6 +681,48 @@ blocks from the plot enumerator, so it belongs with the park zone in Phase 3, no
 Sunrise Rise (R 200, H 4.5 → 4.59 % max) and Willow Dip (R 170, H −3.5 → 4.20 %) carry the
 relief until then.
 
+#### What Phase 3 landed — and why H is 4.0, not 5.0
+
+| Metric | Phase 2 | **Phase 3 measured** |
+|---|---:|---:|
+| District relief | 10.57 m | **14.03 m** (min −4.08, max +9.94) |
+| Max carriageway grade | 7.5069 % | **7.5069 %** — unchanged, still at (−246, −76) |
+| Max sidewalk grade | 7.2854 % | **7.2854 %** — unchanged, still at (−238.8, −35) |
+| Carriageway + sidewalk samples over 8 % | 0 | **0** |
+| Carriageway / sidewalk samples audited | 3039 / 4954 | **3262 / 5400** |
+| Max terrain grade | 12.83 % | **21.55 %** at (−186, −170) — Bellflower Hill lawn |
+| Footpath edges / length | — | **50 / 204.8 m** |
+
+The two grade rows being *bit-identical* to Phase 2 is the result worth reading: the park's
+spiral is not merely under the 8 % cap, it is under the network's pre-existing worst, so it
+did not become the binding constraint anywhere.
+
+Getting there cost two constants, and **the first cut of this phase failed the gate with 19
+samples over cap** — worth recording because the mistake is not obvious:
+
+1. **A chord is steeper than the arc it approximates.** `gradeReport` samples the *ribbon*,
+   which is a polyline, not the smooth spiral the polyline stands for. A chord subtending
+   angle `φ` sags inside its arc by `r·φ²/8`, so at the chord's ends the radial rate is
+   inflated by `4·sagitta/L = φ/2`. The spiral's true radial fraction is only 0.129, so a
+   20° joint ran its chord ends at `0.129 + 0.175` — **2.4× the design grade**. Designed
+   2.70 %, built 6.4 %. `PARK_PATH_MAX_TURN` is therefore a grade control, not a smoothing
+   preference; it is now 0.20 rad (11.5°), still inside `COLLINEAR_DOT`'s 31.8° so every
+   vertex mitres rather than growing a two-leg deck.
+2. **The park is not flat under the dome.** The city macro adds ≈ 3 % of its own across the
+   park, and grade gradients add as vectors. 6.4 % of ribbon on 3 % of ground is 9.4 %, which
+   is what the gate reported. H dropped 5.0 → 4.0 to buy the margin back; the hill still
+   stands 4.0 m over its own rim and reads unmistakably as a landmark.
+
+Both constants were tuned together against the same measurement and **moving either one
+alone re-opens the gate**. The cross-references in `landformsAt` and `PARK_PATH_MAX_TURN`
+say so at both sites.
+
+A third defect fell out of the same audit: the resampler's terminal vertex could land 2 cm
+from its anchor, and a 2 cm graph edge has an ill-conditioned bearing — which is how a
+polyline with an 11.5° turn cap was measuring 21° joints. `PARK_PATH_MIN_CHORD` (1.0 m) now
+drops sub-minimum vertices, except the terminal one, which replaces its predecessor so the
+spiral still ends on the curve.
+
 The 32 remaining over-cap samples are all **outside the city rectangle** — 26 on open-country
 highway carriageway, 6 on boundary-street footway hanging 7.2 m past the district edge — and
 are reported under `outsideDistrict`, not gated. §2.8 of WORLD_STANDARDS records why.
@@ -684,8 +754,100 @@ The real costs are elsewhere, and each needs a fix landed with the terrain:
    and reads as a road following the land, which is correct and desirable. It only becomes a
    problem above ~12 %, which this spec never produces. **No change required** — noted so the
    next person does not "fix" it.
-5. **Scatter.** Trees on the 25 % park lawn are the point of the park. Confirm `ScatterField`'s
-   slope gate (if any) admits 25 %, or Bellflower Hill will be bald.
+5. **Scatter.** Trees on the park lawn (now 21.5 % at its steepest) are the point of the park.
+   `ScatterField`'s slope gate is not the blocker — **every scatter layer rejects inside the
+   city mask outright**, so Bellflower Hill landed bald. **Fixed in Phase 5** by a second,
+   additive weight channel rather than by poking a hole in the city mask; see §C.8. The
+   pavilion, pond and bandstand are still open (item 9 below).
+
+### C.8 Park planting — a second weight channel, not a hole in the city mask
+
+The obvious fix is to exempt the park rectangle from `cityMaskAt`. It is the wrong fix twice
+over: the city mask is also what keeps trees out of the *streets* bounding the park, and every
+wild layer's weight function is tuned for open country — feeding it park ground gives a
+woodland, not a lawn.
+
+Instead `parkMaskAt(x, z)` is a separate 0–1 field and `Layer` gains an optional `park(c)`
+weight. The acceptance test sums them:
+
+```ts
+const parkWeight = layer.park && context.park > 0 ? layer.park(context) * context.park : 0;
+if (roll > layer.weight(context) + parkWeight) continue;
+```
+
+The sum needs no branch and produces no seam, because `weight` is already 0 wherever `park`
+is non-zero — every wild layer rejects on `city`, and a park is `city` 1.0.
+
+Two constants, and **they are deliberately different numbers**:
+
+- `PARK_MASK_FEATHER` = `arterial.rightOfWay / 2 + 4.0` = **16.5 m** — the keep-out from the
+  park's edge, so nothing plants into the bounding streets' pavements or sight lines.
+- `PARK_MASK_RAMP` = **8.0 m** — how far past the keep-out the mask takes to saturate. Reusing
+  16.5 here would be the easy mistake: the rectangle is 96 m across, so its inset only reaches
+  48, and ramping over another 16.5 would leave the mask below 1 outside a 30 × 30 core — a
+  park whose planting never reaches full density anywhere it can be seen from the street.
+
+Which layers get a `park` weight is a design statement, and absence is meaningful: **`rocks`,
+`outcrops` and `deadwood` deliberately have none.** A municipal park does not have scree or
+fallen timber in it.
+
+| Layer | Park weight | Reads as |
+|---|---|---|
+| `trees` | `0.5 · (1 − 0.82·crest)`, rejected above slope 0.4 | planted, not clustered; the summit is a clearing at 18 % of the skirt's density, leaving room for the pavilion |
+| `shrubs` | `0.55 · smoothstep(0.36, 0.72, bed)` | beds, from the same scrub noise the wild layer uses |
+| `tufts` | flat `0.07` | a fifth of the meadow rate — park grass is mown |
+| `flowers` | `(0.3 + 0.45·crest) · smoothstep(0.3, 0.66, bed)` | densest at the crest, so the landmark reads as flowering |
+
+`crest = smoothstep(26, 12, |p − parkCentre|)`. Its inner edge is `PARK_PATH_INNER_RADIUS`, so
+the tree clearing is exactly the ground the spiral encircles. `parkCrestDistance` derives the
+centre from `cityParkRect()` rather than writing (−198, −160) down a third time.
+
+Planting also needs a keep-out from the spiral itself, and this is the one place where
+`path`'s absence from `CITY_CLASSES` (§C.4) bites: the distance field cannot see footpaths, so
+`plantableAt` could not either. `buildGraph` now packs `pathSegments` and exports
+`footpathDistanceAt`; `plantableAt` rejects within `FOOTPATH_PLANTING_CLEARANCE` =
+`path.rightOfWay / 2 + 0.4` = **1.70 m**. Nothing else consumes the new pack, so the field's
+class-blindness is unchanged for every other caller.
+
+**Measured** (mobile capture, `district:hilltop`): props 4,279 → **4,346** (+67), prop
+triangles 458,083 → **464,212** (+6,129), prop chunks 52 → 54, colliders 1,455 → 1,462.
+`gradeReport()` is bit-identical — `samplesOverCap 0`, `maxCarriageway 0.0750690`,
+`maxSidewalk 0.0728540`, 3262 / 5400 samples — and `zoningReport()` is unchanged (24 blocks,
+68 plots, `violations 0`, `downgraded 0`).
+
+#### The float32 endpoint defect this uncovered
+
+Planting the park is what made a pre-existing graph bug visible: the first capture showed
+**~10 cream quads scattered across the lawn** and gaps where the spiral drew no ribbon at all.
+
+The cause is not in the park code. `buildGraph` decides whether a node sits at an edge's *end*
+or in its *interior*, and it was testing that in the parametric coordinate `t` against a 1e-6
+relative epsilon. But `edge.points` is a `Float32Array` while the node table is float64, so a
+node sitting exactly on an endpoint reproduces with ~1.5e-5 m of coordinate error at
+coordinates of order 200 — and dividing that by a **short** edge inflates it into a `t` error
+far larger than 1e-6. On the spiral's 2.4 m chords, **24 shared vertices read as mid-edge**.
+Each grew a phantom third leg direction, which promoted a mitred bend into a full
+intersection; the intersection's deck laid a sidewalk patch (the cream quad), and its
+approach trim swallowed the tiny edges either side, which is where the ribbon vanished.
+
+The fix is to test the endpoint **in metres**: `ENDPOINT_EPSILON` = 1 mm, three orders of
+magnitude above the float32 noise and three below the smallest real T-junction offset.
+
+| Metric | before | **after** |
+|---|---:|---:|
+| `world.roads.intersections` | 71 | **47** |
+| `world.roads.spans` | 161 | **188** |
+| `world.roads.triangles` | 67,156 | **65,752** |
+
+Read the 47 against the **pre-park baseline of 59**: the fix removes 12 phantom decks that
+were already sitting on ordinary city streets before the park existed. Everything else is
+unchanged — crosswalks 122, signals 41, stop signs 81, `roads.props` 340, curvature
+`{curvedEdges 80, maxTurnDeg 28.96, maxStreetTurnDeg 5.589, maxTrim 11.92}`, footpaths
+`{edges 50, length 204.8}`.
+
+The general lesson, which applies to any future authored polyline: **a tolerance that is
+relative to edge length is not a tolerance on a graph with mixed edge lengths.** The lattice's
+24–48 m edges hid this for four phases.
 
 ---
 
@@ -865,6 +1027,16 @@ above `MIN_SPAN` 1.2 — no span is lost, though street furniture cadence thins 
   sample spacing, crossing code `CROSS_NONE`.** NPCs then route through alleys, which is what
   makes them feel like part of town instead of a service corridor.
 
+**Third change, found by the regression it caused.** `tests/townsfolk.spec.ts` gates on the
+BAND under an NPC's feet and treats every `travel` band as a carriageway. That predates alleys
+and it is wrong for them: a lane is 6.40 of `travel` end to end with no footway, so the moment
+alleys landed the spec started convicting the delivery-yard cast of standing in traffic — two
+offenders per run, at `cls 'lane'`, `band 'travel'`, `lateral 3.099`, which is the alley's own
+walk node. **`npcCensus` publishes `road` (the class) alongside `surface` (the band), and the
+band test applies only to classes that HAVE a footway.** A band without its class cannot answer
+the question the census exists for, and a spec that has been quietly failing for two landings
+is not coverage.
+
 ### D.4 Alley safety and dressing (this is the kids-UX gate)
 
 | Rule | Value | Why |
@@ -989,6 +1161,10 @@ no new geometry family is introduced. `geometries` and `textures` counts are unc
 | **R subtotal** | | **+7,780** | **+6,130** |
 | Building plinths on levelled pads (~60 × 16) | C | +960 | +960 |
 | Bellflower Park dressing: spiral path ribbon + pavilion | C | +1,400 | +1,400 |
+| — ribbon **measured** (50 edges, 204.8 m, no pavilion yet) | C | **+2,128** | **+2,128** |
+| — hill planting **measured** (§C.8, +67 props) | C | — | **+6,129** |
+| — phantom-deck fix **measured** (§C.8, road row 67,156 → 65,752) | R | — | **−1,404** |
+| — mobile prop LOD **measured** (§E.4, prop row 464,212 → 343,540) | H | 0 | **−120,672** |
 | **C subtotal** | | **+2,360** | **+2,360** |
 | Terrain (resolution unchanged) | H | 0 | 0 |
 | **TOTAL** | | **+10,140** | **+8,490** |
@@ -1004,6 +1180,17 @@ row, per §6.3 rule 8) is: drop the alley ribbon's two 0.80 m verge bands on mob
 verges are flush with the running surface, so merging them into the travel quad is invisible
 and saves ~40 % of the alley ribbon.
 
+> **~~Open defect~~ Fixed — `district:hilltop` was over the mobile triangle budget.** Recorded
+> here at **381,091 / 300,000** when Phase 5 landed. The remedy suggested below — a mobile
+> draw-distance cull, or `buildScatter(density < 1)`, "both worth measuring against each
+> other" — is exactly what happened, and the answer was *both*: see **§E.4**.
+>
+> Two things in the original entry were wrong and are worth keeping visible. First, the defect
+> was never `district:hilltop`-specific; a full sweep of all 28 `setState` names found
+> **10 of them over the mobile budget**, and hilltop was only the third worst. Naming one
+> vantage from one capture made a systemic overrun look local. Second, the two remedies are not
+> alternatives — neither one alone clears the worst state.
+
 ### E.3 CPU / world build
 
 | | today | proposed |
@@ -1015,6 +1202,91 @@ and saves ~40 % of the alley ribbon.
 The broadphase is a prerequisite (§B.5). With it, world build gets **faster than today** while
 carrying four times the road geometry. Publish `world.roads.distanceQueries` and
 `world.roads.bucketMax` so the next person who adds 40 segments sees the cost immediately.
+
+### E.4 Mobile prop LOD — the fix for the §E overrun
+
+Two levers, both in [World.ts](../../src/world/World.ts), both mobile-only:
+
+| Constant | Value | What it does |
+|---|---:|---|
+| `MOBILE_SCATTER_DENSITY` | `0.5` | passed to `buildScatter`, which divides each layer's grid pitch by `sqrt(density)` — so half the jittered-grid props |
+| `SCATTER_CULL_RADIUS` | `200` m | per-frame visibility toggle on the 54 baked nature chunks, from `updatePresentation` |
+
+#### Why both, and why these numbers
+
+The sweep is the reason. Measuring one vantage and generalising is what produced the wrong
+diagnosis in the first place, so every candidate was scored across all 28 states, with
+`prairie` — the worst case for a *distance* cull, because its vegetation is dense in the near
+field — as the deciding row:
+
+| Configuration | world prop triangles | `prairie` frame |
+|---|---:|---:|
+| as landed in #20 | 464,212 | 382,098 |
+| density 0.5, cull 240 m | 343,540 | 319,923 |
+| density 0.4, cull 240 m | 322,491 | 315,389 |
+| **density 0.5, cull 200 m** | **343,540** | **288,279** |
+
+Two readings fall out of that table. Pushing density from 0.5 to 0.4 buys only ~6 % more,
+because a growing share of what remains is the farm crop rows and fencing, which are not
+jittered-grid layers and do not thin at all — paying for that in extra bald ground is a bad
+trade. And the cull radius is worth far more than the last slice of density: 240 → 200 m saves
+31,644 triangles at `prairie` where density 0.5 → 0.4 saves 4,534.
+
+200 m was chosen against the fog, not against the budget. `fogNear` is 190, so 200 is the
+nearest radius at which a chunk has already begun to haze out; the budget alone would have
+accepted 240. The cull measures **horizontal distance to the chunk's nearest point**, not to
+its centre — a chunk is 64 m across, so a centre test would blink props out while they stood
+45 m nearer than the radius claims. Vertical distance is deliberately excluded: from
+Bellflower Hill's crest the camera is ~11 m up, and folding that in would pull the whole ring
+in by a metre for no visual reason.
+
+One consequence to be explicit about: `density = 0.5` produces a *different* grid, not a subset
+of the desktop one, so mobile and desktop no longer share prop positions. Both are seeded, so
+each platform is reproducible against itself, which is all a capture baseline requires.
+
+#### Measured result: 10 of 28 mobile states over → 0 of 28
+
+Every state that was over budget, before and after (mobile, limit 300,000):
+
+| state | before | after | Δ |
+|---|---:|---:|---:|
+| `district:alley-parking` | 412,506 | 291,527 | −120,979 |
+| `prairie` | 382,098 | 288,279 | −93,819 |
+| `district:hilltop` | 367,116 | 264,309 | −102,807 |
+| `clinic-interior` | 362,567 | 268,901 | −93,666 |
+| `school-interior` | 355,896 | 284,171 | −71,725 |
+| `bakery-interior` | 329,926 | 291,738 | −38,188 |
+| `plaza` | 325,001 | 255,453 | −69,548 |
+| `district:facades` | 315,196 | 288,074 | −27,122 |
+| `farm` | 314,990 | 282,935 | −32,055 |
+| `district:alley` | 301,408 | 246,708 | −54,700 |
+
+Worst remaining state is `bakery-interior` at 291,738 — **2.8 % of headroom**, which is thin;
+the next system that adds mobile geometry must re-run this sweep rather than trusting the
+spawn capture. Draw calls came down with it (worst state 101 → 93 of 150). Spawn capture:
+mobile 276,178 → 272,936 triangles, and the visual metrics barely move — colour entropy
+5.79 → 5.80 bits, edge density 0.351 → 0.352 — so the thinning does not read as a flattened
+image at the gating vantage.
+
+Desktop is untouched and was verified so: `props 4346`, `propTriangles 464212`,
+`chunksCulled 0`, spawn 449,431 triangles — identical to the figures in §C.8.
+
+#### The diagnostic
+
+`world.chunksCulled` (0 on desktop, 28 at the mobile spawn) is the only counter that moves if
+the cull silently stops being applied — a capture can assert the LOD *ran* instead of assuming
+it. It belongs to the same rule as §F.3: a system that cannot be observed cannot be regressed
+against.
+
+> **Open defect — two desktop vantages are over 750,000 triangles.** Found by the same sweep
+> and **not fixed here**: `prairie` **810,570 / 750,000** and `district:alley-parking`
+> **798,731 / 750,000**. This predates both this change and #20 — desktop geometry is
+> bit-identical before and after — and it has a different cause than the mobile overrun, so the
+> same remedy does not transfer. At `prairie` the near-field vegetation alone is 271,741
+> triangles and `outline:nature-chunk` adds 73,802; a 280 m cull recovers only 23,760 there.
+> Fixing it properly means either a real LOD (impostor or reduced-detail chunk beyond ~150 m)
+> or thinning desktop scatter, and the second changes the primary visual baseline for every
+> capture in this repo. Track as its own change; do not bolt it onto a feature diff.
 
 ---
 
@@ -1032,7 +1304,7 @@ exist. All names must be registered in `VANTAGES`/`VENUE_STATES` in
 | `district:boulevard-cross` | at the boulevard crossing, kerb height | signal set unchanged, 15.00 m crossing in two 7.50 halves |
 | `district:curve` | on `x = −150` at `z = −136`, looking north | the 22.4°-per-block bend, mitred joints, no faceting |
 | `district:hill` | park east entrance (−150, −160), looking west | Bellflower Hill from the street; landmark sightline |
-| `district:hilltop` | the crest (−198, −160), looking east | camera does not clip on a 25 % lawn; town legible below |
+| `district:hilltop` | the crest (−198, −160), looking east | camera does not clip on a 21.5 % lawn; town legible below |
 | `district:alley` | a quarter down the first alley, looking along it | the 6.40 shared surface is paved and open end to end |
 | `district:alley-parking` | standing IN a shop's kerbside bay, looking at the shop | the enforced kerb bay exists and fronts its own plot |
 | `district:civic-square` | on the pavement outside a civic plot, facing it | zoning actually moved the big buildings |
@@ -1058,6 +1330,14 @@ exist. All names must be registered in `VANTAGES`/`VENUE_STATES` in
   inside the building. It stands in the bay now.
 - `district:hill` and `district:hilltop` remain unregistered — both frame Bellflower Hill, which
   did **not** land with the park super-block; see the phase-4 note below.
+
+**Phase 5 registers both of them**, now that the hill exists. Like `district:park` they resolve
+off `cityParkRect()` rather than off a literal, so the rectangle stays the single authority for
+the park, the dome and the spiral's outer radius alike. Measured player positions after a
+`setState` and two frames: `district:hill` (−153, 4.11, −160), `district:hilltop`
+(−198, **9.92**, −160), against `district:park` (−156, 4.11, −160). The 5.81 gu between rim and
+crest is the proof the dome landed — 4.00 of it is Bellflower Hill and the remaining 1.81 is
+the city macro, which is the same ≈ 3 % of background grade that forced H down to 4.0 (§C.6).
 
 **Phase 4 adds one name the table above does not list: `district:park`.** It stands 6.00 m
 inside the super-block's east edge at `z = −160`, looking west down the line `z = −160` would
@@ -1109,6 +1389,7 @@ produce the table in §C.6 (8.00 m central difference, 1 m spacing on centre lin
 | `world.roads` (extend) | `profiles: {highway, arterial, street, lane, path}`, `alleys`, `curvedEdges`, `maxTurnDeg`, `maxTrim`, `bucketMax`, `distanceQueries` |
 | `world.zoning` (new) | `blocks`, `civic`, `commercial`, `residential`, `park`, `plots`, `commercialPlots`, `downgraded`, `violations`, `kerbBays`, `alleyBays`, `alleys`, `highwayVetoed`, `civicPromoted`, `highwayBlocked` |
 | `world.terrain` (new) | `districtRelief`, `maxStreetGrade`, `maxSidewalkGrade`, `gradeSamplesOverCap` |
+| `world` (extend, §E.4) | `chunksCulled` — nature chunks the mobile draw-distance cull is hiding this frame; 0 on desktop |
 
 Gate values for CI: `world.zoning.violations === 0`, `world.terrain.gradeSamplesOverCap === 0`,
 `world.roads.curvature.maxStreetTurnDeg < 31.79`, `world.roads.signals === 41`,
@@ -1222,7 +1503,11 @@ landable edit.
    placement and marking.
 7. Pad levelling with a ≤ 0.60 m plinth skirt, ≤ 1.20 m step, reject beyond (§C.7 item 1).
 8. `placeVenues`: claim by zone eligibility then rank (§D.6).
-9. Bellflower Park content: the spiral `path` polyline, pavilion, pond, bandstand.
+9. Bellflower Park content: ~~the spiral `path` polyline~~ **landed**; ~~hill planting~~
+   **landed** (§C.8 — it is a `ScatterField` change, not a `CityDistrict` one); pavilion, pond
+   and bandstand still open. Note `VENUE_ZONES.pavilion` is `['park', 'residential']` but
+   `Zoning.ts` skips plot enumeration for park blocks, so the pavilion needs a placement route
+   that does not go through plots.
 10. Publish `world.zoning` (§F.3).
 
 ### Owner H — `worldMap.ts`, `Terrain.ts`, `Game.ts`, `World.ts`
@@ -1237,8 +1522,9 @@ landable edit.
 6. Verify the follow camera on Bellflower Hill at `district:hilltop`; if it clips, the terrain
    raycast clamp is yours.
 7. `Terrain.ts`'s "`heightAt` never produces a slope steeper than ~30 degrees" comment stays
-   true (new max is 25.29 % = 14.2°) — re-confirm after landing so the triplanar decision is
-   still justified.
+   true (predicted max 25.29 % = 14.2°) — re-confirm after landing so the triplanar decision is
+   still justified. **Confirmed:** measured max is **21.55 % = 12.2°**, at (−186, −170) on the
+   Bellflower Hill lawn. Lower than predicted because H landed at 4.0, not 5.0 (§C.6).
 
 ---
 
