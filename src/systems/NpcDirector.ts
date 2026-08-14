@@ -114,6 +114,16 @@ export interface AnchorRegistry {
 export interface NpcDiagnostics {
   readonly simulated: number;
   readonly rendered: number;
+  /** Authored residents seated in the town (`characters/TownCast.ts`). */
+  readonly named: number;
+  /**
+   * How many of them survived the render budget this frame. Residents sort ahead
+   * of the crowd inside their tier, so on the high street this should be all of
+   * them — a probe asserts it, on mobile too.
+   */
+  readonly namedRendered: number;
+  /** Residents mid-greeting right now. */
+  readonly greeting: number;
   readonly drawCalls: number;
   readonly triangles: number;
   readonly tierCounts: readonly [number, number, number, number];
@@ -127,6 +137,15 @@ export interface NpcSystem extends GameSystem<NpcDiagnostics> {
   readonly group: THREE.Group;
   populate(rng: Rng, specs?: readonly NpcSpec[]): void;
   setRenderBudget(count: number): void;
+  /**
+   * Start a greeting on every resident within `radius` of a point, and report
+   * how many actually began one. This is what the Wave button reaches for; it is
+   * NOT how a greeting normally starts (walking up to somebody is), so nothing
+   * here is on a key binding — see `src/core/actions.ts`, all five slots taken.
+   */
+  greetNear(x: number, z: number, radius: number): number;
+  /** The authored eight, in cast order. Empty until `populate` seats them. */
+  readonly residents: readonly Npc[];
   /** Live agent list, for the integrator's collision / interaction passes. */
   readonly agents: readonly Npc[];
 }
@@ -147,6 +166,14 @@ export interface NpcSystemOptions {
   readonly mobile?: boolean;
   /** §7.3: 90 simulated citywide. */
   readonly population?: number;
+  /**
+   * The authored residents, already carrying their `resident` identity and their
+   * `seat` (venue door apron plus optional work/social anchors, in world units).
+   * They are placed FIRST and take their nodes from those points; the anonymous
+   * crowd then fills what is left of `population`, so seating the cast does not
+   * grow the simulated count.
+   */
+  readonly residents?: readonly NpcSpec[];
   /** §7.3: <=34 rendered desktop, <=16 mobile. */
   readonly renderBudget?: number;
 }
@@ -802,6 +829,12 @@ attribute vec4 aAnim;      // gaitPhase, stride (speed/12), sin(breathPhase), ca
 attribute vec4 aColorPack;  // fur, accent, accessory, blush (packed sRGB bytes)
 attribute vec4 aEar;       // scaleX, scaleY, scaleZ, tiltRadians
 attribute vec4 aFlags;     // featureBits, muzzleScaleX, muzzleScaleZ, blinkLid (1 open .. 0 shut)
+// Greeting wave, |aGreet| = 0 idle .. 1 mitten fully up. ZERO for every agent
+// that is not mid-greeting, which is what makes the branch below a provable
+// no-op for the other eighty-nine. The SIGN is the accessibility flag: negative
+// means "held pose, no flap" (prefers-reduced-motion, the Calm setting, or a
+// frozen capture) — the wave still happens, it just stops oscillating.
+attribute float aGreet;
 
 uniform vec3 uHeadPivot;
 uniform vec3 uTorsoPivot;
@@ -908,6 +941,17 @@ void npcTransform( out vec3 outPos, out vec3 outNormal ) {
     vec3 armAxis = vec3( ${ARM_SWING_AXIS_X}, side * ${ARM_SWING_AXIS_Y}, 0.0 );
     p = npcRotAxis( p, armAxis, a );
     n = npcRotAxis( n, armAxis, a );
+    // One mitten goes up and waves back. Only the +side arm: a two-handed wave
+    // reads as surrender, and one raised paw is what the heroes do on a sticker.
+    // The gait clock never stops (its floor is 3 rad/s, see the phase integrator)
+    // so a standing resident still has a clock to flap on.
+    float greet = abs( aGreet );
+    if ( greet > 0.001 && side > 0.0 ) {
+      float flap = max( aGreet, 0.0 ) * sin( phase * 2.2 ) * 0.35;
+      float lift = greet * 1.2 + flap;
+      p = npcRotZ( p, lift );
+      n = npcRotZ( n, lift );
+    }
   } else if ( motion > 3.5 ) {
     // radians( 0.8 + stride * 26 ).
     float a = swing * side * ( 0.0140 + stride * 0.4538 );
@@ -1092,6 +1136,7 @@ interface InstanceBatch {
   readonly colors: THREE.InstancedBufferAttribute;
   readonly ear: THREE.InstancedBufferAttribute;
   readonly flags: THREE.InstancedBufferAttribute;
+  readonly greet: THREE.InstancedBufferAttribute;
   readonly capacity: number;
   readonly trianglesPerInstance: number;
   count: number;
@@ -1109,18 +1154,24 @@ function createBatch(
   const colors = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4);
   const ear = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4);
   const flags = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4);
+  // Zero-filled, and only a greeting resident ever writes anything else — the
+  // outline hull shares this BufferGeometry, so the raised mitten is inked for
+  // free rather than needing a second attribute on a second geometry.
+  const greet = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1);
   anim.setUsage(THREE.DynamicDrawUsage);
   colors.setUsage(THREE.DynamicDrawUsage);
   ear.setUsage(THREE.DynamicDrawUsage);
   flags.setUsage(THREE.DynamicDrawUsage);
+  greet.setUsage(THREE.DynamicDrawUsage);
   geometry.setAttribute('aAnim', anim);
   geometry.setAttribute('aColorPack', colors);
   geometry.setAttribute('aEar', ear);
   geometry.setAttribute('aFlags', flags);
+  geometry.setAttribute('aGreet', greet);
 
   const bodyMaterial = new THREE.MeshToonMaterial({ color: 0xffffff, gradientMap: ramp, fog: true });
   bodyMaterial.name = `${label}-body`;
-  patchBody(bodyMaterial, createUniforms(false), `npc-body-v2`);
+  patchBody(bodyMaterial, createUniforms(false), `npc-body-v3`);
 
   const mesh = new THREE.InstancedMesh(geometry, bodyMaterial, capacity);
   mesh.name = label;
@@ -1139,7 +1190,7 @@ function createBatch(
       fog: true,
     });
     outlineMaterial.name = `${label}-outline`;
-    patchOutline(outlineMaterial, createUniforms(true), `npc-outline-v2`);
+    patchOutline(outlineMaterial, createUniforms(true), `npc-outline-v3`);
     // Same BufferGeometry object, so every per-instance attribute above is shared
     // automatically; only `instanceMatrix` has to be mirrored each frame.
     outline = new THREE.InstancedMesh(geometry, outlineMaterial, capacity);
@@ -1159,6 +1210,7 @@ function createBatch(
     colors,
     ear,
     flags,
+    greet,
     capacity,
     trianglesPerInstance: source.triangles,
     count: 0,
@@ -1320,13 +1372,63 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     return chosen;
   }
 
+  /** Sidewalk node nearest a world point that a townsperson may actually stand on. */
+  function standableNodeAt(x: number, z: number): number {
+    return nav.nearestStandable(nav.nearestNode(x, z));
+  }
+
+  /**
+   * Seat the authored cast at their venues, before the crowd exists.
+   *
+   * Order matters twice over: they take the door-apron nodes they belong at
+   * rather than whatever the §3 cadence walk happens to leave free, and they own
+   * the low agent indices, so a resident is never the agent that falls off the
+   * end of the population budget.
+   */
+  function seatResidents(): void {
+    const specs = options.residents;
+    if (!specs) return;
+    for (const spec of specs) {
+      const seat = spec.seat;
+      const home = seat ? standableNodeAt(seat.door.x, seat.door.z) : 0;
+      const work = seat?.work ? standableNodeAt(seat.work.x, seat.work.z) : home;
+      const social = seat?.social ? standableNodeAt(seat.social.x, seat.social.z) : work;
+      const npc = new Npc({ ...spec, homeNode: home, workNode: work, socialNode: social });
+      npc.x = nav.graph.nodes[home * 2];
+      npc.z = nav.graph.nodes[home * 2 + 1];
+      npc.y = ground(npc.x, npc.z) + 0.06;
+      // No lateral jitter: she stands where her shop is, not 1.15 gu off it.
+      npc.lateral = 0;
+      npc.gaitPhase = (spec.id % 7) * 0.9;
+      npc.breathPhase = (spec.id % 5) * 1.25;
+      // Offset well clear of the crowd's 0..89 so no resident shares a blink
+      // beat with the stranger standing next to her.
+      npc.blinkPhase = blinkPhase(1000 + agents.length);
+      // The apron carries the direction you leave the shop in — which is the way
+      // she should be looking, rather than back at her own door.
+      npc.heading = seat?.face ?? 0;
+      npc.speed = 0;
+      npc.velocityX = 0;
+      npc.velocityZ = 0;
+      npc.activity = 'idle';
+      agents.push(npc);
+      brains.push(createSeededRandom((NPC_STREAM_OFFSET + spec.id * 7919) >>> 0));
+      archetypes.add(archetypeKey(npc.appearance));
+    }
+  }
+
   function populate(rng: Rng, specs?: readonly NpcSpec[]): void {
     agents.length = 0;
     brains.length = 0;
     archetypes.clear();
 
+    seatResidents();
+
     const nodes = spawnPoints(rng, population);
-    const count = specs ? Math.min(specs.length, nodes.length) : nodes.length;
+    // The cast counts against the population, so seating eight residents costs
+    // eight strangers rather than adding eight agents to every budget row.
+    const room = Math.max(0, population - agents.length);
+    const count = Math.min(specs ? specs.length : nodes.length, nodes.length, room);
 
     for (let i = 0; i < count; i += 1) {
       const spec = specs ? specs[i] : createNpcSpec(i, rng, palette);
@@ -1381,7 +1483,11 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
         goal = npc.spec.workNode;
         break;
       case 'social':
-        goal = anchorNode(npc, rng);
+        // A resident's social mark is her own venue's queue/easel anchor; the
+        // crowd searches for one. Both still go through `nearestStandable` below.
+        goal = npc.spec.socialNode !== undefined && npc.spec.socialNode >= 0
+          ? npc.spec.socialNode
+          : anchorNode(npc, rng);
         break;
       default:
         goal = nav.wanderTarget(npc.x, npc.z, 55, rng);
@@ -1491,6 +1597,112 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
   }
 
   // -------------------------------------------------------------------------
+  // Greeting
+  //
+  // The whole feature, in one state machine: walk up to a resident and she stops,
+  // turns to look at you, bobs once and puffs a heart. Three rules shape it, and
+  // all three come from the kids-UX charter rather than from the renderer:
+  //
+  //   - It must never read as rejection (GAME_DESIGN §12). The cooldown suppresses
+  //     the REPEAT bob and squeak only; while you are stood in front of her she
+  //     keeps facing you and holds a soft idle, every time, forever.
+  //   - It must be legible with the sound off (§12.7). The turn, the raised
+  //     mitten and the heart puff carry it; the squeak is a bonus, never the
+  //     message.
+  //   - It must not park her in traffic (§0). Every start is gated on
+  //     `pedestrianSafeAt`, and a vetoed start walks her to the kerb instead.
+  // -------------------------------------------------------------------------
+
+  /** She notices you inside this. About two shopfronts of pavement. */
+  const GREET_RADIUS = 6.5;
+  /** Seconds of bob + wave. */
+  const GREET_DURATION = 1.4;
+  /** Seconds before the bob and squeak may repeat. The LOOK never cools down. */
+  const GREET_COOLDOWN = 12;
+  /** rad/s. Slower than `TURN_RATE` — a townsperson turns to look, she doesn't snap. */
+  const GREET_TURN_RATE = 4.2;
+  const GREET_BOB = 0.06;
+
+  const residents: Npc[] = [];
+  /** Residents whose greeting BEGAN this frame; drained by the integrator. */
+  const greetStarts: Npc[] = [];
+  let calmMotion = false;
+
+  function easeHeadingTo(npc: Npc, target: number, delta: number): void {
+    // Under Calm (or a frozen capture) she still ends up facing the player —
+    // she just gets there without the turn being animated. §12.7 asks for the
+    // motion removed, not the greeting.
+    if (calmMotion) {
+      npc.heading = target;
+      return;
+    }
+    let diff = target - npc.heading;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    const step = GREET_TURN_RATE * delta;
+    npc.heading += THREE.MathUtils.clamp(diff, -step, step);
+  }
+
+  function startGreeting(index: number): boolean {
+    const npc = agents[index];
+    const rng = brains[index];
+    // Both draws happen on BOTH paths, before the safety test, so vetoing a
+    // greeting cannot re-phase this resident's stream and change every later
+    // decision she makes. Same discipline as `tickBrain`'s scatter gate.
+    const jitter = rng();
+    const retry = rng();
+    if (!pedestrianSafeAt(npc.x, npc.z)) {
+      retreatToKerb(npc);
+      // Not the full cooldown: she was interrupted, not answered. She will greet
+      // from the kerb a moment later, which is the no-rejection rule.
+      npc.greetCooldown = 1 + retry * 1.5;
+      return false;
+    }
+    npc.greetTimer = GREET_DURATION * (0.92 + jitter * 0.16);
+    npc.greetCooldown = GREET_COOLDOWN;
+    greetStarts.push(npc);
+    return true;
+  }
+
+  /**
+   * One resident's frame of greeting. Runs after the brain and after
+   * `faceVelocity`, so the look-at wins the frame it is engaged.
+   */
+  function tickGreeting(index: number, delta: number, playerX: number, playerZ: number): void {
+    const npc = agents[index];
+    if (npc.greetCooldown > 0) npc.greetCooldown -= delta;
+    if (npc.greetTimer > 0) npc.greetTimer = Math.max(0, npc.greetTimer - delta);
+
+    const near = Math.hypot(npc.x - playerX, npc.z - playerZ) <= GREET_RADIUS;
+    if (near && npc.greetTimer <= 0 && npc.greetCooldown <= 0) startGreeting(index);
+    if (!near && npc.greetTimer <= 0) return;
+
+    npc.greetHeading = Math.atan2(-(playerX - npc.x), -(playerZ - npc.z));
+    easeHeadingTo(npc, npc.greetHeading, delta);
+
+    // Held still by topping up the activity timer rather than by pinning the
+    // speed: `tickBrain` then eases her to a halt through the same `decelerate`
+    // everybody else stops with, and resumes her schedule the moment you leave.
+    npc.activity = 'idle';
+    npc.activityTimer = Math.max(npc.activityTimer, 0.25);
+
+    if (npc.greetTimer > 0 && !calmMotion) {
+      const t = 1 - npc.greetTimer / GREET_DURATION;
+      // One bob, enveloped so it starts and ends on the ground rather than
+      // snapping down when the timer runs out.
+      npc.y += Math.sin(t * Math.PI * 2) * Math.sin(t * Math.PI) * GREET_BOB;
+    }
+  }
+
+  /** |aGreet| for this frame: ramp in, hold, ease out. 0 when not greeting. */
+  function greetPose(npc: Npc): number {
+    if (npc.greetTimer <= 0) return 0;
+    const remaining = npc.greetTimer;
+    const elapsed = GREET_DURATION - remaining;
+    return THREE.MathUtils.clamp(Math.min(elapsed / 0.22, remaining / 0.3), 0, 1);
+  }
+
+  // -------------------------------------------------------------------------
   // Render
   // -------------------------------------------------------------------------
 
@@ -1535,6 +1747,12 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     flags[slot * 4 + 1] = muzzle[0];
     flags[slot * 4 + 2] = muzzle[1];
     flags[slot * 4 + 3] = blinkLid(npc.blinkClock, npc.blinkPhase);
+
+    // Negative = held pose, no flap: the Calm setting, `prefers-reduced-motion`,
+    // and the capture freeze all land here.
+    const pose = greetPose(npc);
+    (batch.greet.array as Float32Array)[slot] =
+      calmMotion || reducedMotion ? -pose : pose;
   }
 
   function commit(batch: InstanceBatch, count: number): void {
@@ -1546,6 +1764,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     batch.colors.needsUpdate = true;
     batch.ear.needsUpdate = true;
     batch.flags.needsUpdate = true;
+    batch.greet.needsUpdate = true;
     if (batch.outline) {
       batch.outline.count = count;
       batch.outline.visible = count > 0;
@@ -1572,6 +1791,7 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
     const hour = ctx.hour ?? 12;
     const reducedMotion = ctx.reducedMotion ?? false;
     const delta = ctx.paused ? 0 : ctx.delta;
+    calmMotion = (ctx.calm ?? false) || reducedMotion;
 
     ctx.camera.updateMatrixWorld();
     scratchCameraPosition.setFromMatrixPosition(ctx.camera.matrixWorld);
@@ -1618,6 +1838,10 @@ export function createNpcSystem(options: NpcSystemOptions): NpcSystem {
           tickBrain(i, delta, ctx.elapsed, hour);
           faceVelocity(npc, delta);
           npc.y = ground(npc.x, npc.z) + 0.06;
+          // After the brain and after `faceVelocity`: an engaged resident's
+          // look-at has to win the frame, and `faceVelocity` early-returns below
+          // 0.05 speed anyway, so the two never fight for long.
+          if (npc.spec.resident) tickGreeting(i, delta, ctx.playerX, ctx.playerZ);
           if (tier <= 1) activeIndices.push(i);
         } else {
           npc.brainDebt += delta;

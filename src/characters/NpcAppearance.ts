@@ -10,7 +10,11 @@
  * see CLAUDE.md. The two of them are the ONLY characters in this project that may
  * look like that, so:
  *
- *   1. `Species` does not contain `panda` or `bear`. It cannot be spelled.
+ *   1. The GENERATOR cannot roll `panda` or `bear`: `ROLE_PROFILE` lists neither
+ *      and `FORBIDDEN_SPECIES` throws if one ever appears there. (The `Species`
+ *      union itself was reopened by the owner override of 2026-08-13 so authored
+ *      residents in `TownCast.ts` can be bears and pandas; the anonymous crowd
+ *      this file generates is unchanged.)
  *   2. `PaletteBook.reserved` holds the hero fur/accent pairs, and `makeAppearance`
  *      re-rolls any fur or ear colour that lands within `reservedDeltaE` (CIE76,
  *      default 10 per ART_BIBLE §10.2 rule 5) of one of them.
@@ -41,8 +45,12 @@ export type Rng = () => number;
 // ---------------------------------------------------------------------------
 
 /**
- * ART_BIBLE §10.2 rule 2, exactly. There is deliberately no `panda` and no `bear`
- * member: a reserved silhouette must be unspellable, not merely discouraged.
+ * ART_BIBLE §10.2 rule 2, as amended by the OWNER OVERRIDE of 2026-08-13
+ * (CLAUDE.md): `bear` and `panda` ARE spellable now, because Alan wants the town
+ * to look like the heroes' world. What did not change is who may spell them —
+ * `ROLE_PROFILE` still lists neither, so `makeAppearance` cannot roll one and the
+ * anonymous crowd stays as it was. They exist for AUTHORED residents only
+ * (`characters/TownCast.ts`), which build their appearance literal by hand.
  */
 export type Species =
   | 'rabbit'
@@ -56,7 +64,9 @@ export type Species =
   | 'sheep'
   | 'deer'
   | 'otter'
-  | 'mole';
+  | 'mole'
+  | 'bear'
+  | 'panda';
 
 export type EarShape = 'round' | 'tall' | 'droop' | 'tuft' | 'none';
 export type MuzzleShape = 'none' | 'round' | 'bill' | 'snout';
@@ -329,7 +339,7 @@ export function reservedMargin(hex: string, book: PaletteBook): number {
 // Species tables — silhouette, not markings (ART_BIBLE §10.2 rule 2)
 // ---------------------------------------------------------------------------
 
-interface SpeciesShape {
+export interface SpeciesShape {
   readonly ear: EarShape;
   readonly muzzle: MuzzleShape;
   readonly tail: TailShape;
@@ -351,6 +361,11 @@ const SPECIES_SHAPE: Record<Species, SpeciesShape> = {
   deer: { ear: 'tall', muzzle: 'snout', tail: 'ball', eye: 'sleepy', sizeBias: 0.03 },
   otter: { ear: 'round', muzzle: 'round', tail: 'stub', eye: 'dot', sizeBias: 0.01 },
   mole: { ear: 'round', muzzle: 'snout', tail: 'ball', eye: 'sleepy', sizeBias: -0.04 },
+  // Authored residents only (see `Species`): round ear, round muzzle, no snout.
+  // The two rows differ solely in tail so a bear and a panda still read apart
+  // from behind, which is where a townsperson is usually first seen.
+  bear: { ear: 'round', muzzle: 'round', tail: 'stub', eye: 'oval', sizeBias: 0.02 },
+  panda: { ear: 'round', muzzle: 'round', tail: 'ball', eye: 'oval', sizeBias: 0.0 },
 };
 
 export const ALL_SPECIES: readonly Species[] = Object.keys(SPECIES_SHAPE) as Species[];
@@ -370,6 +385,23 @@ const EAR_MORPH: Record<EarShape, readonly [number, number, number, number]> = {
   tuft: [0.6, 1.3, 0.48, -0.3],
   none: [0.0001, 0.0001, 0.0001, 0],
 };
+
+/**
+ * The two tables above, opened up for AUTHORED residents.
+ *
+ * `TownCast.ts` writes its eight appearance literals by hand — it must not call
+ * `makeAppearance`, or every authored resident would re-phase the generator and
+ * `auditPalette` would be auditing a different crowd. It still has to agree with
+ * the renderer about what a `round` ear or a `deer` silhouette IS, so it reads
+ * the same tables instead of restating their numbers.
+ */
+export function speciesShapeOf(species: Species): SpeciesShape {
+  return SPECIES_SHAPE[species];
+}
+
+export function earMorphOf(ear: EarShape): readonly [number, number, number, number] {
+  return EAR_MORPH[ear];
+}
 
 // ---------------------------------------------------------------------------
 // Roles -> job-naming accessory (ART_BIBLE §10.2 rule 4)
