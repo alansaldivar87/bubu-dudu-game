@@ -47,6 +47,17 @@ prompt that spawns you names the directory; use it, and `cd` nowhere else.
 Every worktree shares one `.git`, so `scan.mjs` sees the whole repo no matter which
 checkout you run it from.
 
+That worktree sits on a **detached HEAD** at `origin/main`, deliberately. `git checkout
+main` there dies with `'main' is already used by worktree at ...` — the main clone owns
+the branch permanently. To resync after a merge:
+
+```bash
+git -C .claude/worktrees/warden fetch origin main
+```
+```bash
+git -C .claude/worktrees/warden checkout --detach origin/main
+```
+
 ## The sweep
 
 ```bash
