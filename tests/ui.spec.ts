@@ -159,12 +159,15 @@ test('running dims the HUD, and running out of hearts hands the screen to the hu
   await expect(page.locator('html')).toHaveClass(/is-down/);
   await expect(page.locator('#objective-text')).toHaveText('Wait for a hug!');
   // Controls fade out of the way of the moment, but the screen stays readable —
-  // this is a hug, not a game over screen.
-  const opacity = await page.evaluate(
-    () => getComputedStyle(document.querySelector('#touch-controls')!).opacity,
-  );
-  expect(Number(opacity)).toBeLessThan(1);
-  expect(Number(opacity)).toBeGreaterThan(0.2);
+  // this is a hug, not a game over screen. The fade is a CSS transition
+  // (--dim-in: 420ms), so poll instead of racing its first frame: WebKit
+  // mobile still reports opacity 1 for a beat after is-down lands.
+  const controlsOpacity = () =>
+    page.evaluate(() =>
+      Number(getComputedStyle(document.querySelector('#touch-controls')!).opacity),
+    );
+  await expect.poll(controlsOpacity).toBeLessThan(1);
+  expect(await controlsOpacity()).toBeGreaterThan(0.2);
 
   await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.setState('active-play'));
   await expect(page.locator('html')).not.toHaveClass(/is-down/);
