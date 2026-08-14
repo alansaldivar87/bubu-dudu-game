@@ -865,6 +865,16 @@ above `MIN_SPAN` 1.2 — no span is lost, though street furniture cadence thins 
   sample spacing, crossing code `CROSS_NONE`.** NPCs then route through alleys, which is what
   makes them feel like part of town instead of a service corridor.
 
+**Third change, found by the regression it caused.** `tests/townsfolk.spec.ts` gates on the
+BAND under an NPC's feet and treats every `travel` band as a carriageway. That predates alleys
+and it is wrong for them: a lane is 6.40 of `travel` end to end with no footway, so the moment
+alleys landed the spec started convicting the delivery-yard cast of standing in traffic — two
+offenders per run, at `cls 'lane'`, `band 'travel'`, `lateral 3.099`, which is the alley's own
+walk node. **`npcCensus` publishes `road` (the class) alongside `surface` (the band), and the
+band test applies only to classes that HAVE a footway.** A band without its class cannot answer
+the question the census exists for, and a spec that has been quietly failing for two landings
+is not coverage.
+
 ### D.4 Alley safety and dressing (this is the kids-UX gate)
 
 | Rule | Value | Why |
