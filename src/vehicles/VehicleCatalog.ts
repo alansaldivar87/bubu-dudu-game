@@ -16,7 +16,11 @@ import * as THREE from 'three';
  *    reads as toys, not traffic.
  *
  * Every model gets the same face treatment (eyes, pupils, cheeks, smile): the
- * vehicles are characters, so no drivers are modelled.
+ * vehicles are characters — AND they carry townsfolk. Each model declares
+ * `seats` (driver first) in vehicle-local space; `TrafficSystem` fills them with
+ * the seated rider figures from `buildRiderVariants()`. Enclosed bodies use the
+ * classic peg-people toy read: the rider's lower half sinks into the shell and
+ * the head peeks out of the top.
  */
 
 /** Pastel paint, sampled to sit beside the Kenney nature palette and the NPC wardrobe. */
@@ -48,8 +52,34 @@ export const PAINT = {
   horn: 0xf7c948,
   mint: 0x7fd8c9,
   coral: 0xff8e7a,
+  // Honeypot taxi. Deliberately NOT the hero bears' creams or biscuit tans
+  // (NpcAppearance IP firewall): saturated honey gold sits ΔE76 42+ from every
+  // reserved swatch, and the checker band is espresso/amber, never cream/black.
+  honeyDeep: 0xe0a53a,
+  taxiAmber: 0xffd866,
+  espresso: 0x332621,
   // Rainbow stripes, one entry per band.
   rainbow: [0xff6b6b, 0xffa94d, 0xffe066, 0x8ce99a, 0x74c0fc] as readonly number[],
+} as const;
+
+/**
+ * Rider fur swatches, mirroring `NpcAppearance.ts`'s TOWN_FUR. The hero-family
+ * creams and tans are in the pool since the 2026-08-13 owner override — the cast
+ * is supposed to read like the heroes' world (bears and pandas included), and
+ * the old "never hero-adjacent" ΔE rule is revoked. Only hard rule left: the
+ * repo stays private (CLAUDE.md).
+ */
+const RIDER_FUR = {
+  cream: 0xfff8f0,
+  tan: 0xc89878,
+  cocoa: 0x8a6b4f,
+  espresso: 0x332621,
+  mint: 0xa6e3cb,
+  butter: 0xffd866,
+  lilac: 0xc6b6f0,
+  peach: 0xffbfa0,
+  strawberry: 0xf1738c,
+  sky: 0x8fcbf0,
 } as const;
 
 export type Part = { geometry: THREE.BufferGeometry; color: number };
@@ -253,6 +283,18 @@ export function wheelGeometry(radius: number, width: number, hubColor: number = 
 
 export type VehicleKind = 'car' | 'motorcycle' | 'bicycle';
 
+/**
+ * A rider anchor in vehicle-local space (forward -Z): where a seated figure's
+ * bottom rests. `scale` shrinks the rider to fit the cabin; enclosed shells sit
+ * riders low so only head and ears peek above the bodywork.
+ */
+export interface SeatSlot {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly scale: number;
+}
+
 export interface VehicleModel extends VehicleFace {
   readonly id: string;
   readonly kind: VehicleKind;
@@ -268,6 +310,87 @@ export interface VehicleModel extends VehicleFace {
   readonly cruise: number;
   /** Slow, small vehicles keep off the highways. */
   readonly highwayOk: boolean;
+  /** Rider anchors, driver first. Two-wheelers have exactly one; it is always filled. */
+  readonly seats: readonly SeatSlot[];
+}
+
+// ---------------------------------------------------------------------------
+// Riders — seated townsfolk figures for the seats above.
+// ---------------------------------------------------------------------------
+
+export interface RiderVariant {
+  readonly id: string;
+  /** Vertex-coloured seated figure, forward -Z, bottom at y = 0, ~1.0 tall. */
+  readonly geometry: THREE.BufferGeometry;
+}
+
+type RiderEar = 'round' | 'tall' | 'droop' | 'tuft';
+
+/**
+ * One seated plushie: pear body, stubby paws reaching for the wheel, big head
+ * with a species-flavoured ear silhouette, and the same face treatment as the
+ * vehicles so cast and fleet share a style. Origin is the seat contact point.
+ */
+function riderFigure(id: string, fur: number, ear: RiderEar, earColor = fur): RiderVariant {
+  const parts: Part[] = [];
+  // Seated pear body, slightly forward-leaning.
+  at(parts, sphere(0.26, fur, 10, 8), 0, 0.22, 0.02, undefined, new THREE.Vector3(1.05, 0.8, 0.95));
+  // Paw stubs, raised toward the (imaginary) wheel.
+  for (const side of [-1, 1]) at(parts, sphere(0.085, fur, 7, 6), side * 0.22, 0.3, -0.16);
+  // Head — wider than tall, like the whole cast.
+  at(parts, sphere(0.3, fur, 12, 9), 0, 0.62, 0, undefined, new THREE.Vector3(1.05, 0.95, 0.95));
+  // Ears: the one silhouette cue that keeps a bus full of riders from twinning.
+  if (ear === 'round') {
+    for (const side of [-1, 1]) {
+      at(parts, sphere(0.105, earColor, 8, 6), side * 0.18, 0.88, 0, undefined, new THREE.Vector3(1, 1, 0.6));
+    }
+  } else if (ear === 'tall') {
+    for (const side of [-1, 1]) {
+      at(parts, sphere(0.1, fur, 8, 6), side * 0.13, 0.98, 0, undefined, new THREE.Vector3(0.55, 2.0, 0.5));
+    }
+  } else if (ear === 'droop') {
+    for (const side of [-1, 1]) {
+      at(
+        parts,
+        sphere(0.1, fur, 8, 6),
+        side * 0.24, 0.78, 0,
+        new THREE.Euler(0, 0, side * 1.1),
+        new THREE.Vector3(0.6, 1.5, 0.5),
+      );
+    }
+  } else {
+    for (const side of [-1, 1]) {
+      at(parts, cone(0.07, 0.18, 6, fur), side * 0.16, 0.94, 0, new THREE.Euler(0, 0, -side * 0.35));
+    }
+  }
+  // Face on the -Z hemisphere.
+  for (const side of [-1, 1]) {
+    at(parts, sphere(0.055, PAINT.eyeWhite, 7, 5), side * 0.11, 0.66, -0.25);
+    at(parts, sphere(0.028, PAINT.pupil, 6, 4), side * 0.11, 0.66, -0.29);
+    at(parts, sphere(0.045, PAINT.cheek, 6, 4), side * 0.2, 0.57, -0.2);
+  }
+  at(parts, box(0.1, 0.03, 0.04, PAINT.smile), 0, 0.55, -0.28);
+  return { id, geometry: merge(parts) };
+}
+
+/**
+ * The rider pool, in assignment-rotation order. Nine figures — bears and pandas
+ * first (2026-08-13 owner override: the cast reads like the heroes' world), the
+ * pastel townsfolk interleaved so a full bus still shows variety and never
+ * seats two identical riders side by side.
+ */
+export function buildRiderVariants(): RiderVariant[] {
+  return [
+    riderFigure('rider-cream-bear', RIDER_FUR.cream, 'round'),
+    riderFigure('rider-butter-tall', RIDER_FUR.butter, 'tall'),
+    riderFigure('rider-tan-bear', RIDER_FUR.tan, 'round'),
+    riderFigure('rider-lilac-droop', RIDER_FUR.lilac, 'droop'),
+    riderFigure('rider-panda', RIDER_FUR.cream, 'round', RIDER_FUR.espresso),
+    riderFigure('rider-peach-tuft', RIDER_FUR.peach, 'tuft'),
+    riderFigure('rider-cocoa-bear', RIDER_FUR.cocoa, 'round'),
+    riderFigure('rider-sky-tall', RIDER_FUR.sky, 'tall'),
+    riderFigure('rider-strawberry-round', RIDER_FUR.strawberry, 'round'),
+  ];
 }
 
 function carWheels(r: number, halfTrack: number, halfBase: number): { x: number; y: number; z: number }[] {
@@ -309,6 +432,11 @@ function strawberryCoupe(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.24),
     wheelSlots: carWheels(r, 0.72, 0.95), wheelRadius: r,
     halfLength: 1.55, cruise: 6.4, highwayOk: true,
+    // Two peg-riders sunk into the berry, heads clearing the leafy cap line.
+    seats: [
+      { x: 0.3, y: 1.02, z: 0.35, scale: 0.8 },
+      { x: -0.3, y: 1.02, z: 0.35, scale: 0.8 },
+    ],
   };
 }
 
@@ -334,6 +462,11 @@ function bananaBuggy(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.22),
     wheelSlots: carWheels(r, 0.62, 0.92), wheelRadius: r,
     halfLength: 1.6, cruise: 6.6, highwayOk: true,
+    // Open cockpit: driver on the cream seat block, pillion up the rear curve.
+    seats: [
+      { x: 0, y: 1.22, z: 0.28, scale: 0.85 },
+      { x: 0, y: 1.28, z: 0.9, scale: 0.75 },
+    ],
   };
 }
 
@@ -383,6 +516,8 @@ function carrotPickup(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.26),
     wheelSlots: carWheels(r, 0.7, 1.0), wheelRadius: r,
     halfLength: 1.8, cruise: 6.0, highwayOk: true,
+    // Solo driver behind the glass band; the bed belongs to the leaves.
+    seats: [{ x: 0, y: 1.12, z: -0.45, scale: 0.8 }],
   };
 }
 
@@ -401,6 +536,8 @@ function peapodVan(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.24),
     wheelSlots: carWheels(r, 0.68, 0.95), wheelRadius: r,
     halfLength: 1.8, cruise: 5.8, highwayOk: true,
+    // Driver peeks out ahead of the front pea; the peas stay the cargo.
+    seats: [{ x: 0, y: 1.25, z: -1.25, scale: 0.75 }],
   };
 }
 
@@ -425,6 +562,11 @@ function croissantVan(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.26),
     wheelSlots: carWheels(r, 0.78, 0.85), wheelRadius: r,
     halfLength: 1.5, cruise: 5.6, highwayOk: true,
+    // Bench pair between the bake lines.
+    seats: [
+      { x: 0.35, y: 1.2, z: 0.45, scale: 0.8 },
+      { x: -0.35, y: 1.2, z: 0.45, scale: 0.8 },
+    ],
   };
 }
 
@@ -454,6 +596,8 @@ function cupcakeCar(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.24),
     wheelSlots: carWheels(r, 0.72, 0.7), wheelRadius: r,
     halfLength: 1.15, cruise: 4.6, highwayOk: false,
+    // Driver rides the frosting like a topper, tucked ahead of the swirl.
+    seats: [{ x: 0, y: 1.48, z: -0.62, scale: 0.7 }],
   };
 }
 
@@ -478,6 +622,12 @@ function rainbowMicrobus(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.28),
     wheelSlots: carWheels(r, 0.78, 1.15), wheelRadius: r,
     halfLength: 1.75, cruise: 5.2, highwayOk: true,
+    // The people-mover: three peg-riders down the aisle, heads above the roof rack.
+    seats: [
+      { x: 0, y: 1.55, z: -0.9, scale: 0.85 },
+      { x: 0.38, y: 1.55, z: 0.05, scale: 0.85 },
+      { x: -0.38, y: 1.55, z: 0.9, scale: 0.85 },
+    ],
   };
 }
 
@@ -506,6 +656,65 @@ function unicornCar(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.24, PAINT.horn),
     wheelSlots: carWheels(r, 0.72, 1.0), wheelRadius: r,
     halfLength: 1.55, cruise: 6.2, highwayOk: true,
+    // Pair either side of the mane midline.
+    seats: [
+      { x: 0.3, y: 1.1, z: 0.25, scale: 0.75 },
+      { x: -0.3, y: 1.1, z: 0.6, scale: 0.75 },
+    ],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+
+/**
+ * The town cab: a honey pot on wheels. Alan first suggested "bear taxis", and
+ * the old IP firewall (revoked 2026-08-13 — bears and pandas are welcome now)
+ * steered this design to keep the honey THEME without the bear: a fat golden
+ * pot with a dripping lip, a checker band in espresso/amber, and a lit roof
+ * sign. The pot stays because it reads great, not because bears are banned.
+ */
+function honeypotTaxi(): VehicleModel {
+  const r = 0.32;
+  const parts: Part[] = [];
+  // The pot: a fat belly stretched along Z, base plinth carrying the checkers.
+  at(parts, box(1.34, 0.34, 2.5, PAINT.horn), 0, 0.42, 0);
+  at(parts, sphere(1, PAINT.horn, 14, 10), 0, 1.0, 0, undefined, new THREE.Vector3(0.82, 0.68, 1.38));
+  // Pot lip: a proud elliptical ring at the shoulder, darker honey.
+  at(parts, cyl(0.62, 0.68, 0.24, 12, PAINT.honeyDeep), 0, 1.6, 0.05, undefined, new THREE.Vector3(1.1, 1, 1.5));
+  at(parts, cyl(0.52, 0.58, 0.14, 12, PAINT.horn), 0, 1.76, 0.05, undefined, new THREE.Vector3(1.05, 1, 1.42));
+  // Drips running off the lip down the haunches.
+  for (const [x, z, len] of [[-0.62, 0.55, 0.34], [0.66, -0.2, 0.42], [-0.5, -0.75, 0.28], [0.55, 0.95, 0.3]] as const) {
+    at(parts, sphere(0.11, PAINT.honeyDeep, 8, 6), x, 1.42 - len / 2, z, undefined, new THREE.Vector3(0.8, 1 + len * 2.2, 0.8));
+  }
+  // Checker band on the plinth — espresso and amber, alternating, all four faces.
+  for (let i = 0; i < 6; i += 1) {
+    const z = -1.1 + i * 0.44;
+    const color = i % 2 === 0 ? PAINT.espresso : PAINT.taxiAmber;
+    at(parts, box(0.06, 0.24, 0.4, color), -0.68, 0.42, z);
+    at(parts, box(0.06, 0.24, 0.4, i % 2 === 0 ? PAINT.taxiAmber : PAINT.espresso), 0.68, 0.42, z);
+  }
+  for (const [x, i] of [[-0.45, 0], [0, 1], [0.45, 0]] as const) {
+    at(parts, box(0.4, 0.24, 0.06, i === 0 ? PAINT.espresso : PAINT.taxiAmber), x, 0.42, -1.26);
+    at(parts, box(0.4, 0.24, 0.06, i === 0 ? PAINT.taxiAmber : PAINT.espresso), x, 0.42, 1.26);
+  }
+  // Roof sign: an espresso lozenge with amber end caps, sitting on the lid.
+  at(parts, box(0.56, 0.22, 0.12, PAINT.espresso), 0, 1.95, 0.05);
+  for (const x of [-0.33, 0.33]) at(parts, sphere(0.07, PAINT.taxiAmber, 8, 6), x, 1.95, 0.05);
+  at(parts, box(0.34, 0.1, 0.05, PAINT.taxiAmber), 0, 1.95, -0.04);
+  const eyes = face(parts, 0.98, -1.3, 0.32);
+  return {
+    id: 'honeypot-taxi', kind: 'car', ...eyes,
+    body: merge(parts), wheel: wheelGeometry(r, 0.26, PAINT.taxiAmber),
+    wheelSlots: carWheels(r, 0.72, 0.95), wheelRadius: r,
+    halfLength: 1.55, cruise: 6.0, highwayOk: true,
+    // Peg-riders down in the honey: driver forward of the lip centre, the fare
+    // behind, both sunk so their heads clear the pot mouth (rim seam y 1.76).
+    seats: [
+      { x: 0, y: 1.45, z: -0.3, scale: 0.75 },
+      { x: 0, y: 1.45, z: 0.45, scale: 0.75 },
+    ],
   };
 }
 
@@ -532,6 +741,8 @@ function mintScooter(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.16),
     wheelSlots: [{ x: 0, y: r, z: -0.85 }, { x: 0, y: r, z: 0.85 }], wheelRadius: r,
     halfLength: 1.05, cruise: 5.4, highwayOk: true,
+    // A scooter cannot ride itself: one rider, always seated.
+    seats: [{ x: 0, y: 1.0, z: 0.6, scale: 0.95 }],
   };
 }
 
@@ -556,103 +767,9 @@ function sunnyBicycle(): VehicleModel {
     body: merge(parts), wheel: wheelGeometry(r, 0.09),
     wheelSlots: [{ x: 0, y: r, z: -0.62 }, { x: 0, y: r, z: 0.62 }], wheelRadius: r,
     halfLength: 1.0, cruise: 3.8, highwayOk: false,
+    // One rider on the saddle.
+    seats: [{ x: 0, y: 1.1, z: 0.62, scale: 0.95 }],
   };
-}
-
-// ---------------------------------------------------------------------------
-// Riders
-// ---------------------------------------------------------------------------
-
-/**
- * Where a rider sits in a vehicle's local space (the SEAT surface, not the
- * head): rider origin lands here, facing the vehicle's -Z unless `yaw` says
- * otherwise. Rail coaches and aircraft declare a `seatSlots` list and the
- * systems instance one rider geometry per slot in the same BatchedMesh as the
- * bodywork, so a full train of passengers still costs zero extra draw calls.
- */
-export interface SeatSlot {
-  readonly x: number;
-  readonly y: number;
-  readonly z: number;
-  /** Radians about +Y. 0 faces the vehicle's forward (-Z). */
-  readonly yaw?: number;
-}
-
-export interface RiderVariant {
-  readonly id: string;
-  /** Seated chibi passenger, origin at the seat surface, facing -Z. */
-  readonly geometry: THREE.BufferGeometry;
-}
-
-/** Soft plushy head tones, kept clear of the two hero palettes. */
-const RIDER_FUR = { cream: 0xfff1dd, honey: 0xf2c98d, cocoa: 0xb98a6a } as const;
-
-/**
- * One seated passenger. The pose is baked: a squashed body sphere sitting on
- * the origin, stubby knee bumps forward, paws in the lap, and a big head with
- * the same dot-eye/cheek treatment the NPCs wear. ~0.62 tall seated so a rider
- * reads through a coach window without poking through its roof.
- */
-function rider(
-  id: string,
-  fur: number,
-  outfit: number,
-  ears: 'round' | 'tall' | 'droop' | 'none',
-  hat: 'cap' | 'bow' | 'none',
-  hatColor: number,
-): RiderVariant {
-  const parts: Part[] = [];
-  // Seated body: squashed sphere, bottom on the origin.
-  at(parts, sphere(0.24, outfit, 10, 8), 0, 0.2, 0.02, undefined, new THREE.Vector3(1, 0.82, 0.9));
-  // Knees peeking forward, paws resting on them.
-  for (const side of [-1, 1]) {
-    at(parts, sphere(0.09, outfit, 8, 6), side * 0.11, 0.16, -0.2);
-    at(parts, sphere(0.06, fur, 6, 5), side * 0.12, 0.24, -0.16);
-  }
-  // Head: oversized, chibi.
-  const headY = 0.52;
-  at(parts, sphere(0.21, fur, 12, 9), 0, headY, 0);
-  // Dot eyes with glints, pink cheeks, on the -Z face of the head.
-  for (const side of [-1, 1]) {
-    at(parts, sphere(0.032, PAINT.pupil, 6, 5), side * 0.08, headY + 0.02, -0.185);
-    at(parts, sphere(0.012, PAINT.eyeWhite, 5, 4), side * 0.08 - 0.012, headY + 0.035, -0.205);
-    at(parts, sphere(0.028, PAINT.cheek, 6, 5), side * 0.14, headY - 0.05, -0.155, undefined, new THREE.Vector3(1, 0.8, 0.5));
-  }
-  if (ears === 'round') {
-    for (const side of [-1, 1]) at(parts, sphere(0.07, fur, 7, 5), side * 0.15, headY + 0.16, 0);
-  } else if (ears === 'tall') {
-    for (const side of [-1, 1]) {
-      at(parts, sphere(0.055, fur, 7, 5), side * 0.09, headY + 0.26, 0.01, undefined, new THREE.Vector3(0.8, 2.1, 0.8));
-    }
-  } else if (ears === 'droop') {
-    for (const side of [-1, 1]) {
-      at(parts, sphere(0.06, fur, 7, 5), side * 0.2, headY + 0.02, 0.01, undefined, new THREE.Vector3(0.75, 1.7, 0.75));
-    }
-  }
-  if (hat === 'cap') {
-    at(parts, sphere(0.16, hatColor, 10, 6), 0, headY + 0.14, 0, undefined, new THREE.Vector3(1.1, 0.62, 1.1));
-    at(parts, box(0.18, 0.03, 0.14, hatColor), 0, headY + 0.13, -0.22);
-  } else if (hat === 'bow') {
-    at(parts, sphere(0.05, hatColor, 6, 5), 0.1, headY + 0.18, 0);
-    at(parts, sphere(0.075, hatColor, 6, 5), 0.16, headY + 0.21, 0, undefined, new THREE.Vector3(1.4, 0.8, 0.6));
-    at(parts, sphere(0.075, hatColor, 6, 5), 0.04, headY + 0.24, 0, undefined, new THREE.Vector3(1.4, 0.8, 0.6));
-  }
-  return { id, geometry: merge(parts) };
-}
-
-/**
- * The passenger pool, in seat-fill rotation order — interleaved like the
- * vehicle catalogue so one coach of six shows six different riders.
- */
-export function buildRiderVariants(): RiderVariant[] {
-  return [
-    rider('rider-mint-cap', RIDER_FUR.cream, PAINT.mint, 'round', 'cap', PAINT.coral),
-    rider('rider-pink-bow', RIDER_FUR.honey, PAINT.liner, 'tall', 'bow', PAINT.cherry),
-    rider('rider-banana', RIDER_FUR.cocoa, PAINT.banana, 'droop', 'none', 0),
-    rider('rider-pea-cap', RIDER_FUR.cream, PAINT.peaLight, 'tall', 'cap', PAINT.horn),
-    rider('rider-sky', RIDER_FUR.honey, PAINT.glass, 'round', 'none', 0),
-    rider('rider-coral-bow', RIDER_FUR.cocoa, PAINT.coral, 'droop', 'bow', PAINT.mane),
-  ];
 }
 
 /**
@@ -666,6 +783,9 @@ export function buildVehicleCatalog(): VehicleModel[] {
     carrotPickup(),
     rainbowMicrobus(),
     unicornCar(),
+    // At index 5 on purpose: the mobile fleet (8) takes one of each of the
+    // first eight, so the taxi exists on phones; desktop (18 over 11) gets two.
+    honeypotTaxi(),
     peapodVan(),
     cupcakeCar(),
     bananaBuggy(),

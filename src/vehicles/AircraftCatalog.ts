@@ -112,8 +112,8 @@ function bumbleCopter(): AircraftModel {
       { x: -0.12, y: 0.42, z: 2.2, axis: 'x', scale: 0.24, rate: 2.6 },
     ],
     seatSlots: [
-      { x: -0.24, y: 0.42, z: 0.18 },
-      { x: 0.26, y: 0.42, z: 0.3 },
+      { x: -0.24, y: 0.42, z: 0.18, scale: 0.7 },
+      { x: 0.26, y: 0.42, z: 0.3, scale: 0.7 },
     ],
     cruise: 4.2,
     turnRadius: 24,
@@ -152,8 +152,8 @@ function puddleJumper(): AircraftModel {
     spinner: propGeometry(0.95, PAINT.coral),
     spinnerSlots: [{ x: 0, y: 0, z: -1.78, axis: 'z' }],
     seatSlots: [
-      { x: 0, y: 0.44, z: 0.05 },
-      { x: 0, y: 0.44, z: 0.85 },
+      { x: 0, y: 0.44, z: 0.05, scale: 0.7 },
+      { x: 0, y: 0.44, z: 0.85, scale: 0.7 },
     ],
     cruise: 7.0,
     turnRadius: 38,
@@ -185,7 +185,7 @@ function zoomJet(): AircraftModel {
     body: merge(parts),
     spinner: null,
     spinnerSlots: [],
-    seatSlots: [{ x: 0, y: 0.34, z: 0.1 }],
+    seatSlots: [{ x: 0, y: 0.34, z: 0.1, scale: 0.7 }],
     cruise: 12.0,
     turnRadius: 60,
   };

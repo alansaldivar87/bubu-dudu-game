@@ -655,6 +655,15 @@ export const sets: Readonly<Record<string, readonly SetEntry[]>> = {
     { piece: 'wallClock', color: 'strawberry' },
     { piece: 'pendantLamp', count: 2, color: 'butter' },
   ],
+  station: [
+    { piece: 'receptionDesk', color: 'butter', wall: 'back' },
+    { piece: 'publicBench', count: 3, color: 'mint' },
+    { piece: 'vendingMachine', count: 2, color: 'zenith', wall: 'right' },
+    { piece: 'wallClock', color: 'strawberry' },
+    { piece: 'wallArt', count: 2, color: 'zenith', wall: 'left' },
+    { piece: 'pottedPlant', count: 2 },
+    { piece: 'pendantLamp', count: 3, color: 'butter' },
+  ],
   clinic: [
     { piece: 'receptionDesk', color: 'cloudCream', wall: 'back' },
     { piece: 'hospitalBed', count: 3, color: 'cloudCream' },

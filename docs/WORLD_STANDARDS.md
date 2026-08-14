@@ -1514,10 +1514,11 @@ export function createNpcSystem(options: {
 
 Population: **90 simulated citywide**, **≤ 34 rendered desktop / ≤ 16 mobile**.
 
-**IP guard (mandatory, testable):** `makeAppearance` MUST reject and re-roll any
-(species, fur hue bucket, ear colour) tuple that lands in `PaletteBook.reserved`.
-Townsfolk skew mint, butter, lilac, coral, sky, sage — **never white-panda, never tan-bear**.
-A unit test MUST assert zero reserved collisions over 2,000 seeds.
+**IP guard — REVOKED (owner override, 2026-08-13):** Alan rescinded this rule; bears
+and pandas in hero-family furs are wanted throughout the cast (see CLAUDE.md
+"Character seam"). `PaletteBook.reserved` ships empty; the reroll machinery remains in
+`makeAppearance` so a future reservation is a one-line change. The only surviving IP
+rule is that the repo is never published publicly.
 
 #### `src/systems/CritterSystem.ts` — owner **N**
 

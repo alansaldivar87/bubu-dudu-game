@@ -14,6 +14,7 @@ import { ParticleFx } from '../systems/ParticleFx';
 import { createTrafficSystem, type TrafficSystem } from '../systems/TrafficSystem';
 import { createRailSystem, type RailSystem } from '../systems/RailSystem';
 import { createSkyTrafficSystem, type SkyTrafficSystem } from '../systems/SkyTrafficSystem';
+import { indexVenueAnchors, type AnchorIndex } from './AnchorIndex';
 import { AssetLibrary } from './AssetLibrary';
 import { HittableProps, type HittableKind, type PunchResult } from './HittableProps';
 import { COMMERCIAL_MODELS, SUBURBAN_MODELS, buildCity, type CityDiagnostics } from './CityDistrict';
@@ -47,6 +48,13 @@ export type WorldStats = {
   buildings: number;
   structures: number;
   chunks: number;
+  /**
+   * Nature chunks the mobile draw-distance cull is hiding this frame (§E.4).
+   * Always 0 on desktop, where nothing culls. This is the only counter that
+   * would move if `SCATTER_CULL_RADIUS` silently stopped being applied, so a
+   * capture can assert the LOD ran rather than assuming it.
+   */
+  chunksCulled: number;
   propTriangles: number;
   cityTriangles: number;
   farmTriangles: number;
@@ -66,16 +74,24 @@ export type WorldSubsystemStats = {
     signals: number;
     stopSigns: number;
     props: number;
+    /** Bus stops actually built on the kerb (see TransitStops.ts). */
+    busStops: number;
     /**
      * The analytic distance field behind every plot, plant and NPC placement:
      * how many segments it indexes, per class; the fullest broadphase cell
      * (a proxy for worst-case query cost); and how many queries have been
      * served since load. `profiles.arterial > 0` is the machine-readable proof
      * that the boulevards exist as their own class and not as wide streets.
+     *
+     * `footpaths` is reported separately because `path`-class edges are NOT
+     * packed into the field — nothing should be pushed away from a footpath the
+     * way it is pushed away from a carriageway. `footpaths.edges > 0` is the
+     * only counter that proves §C.9's park spiral survived a rebuild.
      */
     field: {
       segments: number;
       profiles: Record<'highway' | 'arterial' | 'street', number>;
+      footpaths: { edges: number; length: number };
       bucketMax: number;
       distanceQueries: number;
     };
@@ -126,7 +142,36 @@ export type WorldSubsystemStats = {
   vehicles: ReturnType<TrafficSystem['diagnostics']> | null;
   rail: ReturnType<RailSystem['diagnostics']> | null;
   skyTraffic: ReturnType<SkyTrafficSystem['diagnostics']> | null;
+  /** Venue anchor claims (world/AnchorIndex.ts). Null until the city lands. */
+  anchors: ReturnType<AnchorIndex['diagnostics']> | null;
 };
+
+/**
+ * Mobile scatter thinning (§E.4). `buildScatter` divides each layer's grid pitch
+ * by `sqrt(density)`, so 0.5 halves the jittered-grid prop count.
+ *
+ * It produces a *different* grid, not a subset of the desktop one, so mobile and
+ * desktop do not share prop positions. That is what the parameter was built for
+ * and it costs nothing that matters: both are seeded, so each platform is
+ * reproducible against itself, which is all a capture baseline needs.
+ *
+ * 0.5 and not lower. Measured: 0.5 takes the world's prop triangles 464,212 ->
+ * 343,540; pushing on to 0.4 only reaches 322,491, because a growing share of
+ * what is left is the farm rows and fencing, which are not jittered-grid layers
+ * and do not thin. The extra 6 % is not worth the extra bald ground.
+ */
+const MOBILE_SCATTER_DENSITY = 0.5;
+
+/**
+ * Mobile draw distance for baked nature chunks, in metres (§E.4).
+ *
+ * Chosen against the fog rather than against the budget. `fogNear` is 190, so
+ * 200 is the nearest radius at which a prop has begun to haze out at all; the
+ * budget would have been happy with 240, but `prairie` — the one vantage whose
+ * vegetation is dense in the NEAR field — needs the extra 40 m of reach to pass,
+ * and 200 is where that stops costing anything the fog does not already hide.
+ */
+const SCATTER_CULL_RADIUS = 200;
 
 /**
  * Owns everything that is not a character: ground, sky, vegetation, the road
@@ -163,10 +208,20 @@ export class World {
 
   /** §7.3 seams, populated when the city lands. */
   venues: VenueRegistry | null = null;
+  /**
+   * Claimable stools, counters and queue spots over `venues`. Built with the city
+   * and handed to the NPC director, which has queried an `AnchorRegistry` since it
+   * was written without one ever being passed.
+   */
+  anchors: AnchorIndex | null = null;
   placedBuildings: readonly PlacedBuilding[] = [];
 
   private roadMesh: RoadMeshOutput | null = null;
   private roadSigns: RoadSignsOutput | null = null;
+  /** Mobile only — the baked nature chunks the draw-distance cull toggles. */
+  private scatterChunks: readonly THREE.Mesh[] = [];
+  private lastCameraX = 0;
+  private lastCameraZ = 0;
   private interiors: InteriorSystem | null = null;
   private cityDiagnostics: CityDiagnostics | null = null;
   /**
@@ -201,6 +256,7 @@ export class World {
     buildings: 0,
     structures: 0,
     chunks: 0,
+    chunksCulled: 0,
     propTriangles: 0,
     cityTriangles: 0,
     farmTriangles: 0,
@@ -311,6 +367,7 @@ export class World {
             signals: this.roadSigns.signals,
             stopSigns: this.roadSigns.stopSigns,
             props: this.roadSigns.props,
+            busStops: this.roadSigns.busStops,
             field: roadFieldStats(),
             curvature: roadCurvatureReport(),
             centreSignal: centre
@@ -355,6 +412,7 @@ export class World {
       vehicles: this.fleet ? this.fleet.diagnostics() : null,
       rail: this.rail ? this.rail.diagnostics() : null,
       skyTraffic: this.skyTraffic ? this.skyTraffic.diagnostics() : null,
+      anchors: this.anchors ? this.anchors.diagnostics() : null,
     };
   }
 
@@ -446,6 +504,41 @@ export class World {
       this.outlines.register(this.group);
     }
     this.outlines.update(ctx);
+
+    if (this.scatterChunks.length > 0) {
+      this.lastCameraX = ctx.camera.position.x;
+      this.lastCameraZ = ctx.camera.position.z;
+      this.cullScatterChunks(this.lastCameraX, this.lastCameraZ);
+    }
+  }
+
+  /**
+   * Mobile draw-distance cull for the baked nature chunks (§E.4).
+   *
+   * Horizontal distance, and measured to the chunk's NEAREST point rather than
+   * its centre: a chunk is 64 m across, so a centre-distance test would blink a
+   * prop out while it still stood 45 m nearer than the radius claims. The
+   * nearest-point form means `SCATTER_CULL_RADIUS` is a literal promise —
+   * nothing ever vanishes closer than that.
+   *
+   * Vertical distance is excluded on purpose. From Bellflower Hill's crest the
+   * camera sits ~11 m up, and folding that into the metric would pull the whole
+   * ring in by a metre for no visual reason; the world is 512 m across and 15 m
+   * of relief.
+   */
+  private cullScatterChunks(cameraX: number, cameraZ: number): void {
+    let culled = 0;
+    for (const mesh of this.scatterChunks) {
+      const sphere = mesh.geometry.boundingSphere;
+      if (!sphere) continue;
+      const dx = sphere.center.x - cameraX;
+      const dz = sphere.center.z - cameraZ;
+      const nearest = Math.hypot(dx, dz) - sphere.radius;
+      const visible = nearest <= SCATTER_CULL_RADIUS;
+      mesh.visible = visible;
+      if (!visible) culled += 1;
+    }
+    this.stats.chunksCulled = culled;
   }
 
   dispose(): void {
@@ -494,11 +587,21 @@ export class World {
 
     // Each build pass walks the whole map, so yield between them; the loop keeps
     // rendering the terrain instead of dropping a multi-hundred-millisecond frame.
-    const scatter = buildScatter(this.library);
+    const scatter = buildScatter(this.library, this.mobile ? MOBILE_SCATTER_DENSITY : 1);
     this.adopt(scatter.group, scatter.colliders);
     this.stats.props = scatter.props;
     this.stats.propTriangles = scatter.triangles;
     this.stats.chunks = scatter.meshes.length;
+    if (this.mobile) {
+      // Only the mobile path keeps the list: on desktop nothing culls, and an
+      // unused 64-entry array that a reader has to prove is unused is worse than
+      // no array.
+      this.scatterChunks = scatter.meshes;
+      for (const mesh of scatter.meshes) {
+        if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
+      }
+      this.cullScatterChunks(this.lastCameraX, this.lastCameraZ);
+    }
 
     // The live (punchable) slice of the scatter. Its colliders were already
     // pushed by buildScatter alongside the baked ones.
@@ -517,6 +620,8 @@ export class World {
     this.stats.buildings = city.buildings;
     this.stats.cityTriangles = city.triangles;
     this.venues = city.venues;
+    // Before `populateInhabitants`, which hands this to the NPC director.
+    this.anchors = indexVenueAnchors(city.venues);
     this.placedBuildings = city.placedBuildings;
     this.interiors = city.interiors;
     this.cityDiagnostics = city.diagnostics;
@@ -553,6 +658,10 @@ export class World {
       ground,
       seed: WORLD_SEED,
       mobile: this.mobile,
+      // `anchorNode` falls back to `wanderTarget` when this is absent, which is
+      // what the town has done until now: everyone "socialising" at a random
+      // point on the pavement instead of at a bench.
+      anchors: this.anchors ?? undefined,
     });
     this.critters = createCritterSystem({
       scene: this.group,
@@ -637,6 +746,30 @@ export class World {
       throw new Error("Test state 'sky-demo' needs the sky traffic; await world.ready before setState");
     }
     return this.skyTraffic.stageDemo();
+  }
+
+  /**
+   * Seats a microbus mid-dwell at the served bus stop nearest (x, z), queue half
+   * boarded. Backs the `bus-dwell` test state; throws before `ready` so the
+   * hook can never silently no-op (CLAUDE.md).
+   */
+  stageBusDwell(x: number, z: number): { x: number; z: number; dirX: number; dirZ: number } {
+    if (!this.fleet) {
+      throw new Error("Test state 'bus-dwell' needs the fleet; await world.ready before setState");
+    }
+    return this.fleet.stageBusDwell(x, z);
+  }
+
+  /**
+   * Plants a fare marker at the street kerb nearest (x, z) and rolls the
+   * honeypot taxi in toward it. Backs the `taxi-hail` test state; throws before
+   * `ready` so the hook can never silently no-op (CLAUDE.md).
+   */
+  stageTaxiHail(x: number, z: number): { x: number; z: number; dirX: number; dirZ: number } {
+    if (!this.fleet) {
+      throw new Error("Test state 'taxi-hail' needs the fleet; await world.ready before setState");
+    }
+    return this.fleet.stageTaxiHail(x, z);
   }
 
   private adopt(group: THREE.Object3D, colliders: readonly Collider[]): void {

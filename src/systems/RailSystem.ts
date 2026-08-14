@@ -388,7 +388,7 @@ export function createRailSystem(options: RailSystemOptions): RailSystem {
 
   interface Seat {
     readonly car: number;
-    readonly slot: { x: number; y: number; z: number; yaw?: number };
+    readonly slot: { x: number; y: number; z: number; scale: number; yaw?: number };
     readonly variant: number;
     instance: number;
     outlineInstance: number;
@@ -396,8 +396,8 @@ export function createRailSystem(options: RailSystemOptions): RailSystem {
   const seats: Seat[] = [];
   cars.forEach((car, carIndex) => {
     car.seatSlots.forEach((slot) => {
-      // The engine driver is always aboard (and always the mint-cap rider —
-      // it reads as a uniform). Coach seats fill at 80%, cast from the pool.
+      // The engine driver is always aboard, and always variant 0 (the cream
+      // bear) — a fixed face reads as a uniform. Coach seats fill at 80%.
       if (carIndex === 0) {
         seats.push({ car: carIndex, slot, variant: 0, instance: -1, outlineInstance: -1 });
         return;
@@ -609,6 +609,7 @@ export function createRailSystem(options: RailSystemOptions): RailSystem {
   const wheelSpin = new THREE.Matrix4();
   const wheelMatrix = new THREE.Matrix4();
   const riderLocal = new THREE.Matrix4();
+  const riderScale = new THREE.Matrix4();
   const riderMatrix = new THREE.Matrix4();
   const eyeLid = new THREE.Matrix4();
   const eyeMatrix = new THREE.Matrix4();
@@ -666,7 +667,11 @@ export function createRailSystem(options: RailSystemOptions): RailSystem {
       const inst = carInstances[seat.car];
       // Recompose the seat's car matrix cheaply from the stored body matrix.
       batched.getMatrixAt(inst.body, matrix);
-      riderLocal.makeRotationY(seat.slot.yaw ?? 0).setPosition(seat.slot.x, seat.slot.y, seat.slot.z);
+      // Main's rider pool bakes ~1.0-tall figures; the coaches were authored
+      // around smaller passengers, so the seat scale shrinks them to fit.
+      riderLocal.makeRotationY(seat.slot.yaw ?? 0);
+      riderScale.makeScale(seat.slot.scale, seat.slot.scale, seat.slot.scale);
+      riderLocal.multiply(riderScale).setPosition(seat.slot.x, seat.slot.y, seat.slot.z);
       riderMatrix.copy(matrix).multiply(riderLocal);
       batched.setMatrixAt(seat.instance, riderMatrix);
       if (outlineBatch && seat.outlineInstance >= 0) outlineBatch.setMatrixAt(seat.outlineInstance, riderMatrix);

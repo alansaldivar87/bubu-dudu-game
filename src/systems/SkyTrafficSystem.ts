@@ -135,7 +135,7 @@ export function createSkyTrafficSystem(options: SkyTrafficSystemOptions): SkyTra
 
   interface Seat {
     readonly craft: number;
-    readonly slot: { x: number; y: number; z: number; yaw?: number };
+    readonly slot: { x: number; y: number; z: number; scale: number; yaw?: number };
     readonly variant: number;
     instance: number;
     outlineInstance: number;
@@ -333,7 +333,9 @@ export function createSkyTrafficSystem(options: SkyTrafficSystemOptions): SkyTra
     for (const seat of seats) {
       const craft = crafts[seat.craft];
       batched.getMatrixAt(craft.bodyInstance, matrix);
-      partLocal.makeRotationY(seat.slot.yaw ?? 0).setPosition(seat.slot.x, seat.slot.y, seat.slot.z);
+      partLocal.makeRotationY(seat.slot.yaw ?? 0);
+      partScale.makeScale(seat.slot.scale, seat.slot.scale, seat.slot.scale);
+      partLocal.multiply(partScale).setPosition(seat.slot.x, seat.slot.y, seat.slot.z);
       partMatrix.copy(matrix).multiply(partLocal);
       batched.setMatrixAt(seat.instance, partMatrix);
       if (outlineBatch && seat.outlineInstance >= 0) outlineBatch.setMatrixAt(seat.outlineInstance, partMatrix);

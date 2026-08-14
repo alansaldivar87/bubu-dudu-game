@@ -86,7 +86,7 @@ function minteryEngine(): TrainCarModel {
     id: 'mintery-engine', ...eyes,
     body: merge(parts), wheel: wheelGeometry(WHEEL_R, 0.18, PAINT.horn),
     wheelSlots: railWheels(1.15), wheelRadius: WHEEL_R,
-    seatSlots: [{ x: 0, y: FLOOR + 0.16, z: 0.85 }],
+    seatSlots: [{ x: 0, y: FLOOR + 0.16, z: 0.85, scale: 0.7 }],
     length: 3.9,
   };
 }
@@ -116,10 +116,10 @@ function berryCoach(id: string, bodyColor: number, roofColor: number): TrainCarM
     wheelSlots: railWheels(1.05), wheelRadius: WHEEL_R,
     // Two rows of two, seat surface on the bench, heads in the window band.
     seatSlots: [
-      { x: -0.36, y: FLOOR + 0.42, z: -0.72 },
-      { x: 0.36, y: FLOOR + 0.42, z: -0.72 },
-      { x: -0.36, y: FLOOR + 0.42, z: 0.42 },
-      { x: 0.36, y: FLOOR + 0.42, z: 0.42 },
+      { x: -0.36, y: FLOOR + 0.42, z: -0.72, scale: 0.7 },
+      { x: 0.36, y: FLOOR + 0.42, z: -0.72, scale: 0.7 },
+      { x: -0.36, y: FLOOR + 0.42, z: 0.42, scale: 0.7 },
+      { x: 0.36, y: FLOOR + 0.42, z: 0.42, scale: 0.7 },
     ],
     length: 3.7,
   };

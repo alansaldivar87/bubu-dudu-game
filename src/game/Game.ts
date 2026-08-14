@@ -6,16 +6,24 @@ import { EXPOSURE, createRenderer, resizeRenderer } from '../core/Renderer';
 import { isMobileViewport } from '../core/device';
 import type { FrameContext } from '../core/types';
 import { setBlinkOverride } from '../characters/blink';
-import { Companion } from '../entities/Companion';
+import { START_HOUR, createWorldClock } from '../core/WorldClock';
+import { Companion, FOLLOW_DISTANCE } from '../entities/Companion';
 import { Pickup } from '../entities/Pickup';
 import { Player, type ArenaBounds } from '../entities/Player';
 import { AudioSystem } from '../systems/AudioSystem';
 import { CameraRig } from '../systems/CameraRig';
+import {
+  isInsideRoom,
+  roomVolumeOf,
+  wallClearance,
+  type RoomVolume,
+} from '../systems/InteriorCamera';
 import { COMPANION_ACTOR, CollisionSystem, PLAYER_ACTOR } from '../systems/CollisionSystem';
 import { DebugTools, type DebugTuning } from '../systems/DebugTools';
 import { Hud } from '../systems/Hud';
+import { SettingsPanel, type GameSettings } from '../systems/SettingsPanel';
 import { createSeededRandom } from '../utils/random';
-import type { VenueKind } from '../world/VenueCatalogue';
+import { doorSpan, rotateLocalToWorld, type VenueKind } from '../world/VenueCatalogue';
 import { World } from '../world/World';
 import { streetAt } from '../world/streetNames';
 import {
@@ -27,7 +35,7 @@ import {
   walkwayOffset,
 } from '../world/RoadNetwork';
 import { cityBlocks, cityPlots, zoningReport } from '../world/Zoning';
-import { CITY, WORLD, gradeReport, surfaceAt } from '../world/worldMap';
+import { CITY, WORLD, gradeReport } from '../world/worldMap';
 
 /** The whole heightfield is walkable; only the terrain edge is out of bounds. */
 const ARENA: ArenaBounds = {
@@ -84,6 +92,20 @@ const SPAWN = { x: CITY.centerX + WALKWAY_CENTRE, z: CITY.centerZ + 18 };
 const MEADOW = { x: -8, z: 30 };
 
 /**
+ * Life, in hearts. Five is chosen so the row stays countable at a glance for a
+ * five-year-old (three is stingy, and past about six the pips stop being a
+ * number you can see and become a bar you have to read).
+ */
+const MAX_HEARTS = 5;
+
+/**
+ * How many times the companion can pick her up before she wakes up back home.
+ * Deliberately generous — the hug IS the failure state, and it should be a
+ * thing that happens to you rather than a resource you fear spending.
+ */
+const MAX_RESCUES = 3;
+
+/**
  * Landmarks the test hooks can jump to. Every entry MUST visibly change the frame —
  * a state that does not is a no-op hook and is banned by CLAUDE.md.
  */
@@ -106,9 +128,9 @@ const VANTAGES: Record<string, { x: number; z: number }> = {
   'district:boulevard-cross': { x: CITY.centerX + FOOTWAY_CENTRE, z: CITY.centerZ + ROW_HALF + 2 },
   // §C. On the east-west boulevard where it rides over Sunrise Rise, 3.76 m up
   // from the dome alone — the authored relief seen from the road that climbs it.
-  // §F.1's `district:hill` and `district:hilltop` are NOT registered yet: both
-  // frame Bellflower Hill, which lands with the park super-block, and a state
-  // that shows nothing it claims to show is the no-op hook CLAUDE.md bans.
+  // `district:hill` and `district:hilltop` frame the OTHER landform, Bellflower
+  // Hill, and live in `ZONING_STATES` below because they resolve off the park
+  // rectangle rather than off a literal.
   'district:relief': { x: CITY.centerX - 108, z: CITY.centerZ },
   // The footway beside the main street, where the sidewalk graph is busiest.
   'npc-crowd': { x: CITY.centerX - 16, z: CITY.centerZ + FOOTWAY_CENTRE },
@@ -233,6 +255,51 @@ const ZONING_STATES: Record<string, (world: World) => AimedVantage> = {
       camera: { distance: 14, height: 6.5 },
     };
   },
+  // §F.1. The landmark sightline: the park's east entrance, looking west at
+  // Bellflower Hill. `district:park` stands in the same doorway but photographs
+  // the GROUND six metres ahead of it — where paving stops and lawn starts. This
+  // one photographs the horizon, so it is a long lens, not a short one: 26 back
+  // and 11 up puts the whole 96 m dome plus the spiral climbing it inside the
+  // frame, which is the thing a five-year-old is meant to steer towards.
+  //
+  // 3.00 in from the nominal edge, not on it: `x = -150` bows by up to 4.00 (§B),
+  // so standing on the line can put the pair in the gutter of a street that
+  // moved. Three is enough to clear it and still read as "at the gate".
+  'district:hill': () => {
+    const rect = cityParkRect();
+    if (!rect) {
+      throw new Error("Test state 'district:hill': the lattice produced no park super-block");
+    }
+    const centreZ = (rect.z0 + rect.z1) / 2;
+    return {
+      x: rect.x1 - 3,
+      z: centreZ,
+      look: { x: (rect.x0 + rect.x1) / 2, z: centreZ },
+      camera: { distance: 26, height: 11 },
+    };
+  },
+  // §F.1. The crest, looking back east over the town — the reverse of the shot
+  // above, and the one that has to prove the follow camera survives a 21.2 %
+  // lawn. It is the safest point on the dome for that (the ground falls away in
+  // every direction, so the camera's own ground is always BELOW the player's),
+  // which is exactly why it is the baseline: if it clips here, it clips
+  // everywhere, and §C.7's terrain-clearance item is not a maybe.
+  'district:hilltop': () => {
+    const rect = cityParkRect();
+    if (!rect) {
+      throw new Error("Test state 'district:hilltop': the lattice produced no park super-block");
+    }
+    const centreX = (rect.x0 + rect.x1) / 2;
+    const centreZ = (rect.z0 + rect.z1) / 2;
+    return {
+      x: centreX,
+      z: centreZ,
+      look: { x: rect.x1 + 96, z: centreZ },
+      // Low pitch (20°) on purpose: from 5.00 up, a 45° camera photographs the
+      // lawn at the player's feet. The town below is the subject.
+      camera: { distance: 17, height: 6 },
+    };
+  },
   // ART_BIBLE §7.3/§7.4: the roof-and-wall capture. The frame must contain at
   // least two kit buildings, so it can be read for the two rules the district is
   // gated on — neighbouring roofs differ in colour, neighbouring walls on one
@@ -286,11 +353,17 @@ const MALLET_SPOT = { x: -6, z: 38 };
  * shop floor (the interior streams at build range 14); otherwise they land on the
  * door apron facing the street.
  */
-const VENUE_STATES: Record<string, { kind: VenueKind; inside: boolean }> = {
-  'bakery-interior': { kind: 'bakery', inside: true },
-  'clinic-interior': { kind: 'clinic', inside: true },
-  'school-interior': { kind: 'school', inside: true },
-  plaza: { kind: 'townhall', inside: false },
+const VENUE_STATES: Record<string, { kind: VenueKind; place: 'inside' | 'apron' | 'doorway' }> = {
+  'bakery-interior': { kind: 'bakery', place: 'inside' },
+  'clinic-interior': { kind: 'clinic', place: 'inside' },
+  'school-interior': { kind: 'school', place: 'inside' },
+  // The transition itself, and the only state that photographs it: one step past
+  // the threshold, where the camera is still out on the pavement and looking in
+  // through the door it is about to follow you through.
+  'bakery-doorway': { kind: 'bakery', place: 'doorway' },
+  plaza: { kind: 'townhall', place: 'apron' },
+  station: { kind: 'station', place: 'apron' },
+  'station-interior': { kind: 'station', place: 'inside' },
 };
 
 /** Pickups are spread one per landmark so the run crosses every biome. */
@@ -313,12 +386,34 @@ export class Game {
   private readonly input: InputController;
   private readonly lookInput = new THREE.Vector2();
   private readonly lookDrag = new THREE.Vector2();
+  /** True on any frame the player is actively orbiting; suppresses indoor auto-aim. */
+  private lookHeld = false;
+  /** The shop floor under the pair's feet, or null on the street. */
+  private interiorRoom: RoomVolume | null = null;
+  /** Scratch for `companionSlot()`; read and consumed within the same frame. */
+  private readonly companionSlotVector = new THREE.Vector3();
   private readonly player = new Player();
   private readonly companion = new Companion();
   private readonly pickups: Pickup[] = [];
   private readonly collision = new CollisionSystem();
   private readonly audio = new AudioSystem();
   private readonly hud = new Hud();
+  /**
+   * Settings live in their own overlay and own their persistence; the game only
+   * subscribes. Opening it pauses — a five-year-old opens a menu because she
+   * wants the world to stop, and a world that keeps running behind the panel is
+   * how she comes back to a dead bear she never saw get hurt.
+   */
+  private readonly settings = new SettingsPanel(this.getElement('#settings-root'), {
+    onChange: (next) => this.applySettings(next),
+    onOpenChange: (open) => {
+      this.menuOpen = open;
+    },
+    // Not a no-op: the only save-shaped state that exists today is the run
+    // itself, so "start over" starts the run over. When real save data lands,
+    // this is the one line that has to grow.
+    onResetSave: () => this.resetRun(),
+  });
   // Pulled back and flattened from the arena framing: a steeper angle frames the
   // ground at the player's feet, which hides the horizon an open world is for.
   private readonly cameraRig = new CameraRig(this.camera, new THREE.Vector3(0, 8.5, 17));
@@ -348,11 +443,31 @@ export class Game {
   private score = 0;
   private elapsed = 0;
   private complete = false;
+  /**
+   * Life. Owner decision (Alan, 2026-08-13): she really can lose hearts —
+   * enemies out in the woods take one by hitting or by jumping on her. Running
+   * out is not a game over: she sits down and cries, the companion runs over
+   * and hugs her back to full, and only when the hugs are spent does she wake
+   * up at home downtown. Nothing is ever lost.
+   *
+   * The HUD reads these today; the damage, the crying and the hug are the next
+   * pass — this slice is the interface, not the rules.
+   */
+  private hearts = MAX_HEARTS;
+  private rescues = MAX_RESCUES;
   // Route ALL gameplay randomness through this.rng (never Math.random) so the
   // seed() test hook keeps screenshot baselines and bot playtests deterministic.
   private rng = createSeededRandom(1);
   private pausedForScreenshot = false;
+  /** True while the settings overlay is up. Pauses simulation, not rendering. */
+  private menuOpen = false;
   private reducedMotion = false;
+  /**
+   * Time of day. Reads `this.elapsed`, never `animElapsed` — see WorldClock's
+   * header. Starts at noon so a cold boot matches every baseline shot before it
+   * existed.
+   */
+  private readonly clock = createWorldClock();
   private disposed = false;
   /** Rising-edge latch so a held dash startles the wildlife once, not every frame. */
   private wasDashing = false;
@@ -388,6 +503,9 @@ export class Game {
       lookStick: this.getElement('#look-stick'),
       lookKnob: this.getElement('#look-knob'),
       actionCluster: this.getElement('#action-cluster'),
+      // Run builds above the LEFT stick, under the thumb that is already
+      // steering, instead of across the screen next to the face buttons.
+      triggerDock: this.getElement('#run-dock'),
       lookSurface: canvas,
     });
 
@@ -396,8 +514,19 @@ export class Game {
       resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
     });
 
+    this.settings.bindTrigger(this.getElement('#btn-settings'));
+    // Whatever she chose last session is already loaded; push it into the audio
+    // graph now rather than waiting for the first change, or a muted game comes
+    // back loud.
+    this.applySettings(this.settings.settings);
+    // The map screen does not exist yet. A button that visibly does nothing is
+    // worse than no button for a player who cannot read the tooltip — she taps
+    // it, nothing happens, and she learns the UI lies. Unhide it in the same
+    // commit that lands the map.
+    this.getElement('#btn-map').hidden = true;
+
     this.createScene();
-    this.hud.setTarget(this.pickups.length);
+    this.syncHud();
     this.moveTo(SPAWN.x, SPAWN.z);
     resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
     this.installTestHooks();
@@ -409,6 +538,21 @@ export class Game {
     this.loop.start();
   }
 
+  /**
+   * Fan the panel's values out to the systems that own them. The panel writes
+   * `data-motion` / `data-text-size` / `data-hand` on <html> itself (CSS reads
+   * those); everything here is the part CSS cannot do.
+   */
+  private applySettings(next: Readonly<GameSettings>): void {
+    this.audio.setMusicVolume(this.settings.channel('music'));
+    this.audio.setSfxVolume(this.settings.channel('sound'));
+    // Calm mode is the same switch the screenshot harness throws, so one code
+    // path serves both the player who needs less movement and the baseline
+    // capture that needs none.
+    this.reducedMotion = next.motion === 'calm';
+    this.clock.setFrozen(this.reducedMotion, this.elapsed);
+  }
+
   /** Resolves when every streamed world prop is in the scene. */
   get worldReady(): Promise<void> {
     return this.world.ready;
@@ -418,6 +562,7 @@ export class Game {
     this.disposed = true;
     this.loop.stop();
     this.input.dispose();
+    this.settings.dispose();
     this.audio.dispose();
     this.debugTools.dispose();
     this.world.dispose();
@@ -450,7 +595,7 @@ export class Game {
   private update(delta: number, elapsed: number): void {
     this.frame += 1;
     resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
-    const paused = this.pausedForScreenshot;
+    const paused = this.pausedForScreenshot || this.menuOpen;
     // Reduced motion freezes ambient animation time so screenshots are stable.
     const animElapsed = this.reducedMotion ? 0 : elapsed;
     const animDelta = this.reducedMotion ? 0 : delta;
@@ -458,6 +603,11 @@ export class Game {
     if (!paused) {
       if (!this.complete) this.elapsed += delta;
       const ground = this.ground;
+      // Run state before movement is read: the stick-to-the-rim run is derived
+      // from the stick's own deflection, and `Player` asks for it via
+      // isDashHeld() during its update below.
+      this.input.updateRun();
+
       // Camera first: movement is resolved against the heading you can already see.
       this.updateCameraLook(delta);
       this.player.update(
@@ -477,7 +627,14 @@ export class Game {
         this.tuning.speed,
         ARENA,
         ground,
+        this.companionSlot(),
       );
+
+      // Footsteps: edge-triggered per planted foot, gated to grounded — see
+      // Player/Companion.consumeFootstep. `heavy` just swaps in the companion's
+      // lower thud, no character identity involved (§ CLAUDE.md rig seam).
+      if (this.player.consumeFootstep()) this.audio.footstep(false);
+      if (this.companion.consumeFootstep()) this.audio.footstep(true);
 
       for (const pickup of this.pickups) {
         pickup.update(animDelta, animElapsed);
@@ -517,6 +674,13 @@ export class Game {
       this.updateMallet(animElapsed);
 
       this.updateDashStartle();
+      this.updateInteriorCamera();
+      // Indoors, walk and the camera comes round behind you. A room is too small
+      // to orbit in and a five-year-old never touches the right stick — but a
+      // hand that IS on the stick still wins, and standing still never re-aims.
+      if (this.interiorRoom && !this.lookHeld && this.player.velocity.length() > 0.6) {
+        this.cameraRig.alignBehind(this.player.group.rotation.y, delta);
+      }
       this.cameraRig.update(delta, this.player.group.position, this.tuning.cameraLag);
       this.keepCameraAboveGround();
     }
@@ -524,7 +688,7 @@ export class Game {
     const ctx = this.frameContext(paused ? 0 : delta, animElapsed, paused);
     if (!paused) {
       this.world.update(this.player.group.position, ctx);
-      this.hud.update(this.score, this.pickups.length, this.elapsed, this.complete);
+      this.syncHud();
     }
     // ALWAYS, including on a frozen frame. Outline hulls, NPC tiering and interior
     // streaming key off player/camera position; the inspector jumps state and pauses
@@ -554,8 +718,26 @@ export class Game {
       playerZ: this.player.group.position.z,
       reducedMotion: this.reducedMotion,
       paused,
+      // `this.elapsed`, NOT the `elapsed` argument: that one is `animElapsed`,
+      // which reduced motion pins to zero. Feeding it here would snap the town
+      // back to noon the moment a capture froze, discarding the hour the state
+      // jump had just set.
+      hour: this.clock.hourAt(this.elapsed),
       mobile: this.mobile,
     };
+  }
+
+  /**
+   * Re-pose every presentation system for the current vantage and hour, on a
+   * frame where no time passes. A capture calls `setState(...)` and
+   * `setPausedForScreenshot(true)` in one synchronous block, so anything that
+   * only refreshed on the simulation path would be photographed holding its
+   * pre-jump state.
+   */
+  private reposePresentation(): void {
+    this.world.updatePresentation(
+      this.frameContext(0, this.reducedMotion ? 0 : this.elapsed, true),
+    );
   }
 
   /**
@@ -703,14 +885,86 @@ export class Game {
   private updateCameraLook(delta: number): void {
     const stick = this.input.readLook(this.lookInput);
     const drag = this.input.consumeLookDrag(this.lookDrag);
+    // Recorded, not just applied: the indoor camera swings itself back behind the
+    // player, and it must not fight a hand that is actively orbiting.
+    this.lookHeld = stick.x !== 0 || stick.y !== 0 || drag.x !== 0 || drag.y !== 0;
     this.cameraRig.orbit(
       -(stick.x * LOOK_YAW_RATE * delta + drag.x * DRAG_YAW_RATE),
       stick.y * LOOK_PITCH_RATE * delta + drag.y * DRAG_PITCH_RATE,
     );
   }
 
-  /** Stops the chase camera from dipping into a hillside behind the player. */
+  /**
+   * Which shop floor the pair is standing on, resolved once per frame.
+   *
+   * The registry answers in plan and `isInsideRoom` re-tests in height, because
+   * "inside the bakery" and "on the bakery's roof" are the same point in plan and
+   * only one of them wants a 3.40 m camera arm.
+   *
+   * The volume is cached per venue rather than rebuilt: `floorY` is sampled from
+   * the player's own feet on the frame they walk in, so rebuilding it every frame
+   * would let a jump lift the whole room with them.
+   */
+  private updateInteriorCamera(): void {
+    const position = this.player.group.position;
+    const venue = this.world.venues?.containing(position.x, position.z) ?? null;
+    let room: RoomVolume | null = null;
+    if (venue) {
+      const candidate =
+        this.interiorRoom?.venueId === venue.spec.id
+          ? this.interiorRoom
+          : roomVolumeOf(venue, position.y);
+      if (isInsideRoom(candidate, position.x, position.y, position.z)) room = candidate;
+    }
+    this.interiorRoom = room;
+    this.cameraRig.setInterior(room);
+  }
+
+  /**
+   * Where Dudu stands while the indoor arm is in, or null to leave him trailing.
+   *
+   * The indoor arm is 3.40 m directly behind the player and Dudu's follow slot is
+   * 1.90 m directly behind the player, so outdoors-as-written he stands in the
+   * lens: the first interior captures had him filling a third of the frame in the
+   * bakery and half of it in the doorway. Indoors he is pushed onto a flank —
+   * perpendicular to the camera's own axis, which puts him beside Bubu at about
+   * 29° off-centre: still in frame, still reading as a pair, no longer the shot.
+   *
+   * The flank with more floor wins, so a player hugging the left wall gets a
+   * companion on their right rather than one shoved through the plaster.
+   */
+  private companionSlot(): THREE.Vector3 | null {
+    const room = this.interiorRoom;
+    if (!room) return null;
+    const position = this.player.group.position;
+    const yaw = this.cameraRig.yaw;
+    // The camera sits along (sin yaw, cos yaw) from the player; this is its normal.
+    const fx = Math.cos(yaw);
+    const fz = -Math.sin(yaw);
+    const left = wallClearance(
+      room,
+      position.x + fx * FOLLOW_DISTANCE,
+      position.z + fz * FOLLOW_DISTANCE,
+    );
+    const right = wallClearance(
+      room,
+      position.x - fx * FOLLOW_DISTANCE,
+      position.z - fz * FOLLOW_DISTANCE,
+    );
+    const sign = left >= right ? 1 : -1;
+    return this.companionSlotVector.set(fx * sign, 0, fz * sign);
+  }
+
+  /**
+   * Stops the chase camera from dipping into a hillside behind the player.
+   *
+   * Indoors this is exactly wrong — the terrain under a shop is the pavement
+   * outside it, and shoving the camera 3 m above that puts it through the
+   * ceiling — so the room's own walls take over (`fitArmToRoom`) and this stands
+   * down for as long as the indoor arm has any weight at all.
+   */
   private keepCameraAboveGround(): void {
+    if (this.cameraRig.interiorWeight > 0) return;
     const floor = this.world.heightAt(this.camera.position.x, this.camera.position.z) + 3;
     if (this.camera.position.y < floor) this.camera.position.y = floor;
   }
@@ -719,8 +973,15 @@ export class Game {
   private moveTo(x: number, z: number): void {
     this.player.teleport(x, this.world.walkHeightAt(x, z), z);
     this.player.velocity.set(0, 0, 0);
-    this.companion.snapBehind(this.player.group.position, this.ground);
+    // Before `snapTo`, not after: a teleport onto a shop floor must land with the
+    // indoor arm already resolved, or the inspector — which pauses on the very
+    // next frame — bakes a half-blended 17 m arm into the baseline.
+    this.updateInteriorCamera();
     this.cameraRig.snapTo(this.player.group.position);
+    // And the companion after BOTH, because indoors his slot is derived from the
+    // camera that was just resolved. A frozen capture never runs `update()`, so
+    // whatever this puts him on is what the screenshot shows.
+    this.companion.snapBehind(this.player.group.position, this.ground, this.companionSlot());
     this.keepCameraAboveGround();
     // Trigger residency is positional; carrying it across a teleport would fire a
     // spurious exit (or swallow a real enter) at the destination.
@@ -728,7 +989,7 @@ export class Game {
     this.collision.clearActor(COMPANION_ACTOR);
     // Re-pose the presentation systems for the new vantage immediately: a capture
     // pauses on the very next frame and would otherwise photograph the old one.
-    this.world.updatePresentation(this.frameContext(0, this.reducedMotion ? 0 : this.elapsed, true));
+    this.reposePresentation();
   }
 
   /**
@@ -786,6 +1047,10 @@ export class Game {
       'traffic-demo',
       'metro-demo',
       'sky-demo',
+      'bus-dwell',
+      'taxi-hail',
+      'menu',
+      'no-hearts',
       ...Object.keys(VANTAGES),
       ...Object.keys(ZONING_STATES),
       ...Object.keys(VENUE_STATES),
@@ -821,6 +1086,28 @@ export class Game {
   }
 
   /**
+   * Stage a microbus mid-dwell at the bus stop nearest the district centre and
+   * stand the pair on the pavement a few steps from the shelter, so the capture
+   * frames the open door, the boarding queue and the alighter in one shot.
+   * Staging before the teleport for the same reason as `applyTrafficDemo`.
+   */
+  private applyBusDwell(): void {
+    const stop = this.world.stageBusDwell(CITY.centerX, CITY.centerZ);
+    // The stop sits on the kerb RIGHT of the serving lane's travel direction
+    // (`(-dirZ, dirX)`). Stand DOWN-LANE of it on the kerb line and aim back up
+    // the street, so the sightline runs along the open road corridor and reads
+    // kerb → queue → open door → bus. Two earlier drafts failed: an unaimed
+    // teleport photographed empty grass, and standing deep on the pavement put
+    // the camera behind a shopfront facade.
+    this.applyAimedVantage({
+      x: stop.x + stop.dirX * 8 - stop.dirZ * 2.2,
+      z: stop.z + stop.dirZ * 8 + stop.dirX * 2.2,
+      look: { x: stop.x, z: stop.z },
+      camera: { distance: 11, height: 6 },
+    });
+  }
+
+  /**
    * Snap all three aircraft over the park and aim the frame up at the nearest
    * (the helicopter). A long low camera arm raises the apparent horizon enough
    * that the stacked altitude bands all land inside the frustum.
@@ -836,11 +1123,38 @@ export class Game {
   }
 
   /**
+   * Plant a fare at the kerb near the district centre and roll the honeypot
+   * taxi in toward the marker; the pair stands on the pavement downstream of
+   * the fare, aimed back up the lane so marker and approaching cab share the
+   * frame (the cab is staged 15 m upstream of the hail point).
+   */
+  private applyTaxiHail(): void {
+    const spot = this.world.stageTaxiHail(CITY.centerX + 6, CITY.centerZ + 6);
+    // Stand down-lane of the fare on the kerb line and aim back up the street
+    // toward the midpoint of marker and cab, so both share the open road
+    // corridor in one frame (standing kerb-deep hid the shot behind a prop).
+    this.applyAimedVantage({
+      x: spot.x + spot.dirX * 7 - spot.dirZ * 1.5,
+      z: spot.z + spot.dirZ * 7 + spot.dirX * 1.5,
+      look: { x: spot.x - spot.dirX * 8, z: spot.z - spot.dirZ * 8 },
+      // Height 5.5 aimed flat down the boulevard and framed the far skyline —
+      // 754 k triangles, over the 750 k desktop budget (the same trap
+      // documented at 'district:alley-parking'), and the portrait mobile frame
+      // is taller still (350 k vs its 300 k at height 8). The steep pitch drops
+      // the horizon out of both frames without losing marker or cab.
+      camera: { distance: 9.5, height: 10 },
+    });
+  }
+
+  /**
    * Resolve a venue-backed state against the live registry. Throws rather than
    * silently landing you at the spawn point — a state that does not move the pair
    * is a no-op hook, and no-op hooks produce flaky baselines (CLAUDE.md).
    */
-  private applyVenueState(name: string, target: { kind: VenueKind; inside: boolean }): void {
+  private applyVenueState(
+    name: string,
+    target: { kind: VenueKind; place: 'inside' | 'apron' | 'doorway' },
+  ): void {
     const venues = this.world.venues;
     if (!venues) {
       throw new Error(`Test state '${name}' needs the city; await world.ready before setState`);
@@ -849,7 +1163,23 @@ export class Game {
     if (!venue) {
       throw new Error(`Test state '${name}': no '${target.kind}' venue was placed in the district`);
     }
-    const spot = target.inside ? venue.origin : venue.doorApron;
+    if (target.place === 'doorway') {
+      // Aim the rig out through the door BEFORE moving, exactly as
+      // `applyAimedVantage` does: the offset doubles as the heading, and the
+      // venue's local +Z is its street face, so its own yaw is the direction the
+      // arm must trail. Without this the shot depends on wherever the orbit last
+      // happened to be left, which is not a baseline.
+      const front = rotateLocalToWorld(0, 1, venue.yaw);
+      this.cameraRig.setOffset(front.x * 8, 4, front.z * 8);
+      const step = doorSpan(venue.spec);
+      const centre = (step.min + step.max) / 2;
+      // 0.35 past the wall plane: inside the room by the plan test, close enough
+      // that the arm still clears the jambs.
+      const spot = rotateLocalToWorld(centre, venue.roomBounds.max.z - 0.35, venue.yaw);
+      this.moveTo(venue.origin.x + spot.x, venue.origin.z + spot.z);
+      return;
+    }
+    const spot = target.place === 'inside' ? venue.origin : venue.doorApron;
     this.moveTo(spot.x, spot.z);
   }
 
@@ -870,6 +1200,19 @@ export class Game {
         else if (name === 'traffic-demo') this.applyTrafficDemo();
         else if (name === 'metro-demo') this.applyMetroDemo();
         else if (name === 'sky-demo') this.applySkyDemo();
+        else if (name === 'bus-dwell') this.applyBusDwell();
+        else if (name === 'taxi-hail') this.applyTaxiHail();
+        // The settings overlay over a live world — the only way to photograph
+        // the panel, and the state that proves opening it really pauses.
+        else if (name === 'menu') {
+          this.resetRun();
+          this.settings.openPanel();
+        }
+        // Out of hearts: controls faded, vitals grown, "Wait for a hug!".
+        else if (name === 'no-hearts') {
+          this.resetRun();
+          this.setHearts(0);
+        }
         else if (name in VENUE_STATES) this.applyVenueState(name, VENUE_STATES[name]);
         else if (name in VANTAGES) {
           const vantage = VANTAGES[name];
@@ -902,20 +1245,41 @@ export class Game {
       },
       // Whole population, not the render budget: an NPC stranded in a traffic
       // lane is stranded whether or not it survived the LOD cull this frame.
+      //
+      // Band AND class, because the band alone cannot answer the question the
+      // census exists for. A service alley is a shared surface (§D.3) whose
+      // entire 6.40 width reads as `travel`, so a probe that gates on the band
+      // alone convicts the delivery-yard cast of standing in traffic.
       npcCensus: () =>
-        this.world.agents.map((npc) => ({
-          x: npc.x,
-          z: npc.z,
-          activity: npc.activity,
-          speed: npc.speed,
-          crossing: npc.crossing,
-          surface: surfaceAt(npc.x, npc.z) ?? 'offroad',
-        })),
+        this.world.agents.map((npc) => {
+          const profile = roadProfileAt(npc.x, npc.z);
+          return {
+            x: npc.x,
+            z: npc.z,
+            activity: npc.activity,
+            speed: npc.speed,
+            crossing: npc.crossing,
+            surface: profile.band ?? 'offroad',
+            road: profile.cls ?? 'offroad',
+          };
+        }),
       setPausedForScreenshot: (paused: boolean) => {
         this.pausedForScreenshot = paused;
       },
       setReducedMotion: (enabled: boolean) => {
         this.reducedMotion = enabled;
+        // LATCH the hour, never reset it. Reduced motion pins `animElapsed` to
+        // zero, and a clock that read that would rewind the town to noon here —
+        // which is exactly the frame a capture is about to photograph.
+        this.clock.setFrozen(enabled, this.elapsed);
+      },
+      setHour: (hour: number) => {
+        // Throws outside 0..24 rather than clamping: a clamping setter turns a
+        // typo in a capture script into a plausible-looking wrong baseline.
+        this.clock.setHour(hour, this.elapsed);
+        // Schedules and shopfronts are hour-derived, so the new hour has to be
+        // on screen before the very next frame, which may already be paused.
+        this.reposePresentation();
       },
       hideDebugUi: (hidden: boolean) => {
         this.debugTools.setHidden(hidden);
@@ -953,6 +1317,20 @@ export class Game {
           codes: [...action.codes],
           slot: action.slot,
         })),
+      setHearts: (hearts: number, rescues?: number) => this.setHearts(hearts, rescues),
+      setSettingsOpen: (open: boolean) => {
+        if (open) this.settings.openPanel();
+        else this.settings.close();
+      },
+      isSettingsOpen: () => this.settings.isOpen,
+      // Sustained running without having to hold a pointer down for the length
+      // of a capture. Drives the same latch the on-screen pill sets, so a
+      // "running" screenshot goes through the real run path.
+      setRunLatched: (on: boolean) => {
+        this.input.setRunLatched(on);
+        this.syncHud();
+      },
+      isRunning: () => this.input.isRunning(),
       giveMallet: () => this.collectMallet(),
       nearestHittable: (kind: 'tree' | 'breakable') => {
         const position = this.player.group.position;
@@ -961,17 +1339,43 @@ export class Game {
     };
   }
 
+  /**
+   * The one writer for life state, so the HUD can never disagree with the game.
+   * Throws outside range rather than clamping — a capture script that asks for
+   * six hearts out of five has a bug, and clamping would hide it in a baseline.
+   */
+  private setHearts(hearts: number, rescues?: number): void {
+    if (!Number.isInteger(hearts) || hearts < 0 || hearts > MAX_HEARTS) {
+      throw new Error(`hearts must be an integer in 0..${MAX_HEARTS}, got ${hearts}`);
+    }
+    if (rescues !== undefined) {
+      if (!Number.isInteger(rescues) || rescues < 0 || rescues > MAX_RESCUES) {
+        throw new Error(`rescues must be an integer in 0..${MAX_RESCUES}, got ${rescues}`);
+      }
+      this.rescues = rescues;
+    }
+    this.hearts = hearts;
+    this.syncHud();
+  }
+
   private resetRun(): void {
+    // A reset that left the menu up would pause the very run it just started.
+    this.settings.close();
     this.score = 0;
     this.elapsed = 0;
     this.complete = false;
+    // A fresh run is a fresh noon. Without this an earlier `setHour` would leak
+    // its offset across the reset, so `active-play` would capture at whatever
+    // hour the previous state happened to leave behind.
+    this.clock.setHour(START_HOUR, 0);
     this.moveTo(SPAWN.x, SPAWN.z);
     for (const pickup of this.pickups) {
       pickup.reset();
       pickup.group.rotation.y = this.rng() * Math.PI * 2;
     }
-    this.hud.setTarget(this.pickups.length);
-    this.hud.update(this.score, this.pickups.length, this.elapsed, this.complete);
+    this.hearts = MAX_HEARTS;
+    this.rescues = MAX_RESCUES;
+    this.syncHud();
   }
 
   private completeRun(): void {
@@ -980,7 +1384,37 @@ export class Game {
     }
     this.score = this.pickups.length;
     this.complete = true;
-    this.hud.update(this.score, this.pickups.length, this.elapsed, this.complete);
+    this.syncHud();
+  }
+
+  /**
+   * Push the whole HUD from game state. Safe to call every frame: every setter
+   * in `Hud` early-outs when its value has not changed, which is what stops
+   * `setProgress` tearing down and rebuilding its pip elements 60 times a
+   * second for a readout that changes eight times a level.
+   */
+  private syncHud(): void {
+    const down = this.hearts <= 0;
+    this.hud.setHearts(this.hearts, MAX_HEARTS);
+    this.hud.setRescues(this.rescues, MAX_RESCUES);
+    this.hud.setCoins(this.score);
+    this.hud.setProgress(this.score, this.pickups.length);
+    this.hud.setDown(down);
+    // The objective is decided HERE, after setDown, and it has to account for
+    // `down` itself: this method runs every frame, so a line that only ever
+    // said "Find the flowers" would overwrite the hug prompt one frame after
+    // `setDown` wrote it, and the sat-down bear would be telling her to go
+    // pick flowers.
+    if (down) this.hud.setObjective('🫂', 'Wait for a hug!');
+    else {
+      this.hud.setObjective(
+        this.complete ? '🎉' : '🌸',
+        this.complete ? 'All found!' : 'Find the flowers',
+      );
+    }
+    // "Give some transparency, like when running by" — the panels recede while
+    // she is moving fast, so the world stays readable through them.
+    this.hud.setDimmed(this.input.isRunning());
   }
 
   private publishDiagnostics(): void {
@@ -993,6 +1427,7 @@ export class Game {
       score: this.score,
       targetScore: this.pickups.length,
       complete: this.complete,
+      clock: this.clock.diagnostics(this.elapsed),
       player: {
         position: {
           x: this.player.group.position.x,
@@ -1002,6 +1437,16 @@ export class Game {
         speed: this.player.velocity.length(),
         street:
           streetAt(this.player.group.position.x, this.player.group.position.z)?.name ?? null,
+        interior: this.interiorRoom?.venueId ?? null,
+      },
+      // The indoor arm, so a capture can assert the camera walked in with the
+      // player instead of inferring it from pixels. `clearance` below 1 means a
+      // wall pulled the arm in; `throughDoorway` means it is trailing outside.
+      camera: {
+        interiorWeight: this.cameraRig.interiorWeight,
+        clearance: this.cameraRig.armClearance,
+        throughDoorway: this.cameraRig.armInDoorway,
+        y: this.camera.position.y,
       },
       renderer: {
         calls: info.render.calls,
