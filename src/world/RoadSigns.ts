@@ -109,8 +109,17 @@ const CURB_HEIGHT = 0.15;
 const SIGNAL_POLE_HEIGHT = 6.0;
 const SIGNAL_POLE_RADIUS = 0.11;
 const SIGNAL_SETBACK = 0.6;
-/** §2.6: mast reach 6.40 with a 0.60 elbow — §7.1 bans a mitred corner here. */
-const MAST_REACH = 6.4;
+/**
+ * §2.6: mast reach with a 0.60 elbow — §7.1 bans a mitred corner here.
+ *
+ * Reach is derived, not fixed at 6.40: `half-carriageway + 1.00` reproduces the
+ * street's 5.40 + 1.00 = 6.40 exactly and gives the boulevard 7.50 + 1.00 = 8.50,
+ * which keeps the head 0.20 past the centre line on EVERY class instead of
+ * leaving a boulevard's head stranded 2.10 short, out over the parking lane.
+ */
+function mastReach(halfWidth: number): number {
+  return halfWidth + 1.0;
+}
 const MAST_ELBOW = 0.6;
 const MAST_RADIUS = 0.09;
 /** §2.6: vehicle head 0.45 W x 1.20 H x 0.30 D, bottom edge at 4.50. */
@@ -506,6 +515,7 @@ export function buildRoadSigns(
           axis,
           offset,
           i === 0 ? intersection : null,
+          mastReach(leg.halfWidth),
         );
         colliders.push({ x: base.x, z: base.z, radius: 0.34 });
         reserved.push({
@@ -841,6 +851,7 @@ function buildSignalMast(
   axis: 0 | 1,
   offset: number,
   blades: RoadIntersection | null,
+  reach: number,
 ): void {
   // Pole up to the start of the bend, then the elbow, then the horizontal arm.
   // The three pieces share one tangent at each joint, so §7.1's "no mitres" rule
@@ -872,16 +883,17 @@ function buildSignalMast(
   );
   put(
     batch,
-    post(MAST_RADIUS, MAST_REACH - MAST_ELBOW, 1),
+    post(MAST_RADIUS, reach - MAST_ELBOW, 1),
     place,
     new THREE.Matrix4().makeTranslation(MAST_ELBOW, SIGNAL_POLE_HEIGHT, 0).multiply(armPlusX()),
     IRON,
   );
 
-  // Head, hung from the far end of the arm with a short drop: 6.40 of reach
-  // against 5.40 half-carriageway + 0.60 setback leaves it 0.40 past the centre
-  // line, over the approach lanes it controls.
-  const headX = MAST_REACH - 0.2;
+  // Head, hung from the far end of the arm with a short drop: on a street, 6.40
+  // of reach against 5.40 half-carriageway + 0.60 setback leaves it 0.40 past the
+  // centre line, over the approach lanes it controls. `mastReach` holds that
+  // relationship on the 7.50 boulevard too.
+  const headX = reach - 0.2;
   const headY = HEAD_BOTTOM + HEAD_HEIGHT / 2;
   put(
     batch,

@@ -382,7 +382,12 @@ const PROFILES: Readonly<Record<RoadClass, RoadProfile>> = {
       band('sidewalk', 5.0, 'concrete', 0.15),
       band('travel', 3.2, 'asphalt'),
       band('travel', 3.2, 'asphalt'),
-      band('median', 2.2, 'concrete', 0.15),
+      // Planted, not paved. This is the entire visual difference between a wide
+      // road and a boulevard, and it is also the safety story: a 0.15 raised
+      // refuge splits the 15.00 crossing into two 7.50 halves (1.4 s each at the
+      // 5.20 walk, against an 8.0 s walk phase), and it physically prevents a
+      // left turn out of a mid-block mouth. WORLD_STANDARDS §2.2 amended to match.
+      band('median', 2.2, 'grass', 0.15),
       band('travel', 3.2, 'asphalt'),
       band('travel', 3.2, 'asphalt'),
       band('sidewalk', 5.0, 'concrete', 0.15),
@@ -392,12 +397,19 @@ const PROFILES: Readonly<Record<RoadClass, RoadProfile>> = {
     curbHeight: 0.15,
     travelLanes: 4,
     markings: {
-      centreLine: 'double-yellow-solid',
+      // No centre line: on a DIVIDED road the median is the divider, and u = 0 is
+      // 2.20 of raised grass — a double-yellow there would be painted onto the
+      // planter. §2.3's "never yellow between same-direction lanes" leaves the
+      // two lanes each side to a white dash instead.
+      centreLine: 'none',
       laneLine: 'white-dashed',
       edgeLine: true,
       parkingTicks: false,
     },
-    speedLimit: 11.0,
+    // 8.0, not §2.2's original 11.0: 11.0 m/s is 40 km/h down the main street of
+    // a town whose player is five. 8.0 (29 km/h) still reads as distinctly faster
+    // than the 7.0 street and far slower than the 22.0 highway.
+    speedLimit: 8.0,
   },
   street: {
     id: 'street',
@@ -544,6 +556,27 @@ function lattice(): { x: number[]; z: number[] } {
 }
 
 /**
+ * Which profile a lattice line carries.
+ *
+ * The two lines through the district centre are the town's boulevards and run
+ * the `arterial` profile; every other line is a `street`. These are exactly the
+ * two lines `buildGraph` already singled out for signalisation, so the boulevards
+ * are not a new idea — they are the idea the code already had, minus the profile.
+ * The blocker was `CityDistrict`'s single 9.00 setback constant, which stood
+ * buildings inside an arterial's 12.50 sidewalk edge; `setbackFor` retires it.
+ *
+ * Both lines stay dead straight, permanently. `signalAxisOf` derives a signal's
+ * axis from its edge direction, so a curved signalised corridor could classify
+ * two neighbouring junctions onto different axes and hand them conflicting
+ * greens. Any edge on a signalised corridor must hold its heading within 22.5°
+ * of its axis; straight lines satisfy that trivially.
+ */
+export function cityLineClass(axis: 'x' | 'z', value: number): RoadClass {
+  const centre = axis === 'x' ? CITY.centerX : CITY.centerZ;
+  return Math.abs(value - centre) < NODE_EPSILON ? 'arterial' : 'street';
+}
+
+/**
  * The city street grid, exported so the building placer works from the very
  * same lines the terrain paints asphalt along.
  *
@@ -593,9 +626,10 @@ interface Graph {
   readonly edges: readonly RoadEdge[];
   readonly legs: readonly (readonly NodeLeg[])[];
   readonly bounds: Bounds2;
-  /** Flat [ax,az,bx,bz]* caches derived from `edges[].points`, partitioned by class. */
-  readonly highwaySegments: Float64Array;
-  readonly streetSegments: Float64Array;
+  /** Indexed [ax,az,bx,bz]* caches derived from `edges[].points`, partitioned by class. */
+  readonly highwaySegments: SegmentIndex;
+  readonly arterialSegments: SegmentIndex;
+  readonly streetSegments: SegmentIndex;
 }
 
 const NODE_EPSILON = 1e-4;
@@ -659,7 +693,7 @@ function buildGraph(): Graph {
       az: CITY.centerZ - CITY.halfZ,
       bx: x,
       bz: CITY.centerZ + CITY.halfZ,
-      profile: 'street',
+      profile: cityLineClass('x', x),
       route: `st:x:${x}`,
     });
   }
@@ -669,7 +703,7 @@ function buildGraph(): Graph {
       az: z,
       bx: CITY.centerX + CITY.halfX,
       bz: z,
-      profile: 'street',
+      profile: cityLineClass('z', z),
       route: `st:z:${z}`,
     });
   }
@@ -753,16 +787,14 @@ function buildGraph(): Graph {
       approaches.push(leg.edge);
       legCount += leg.directions.length;
     }
-    // §2.6 signalises arterial x arterial and arterial x street. This network has
-    // no arterial class (an arterial's 25.00 ROW would put its sidewalk 12.50 out
-    // while `CityDistrict.SETBACK` stands buildings at 9.00 — see the INTEGRATION
-    // NOTE), so the rule is applied to the thing it is actually about: the two
-    // downtown spine corridors through the district centre are signalised and every
-    // other intersection is stop-controlled. One corridor per axis, exactly as
-    // §2.5 asks for, without moving a single building.
-    const onSpine =
-      Math.abs(x - CITY.centerX) < NODE_EPSILON || Math.abs(nodeZ[id] - CITY.centerZ) < NODE_EPSILON;
-    const control: NodeControl = legCount < 3 ? 'none' : onSpine ? 'signal' : 'stop';
+    // §2.6 as written: signalise `arterial x arterial` and `arterial x street`,
+    // stop-control everything else. This replaces the string-compare hack that
+    // stood in for it while the network had no arterial class — a node used to be
+    // signalised because it sat on a centre-line coordinate, and is now signalised
+    // because a boulevard actually runs through it. The resulting signal set is
+    // identical, which is the regression test.
+    const onBoulevard = approaches.some((edge) => edges[edge].profile === 'arterial');
+    const control: NodeControl = legCount < 3 ? 'none' : onBoulevard ? 'signal' : 'stop';
     return {
       id,
       x,
@@ -775,7 +807,7 @@ function buildGraph(): Graph {
   });
 
   // --- distance caches, derived from the edges -------------------------------
-  const pack = (cls: RoadClass): Float64Array => {
+  const pack = (cls: RoadClass): SegmentIndex => {
     const members = edges.filter((edge) => edge.profile === cls);
     const out = new Float64Array(members.length * 4);
     for (let i = 0; i < members.length; i += 1) {
@@ -784,7 +816,7 @@ function buildGraph(): Graph {
       out[i * 4 + 2] = members[i].points[2];
       out[i * 4 + 3] = members[i].points[3];
     }
-    return out;
+    return buildSegmentIndex(out);
   };
 
   let minX = Infinity;
@@ -806,6 +838,7 @@ function buildGraph(): Graph {
     legs,
     bounds: { minX, minZ, maxX, maxZ },
     highwaySegments: pack('highway'),
+    arterialSegments: pack('arterial'),
     streetSegments: pack('street'),
   };
 }
@@ -1132,20 +1165,266 @@ export function roadJoints(): readonly RoadJoint[] {
 // Analytic field — derived from the graph, evaluated per query
 // ---------------------------------------------------------------------------
 
-function nearestDistance(x: number, z: number, segments: Float64Array): number {
+// `nearestDistance` is the hot path of the entire world build. `heightAt` calls
+// `roadDistanceAt` once per terrain vertex (129²) and once per ground-splat texel
+// (512²) — around 280,000 queries — and a linear scan costs
+// `segments × queries` calls to `distanceToSegment`. That is affordable at 33
+// segments and stops being affordable the moment the lattice carries boulevards,
+// alleys and curve polylines.
+//
+// So each class pack is wrapped in a CSR uniform grid over segment AABBs and
+// queried by expanding rings. The query is **exact, not cutoff-clamped**: a ring
+// stops expanding only once the best distance found is provably nearer than
+// anything the unscanned cells could hold, so the result is `Math.min` over the
+// same `distanceToSegment` values the linear scan produced — bit for bit, which
+// is what keeps the terrain, the splat and every scatter threshold unchanged.
+//
+// A clamped query would have been faster still, and was rejected on evidence:
+// `CityDistrict` tests `highwayDistanceAt` against `halfDiagonal + 8.4`, which
+// reaches 29.6 on a 30 m plot cell, so any clamp under ~30 would silently start
+// rejecting plots. Exactness costs a couple of extra rings and removes the audit.
+// Cell size is chosen per pack rather than fixed. A ring query costs
+// `cells scanned × per-cell overhead + candidates × distanceToSegment`, so a
+// grid that is too fine spends its life walking empty cells (the 21 highway
+// segments are spread over the whole 512 m world) and one that is too coarse
+// degenerates to the linear scan. `sqrt(area / segments)` puts roughly one
+// segment in each cell, which balances the two terms; the clamp keeps the grid
+// between 4x4 and 64x64 so neither the allocation nor the ring count runs away.
+const INDEX_CELL_MIN = 12.0;
+const INDEX_CELL_MAX = 128.0;
+
+interface SegmentIndex {
+  /** Flat [ax,az,bx,bz]* — the segment cache itself. */
+  readonly segments: Float64Array;
+  readonly cell: number;
+  readonly originX: number;
+  readonly originZ: number;
+  readonly cols: number;
+  readonly rows: number;
+  /** CSR row starts, length `cols * rows + 1`. */
+  readonly start: Int32Array;
+  /** Segment ordinals; segment `s` occupies `segments[s * 4 .. s * 4 + 3]`. */
+  readonly items: Int32Array;
+  /** Per-segment query stamp, so a segment straddling four cells is measured once. */
+  readonly stamp: Int32Array;
+  /** Fullest cell — published as `world.roads.bucketMax`. */
+  readonly maxPerCell: number;
+}
+
+const EMPTY_INDEX_START = new Int32Array(1);
+
+function buildSegmentIndex(segments: Float64Array): SegmentIndex {
+  const count = segments.length / 4;
+  if (count === 0) {
+    return {
+      segments,
+      cell: INDEX_CELL_MIN,
+      originX: 0,
+      originZ: 0,
+      cols: 0,
+      rows: 0,
+      start: EMPTY_INDEX_START,
+      items: new Int32Array(0),
+      stamp: new Int32Array(0),
+      maxPerCell: 0,
+    };
+  }
+
+  let minX = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i < segments.length; i += 2) {
+    const x = segments[i];
+    const z = segments[i + 1];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  const spread = Math.sqrt(Math.max(1, (maxX - minX) * (maxZ - minZ)) / count);
+  const cell = Math.min(INDEX_CELL_MAX, Math.max(INDEX_CELL_MIN, spread));
+  const cols = Math.max(1, Math.ceil((maxX - minX) / cell));
+  const rows = Math.max(1, Math.ceil((maxZ - minZ) / cell));
+
+  const cellOf = (value: number, origin: number, extent: number): number => {
+    const index = Math.floor((value - origin) / cell);
+    return index < 0 ? 0 : index >= extent ? extent - 1 : index;
+  };
+
+  // Two passes, counting then filling — CSR, so the whole index is two typed
+  // arrays and no per-cell array allocation.
+  const counts = new Int32Array(cols * rows);
+  const spanOf = (s: number): [number, number, number, number] => {
+    const ax = segments[s * 4];
+    const az = segments[s * 4 + 1];
+    const bx = segments[s * 4 + 2];
+    const bz = segments[s * 4 + 3];
+    return [
+      cellOf(Math.min(ax, bx), minX, cols),
+      cellOf(Math.max(ax, bx), minX, cols),
+      cellOf(Math.min(az, bz), minZ, rows),
+      cellOf(Math.max(az, bz), minZ, rows),
+    ];
+  };
+  for (let s = 0; s < count; s += 1) {
+    const [c0, c1, r0, r1] = spanOf(s);
+    for (let r = r0; r <= r1; r += 1) for (let c = c0; c <= c1; c += 1) counts[r * cols + c] += 1;
+  }
+  const start = new Int32Array(cols * rows + 1);
+  let maxPerCell = 0;
+  for (let i = 0; i < counts.length; i += 1) {
+    start[i + 1] = start[i] + counts[i];
+    if (counts[i] > maxPerCell) maxPerCell = counts[i];
+  }
+  const items = new Int32Array(start[counts.length]);
+  const cursor = start.slice(0, counts.length);
+  for (let s = 0; s < count; s += 1) {
+    const [c0, c1, r0, r1] = spanOf(s);
+    for (let r = r0; r <= r1; r += 1) {
+      for (let c = c0; c <= c1; c += 1) {
+        const cell = r * cols + c;
+        items[cursor[cell]] = s;
+        cursor[cell] += 1;
+      }
+    }
+  }
+
+  return {
+    segments,
+    cell,
+    originX: minX,
+    originZ: minZ,
+    cols,
+    rows,
+    start,
+    items,
+    stamp: new Int32Array(count),
+    maxPerCell,
+  };
+}
+
+/** Query count since load, published as `world.roads.distanceQueries`. */
+let distanceQueries = 0;
+
+function nearestDistance(x: number, z: number, index: SegmentIndex): number {
+  const { segments, start, items, stamp, cell, cols, rows, originX, originZ } = index;
+  if (cols === 0) return Infinity;
+  distanceQueries += 1;
+  // Stamps start at 1 so a freshly zeroed `stamp` never matches.
+  const mark = distanceQueries;
+
+  const qc = Math.floor((x - originX) / cell);
+  const qr = Math.floor((z - originZ) / cell);
   let nearest = Infinity;
-  for (let i = 0; i < segments.length; i += 4) {
-    const distance = distanceToSegment(
-      x,
-      z,
-      segments[i],
-      segments[i + 1],
-      segments[i + 2],
-      segments[i + 3],
+
+  for (let ring = 0; ; ring += 1) {
+    const c0 = qc - ring;
+    const c1 = qc + ring;
+    const r0 = qr - ring;
+    const r1 = qr + ring;
+    for (let r = r0; r <= r1; r += 1) {
+      if (r < 0 || r >= rows) continue;
+      const wholeRow = r === r0 || r === r1;
+      for (let c = c0; c <= c1; c += 1) {
+        if (c < 0 || c >= cols) continue;
+        // Rings 1+ only need their perimeter; the interior was scanned already.
+        if (!wholeRow && c !== c0 && c !== c1) continue;
+        const bucket = r * cols + c;
+        for (let k = start[bucket]; k < start[bucket + 1]; k += 1) {
+          const id = items[k];
+          // A long lattice line lives in a dozen cells; measure it once per query.
+          if (stamp[id] === mark) continue;
+          stamp[id] = mark;
+          const s = id * 4;
+          const distance = distanceToSegment(
+            x,
+            z,
+            segments[s],
+            segments[s + 1],
+            segments[s + 2],
+            segments[s + 3],
+          );
+          if (distance < nearest) nearest = distance;
+        }
+      }
+    }
+    // Everything still unscanned lies outside the ring's world rectangle, so it
+    // is at least `bound` away. Negative bound = the query point is outside that
+    // rectangle (it started outside the grid), so no proof is available yet.
+    const bound = Math.min(
+      x - (originX + c0 * cell),
+      originX + (c1 + 1) * cell - x,
+      z - (originZ + r0 * cell),
+      originZ + (r1 + 1) * cell - z,
     );
-    if (distance < nearest) nearest = distance;
+    if (nearest <= bound) return nearest;
+    // The ring now encloses the whole grid: every segment has been scanned.
+    if (c0 <= 0 && r0 <= 0 && c1 >= cols - 1 && r1 >= rows - 1) return nearest;
+  }
+}
+
+/** Broadphase counters for `world.roads` (§F.3). */
+export function roadFieldStats(): {
+  segments: number;
+  profiles: Record<'highway' | 'arterial' | 'street', number>;
+  bucketMax: number;
+  distanceQueries: number;
+} {
+  const roads = graph();
+  const packs = [roads.highwaySegments, roads.arterialSegments, roads.streetSegments];
+  return {
+    segments: packs.reduce((total, pack) => total + pack.segments.length / 4, 0),
+    profiles: {
+      highway: roads.highwaySegments.segments.length / 4,
+      arterial: roads.arterialSegments.segments.length / 4,
+      street: roads.streetSegments.segments.length / 4,
+    },
+    bucketMax: packs.reduce((most, pack) => Math.max(most, pack.maxPerCell), 0),
+    distanceQueries,
+  };
+}
+
+/**
+ * Distance to the nearest lattice centre-line of ANY city class.
+ *
+ * Every city query has to go through this rather than through `streetSegments`
+ * alone. `pack('street')` used to be the whole city as far as six call sites
+ * were concerned; the moment the two spine lines became boulevards, reading the
+ * street pack would have left a 25.00 m corridor invisible to the terrain
+ * flattening, the asphalt splat, the surface lookup and the class lookup — grass
+ * under the boulevard's pavement.
+ */
+const CITY_CLASSES = ['arterial', 'street'] as const;
+type CityClass = (typeof CITY_CLASSES)[number];
+
+function cityPack(roads: Graph, cls: CityClass): SegmentIndex {
+  return cls === 'arterial' ? roads.arterialSegments : roads.streetSegments;
+}
+
+function cityDistance(x: number, z: number): number {
+  const roads = graph();
+  let nearest = Infinity;
+  for (const cls of CITY_CLASSES) {
+    const lateral = nearestDistance(x, z, cityPack(roads, cls));
+    if (lateral < nearest) nearest = lateral;
   }
   return nearest;
+}
+
+/** The nearest lattice line of any city class, and which class it is. */
+function nearestCityRoad(x: number, z: number): { cls: CityClass; lateral: number } {
+  const roads = graph();
+  let best: CityClass = 'street';
+  let nearest = Infinity;
+  for (const cls of CITY_CLASSES) {
+    const lateral = nearestDistance(x, z, cityPack(roads, cls));
+    if (lateral < nearest) {
+      nearest = lateral;
+      best = cls;
+    }
+  }
+  return { cls: best, lateral: nearest };
 }
 
 /** Distance in world units to the nearest paved surface. */
@@ -1155,7 +1434,7 @@ export function roadDistanceAt(x: number, z: number): number {
   // City streets only exist inside the district; ignore them elsewhere so the
   // lattice does not bleed paving into the surrounding meadow.
   if (cityMaskAt(x, z) < 0.02) return highway;
-  return Math.min(highway, nearestDistance(x, z, roads.streetSegments));
+  return Math.min(highway, cityDistance(x, z));
 }
 
 export function roadMaskAt(x: number, z: number): number {
@@ -1172,10 +1451,14 @@ export function roadMaskAt(x: number, z: number): number {
   let mask = smoothstep(HIGHWAY_HALF_WIDTH + 0.6, HIGHWAY_HALF_WIDTH - 1.2, highway);
   const city = cityMaskAt(x, z);
   if (city > 0.02) {
-    const street = nearestDistance(x, z, roads.streetSegments);
-    const streetMask =
-      smoothstep(CITY.streetHalfWidth + 0.6, CITY.streetHalfWidth - 1.0, street) * city;
-    mask = Math.max(mask, streetMask);
+    // Per class: a boulevard paints 7.50 either side, a street 5.40. Keyed off
+    // the same `paintedHalfWidth` the ribbon and the graph use, so all three
+    // agree on where the asphalt ends.
+    for (const cls of CITY_CLASSES) {
+      const half = paintedHalfWidth(cls);
+      const lateral = nearestDistance(x, z, cityPack(roads, cls));
+      mask = Math.max(mask, smoothstep(half + 0.6, half - 1.0, lateral) * city);
+    }
   }
   return mask;
 }
@@ -1197,11 +1480,30 @@ export function highwayDistanceAt(x: number, z: number): number {
  * courtyard should keep clear of the highway as well as of the streets.
  */
 export function pavedDistanceAt(x: number, z: number): number {
+  return Math.min(cityDistance(x, z), nearestDistance(x, z, graph().highwaySegments));
+}
+
+/**
+ * Signed distance past the outer edge of the nearest curbed right-of-way:
+ * negative inside the ROW, positive on the ground beyond it, `Infinity` outside
+ * the district.
+ *
+ * This is what the ground splat's concrete band measures from. It used to key
+ * off `streetDistanceAt` against a hardcoded 9.00, which is `street`'s ROW/2 and
+ * nothing else's — on a boulevard, whose sidewalk runs to 12.50, the band would
+ * have stopped 3.50 m short and left grass showing under the pavement. Same
+ * curve, one call site, class aware.
+ */
+export function curbedEdgeDistanceAt(x: number, z: number): number {
+  if (cityMaskAt(x, z) < 0.02) return Infinity;
   const roads = graph();
-  return Math.min(
-    nearestDistance(x, z, roads.streetSegments),
-    nearestDistance(x, z, roads.highwaySegments),
-  );
+  let nearest = Infinity;
+  for (const cls of CITY_CLASSES) {
+    const edge =
+      nearestDistance(x, z, cityPack(roads, cls)) - PROFILES[cls].rightOfWay / 2;
+    if (edge < nearest) nearest = edge;
+  }
+  return nearest;
 }
 
 /**
@@ -1260,13 +1562,13 @@ function nearestRoad(x: number, z: number): { cls: RoadClass; lateral: number } 
   const roads = graph();
   let lateral = nearestDistance(x, z, roads.highwaySegments);
   let cls: RoadClass = 'highway';
-  // Streets only exist inside the city mask, so outside it the highway network is
-  // the whole answer and the second nearest-distance sweep is skipped.
+  // Lattice roads only exist inside the city mask, so outside it the highway
+  // network is the whole answer and the city sweep is skipped.
   if (cityMaskAt(x, z) >= 0.02) {
-    const street = nearestDistance(x, z, roads.streetSegments);
-    if (street < lateral) {
-      lateral = street;
-      cls = 'street';
+    const city = nearestCityRoad(x, z);
+    if (city.lateral < lateral) {
+      lateral = city.lateral;
+      cls = city.cls;
     }
   }
   return { cls, lateral };
@@ -1283,6 +1585,25 @@ function nearestRoad(x: number, z: number): { cls: RoadClass; lateral: number } 
 export function surfaceAt(x: number, z: number): BandKind | null {
   const { cls, lateral } = nearestRoad(x, z);
   return bandAt(PROFILES[cls], lateral)?.kind ?? null;
+}
+
+/**
+ * §F.2 test hook: the full cross-section answer at a point — which class of road
+ * is nearest, which band of it covers the point, and the lateral offset.
+ *
+ * `cls` is null past every right of way. This is what makes the boulevard
+ * falsifiable from a test: at (centerX - 40, centerZ) it must report
+ * `arterial` / `median` / 0.00, and 3.20 either side of that, `arterial` /
+ * `travel` — the geometry, read back from the same tables the mesh was lofted
+ * from rather than from a screenshot.
+ */
+export function roadProfileAt(
+  x: number,
+  z: number,
+): { cls: RoadClass | null; band: BandKind | null; lateral: number } {
+  const { cls, lateral } = nearestRoad(x, z);
+  const band = bandAt(PROFILES[cls], lateral);
+  return { cls: band ? cls : null, band: band?.kind ?? null, lateral };
 }
 
 /**
@@ -1338,8 +1659,10 @@ function classAt(x: number, z: number): RoadClass | null {
   const roads = graph();
   const highway = nearestDistance(x, z, roads.highwaySegments);
   if (cityMaskAt(x, z) >= 0.02) {
-    const street = nearestDistance(x, z, roads.streetSegments);
-    if (street <= paintedHalfWidth('street') && street <= highway) return 'street';
+    for (const cls of CITY_CLASSES) {
+      const lateral = nearestDistance(x, z, cityPack(roads, cls));
+      if (lateral <= paintedHalfWidth(cls) && lateral <= highway) return cls;
+    }
   }
   return highway <= paintedHalfWidth('highway') ? 'highway' : null;
 }
@@ -1539,6 +1862,24 @@ function throughZoneOffset(profile: RoadProfile): number {
   const sidewalk = profile.bands[0].width;
   const furniture = sidewalk - THROUGH_ZONE - (FRONTAGE_ZONE[profile.id] ?? 0);
   return profile.carriageway / 2 + furniture + THROUGH_ZONE / 2;
+}
+
+/**
+ * Public form of the above: the lateral offset a character should stand at to be
+ * on the clear walkway of `cls`, not in the furniture strip and not in the road.
+ *
+ * Exported because [Game.ts](../game/Game.ts) derives SPAWN and the street
+ * vantages from it. Hard-coding the street's 7.70 there put the spawn 0.20
+ * outside the kerb once the lines through the town centre became boulevards.
+ */
+export function walkwayOffset(cls: RoadClass): number {
+  return throughZoneOffset(PROFILES[cls]);
+}
+
+/** Centre of the footway SLAB (kerb face to building line) — a camera vantage. */
+export function footwayCentre(cls: RoadClass): number {
+  const profile = PROFILES[cls];
+  return (profile.carriageway / 2 + profile.rightOfWay / 2) / 2;
 }
 
 const SIDEWALK_SAMPLE_SPACING = 4.0;

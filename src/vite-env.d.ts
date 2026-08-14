@@ -94,6 +94,16 @@ interface ThreeGameTestHooks {
   states(): string[];
   /** Drop the pair at an arbitrary world point — cheap deterministic shopfront shots. */
   teleport(x: number, z: number): void;
+  /**
+   * The road cross-section at a point: nearest class, the band covering it, and
+   * the lateral offset from that road's centre line. `cls` is null past every
+   * right of way. Lets a probe assert geometry — "the boulevard has a planted
+   * median here" — against the profile tables instead of against pixels.
+   */
+  roadProfileAt(
+    x: number,
+    z: number,
+  ): { cls: string | null; band: string | null; lateral: number };
   /** Cap the townsfolk instanced batch. Simulation is unaffected. */
   setNpcCount(count: number): void;
   /**

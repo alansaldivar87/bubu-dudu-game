@@ -18,6 +18,13 @@ import { createSeededRandom } from '../utils/random';
 import type { VenueKind } from '../world/VenueCatalogue';
 import { World } from '../world/World';
 import { streetAt } from '../world/streetNames';
+import {
+  cityLineClass,
+  footwayCentre,
+  roadProfile,
+  roadProfileAt,
+  walkwayOffset,
+} from '../world/RoadNetwork';
 import { CITY, WORLD, surfaceAt } from '../world/worldMap';
 
 /** The whole heightfield is walkable; only the terrain edge is out of bounds. */
@@ -34,26 +41,30 @@ const DRAG_YAW_RATE = 0.005;
 const DRAG_PITCH_RATE = 0.003;
 
 /**
- * Half the right-of-way: carriageway edge (5.40) plus the footway (3.60). Used to
- * derive the street vantages below from the lattice instead of hand-typing
- * coordinates that silently rot when `CITY.blockSize` moves.
+ * The two lattice lines through the town centre are `arterial`; everything else
+ * is `street`. Every vantage below is anchored on one of the centre lines, so
+ * they all measure against the boulevard, not the street.
+ *
+ * These used to be constants folded from `CITY.streetHalfWidth + sidewalkWidth`.
+ * That was correct while every line was a street; the moment the centre pair
+ * became a 25.00 boulevard it put SPAWN at 7.70 lateral — 0.20 OUTSIDE the 7.50
+ * kerb, i.e. in the gutter of a live carriageway.
  */
-const ROW_HALF = CITY.streetHalfWidth + CITY.sidewalkWidth;
+const CENTRE_LINE = cityLineClass('x', CITY.centerX);
+/** Half the right-of-way: the building line, and the junction box half-extent. */
+const ROW_HALF = roadProfile(CENTRE_LINE).rightOfWay / 2;
 /** Centre of the footway slab: halfway between kerb face and building line. */
-const FOOTWAY_CENTRE = (CITY.streetHalfWidth + ROW_HALF) / 2;
+const FOOTWAY_CENTRE = footwayCentre(CENTRE_LINE);
 /** Zebra crossings sit just outside the junction box (§2: 1.20 setback, 3.60 deep). */
 const CROSSWALK_CENTRE = ROW_HALF + 1.2 + 3.6 / 2;
-/** §1.6: the clear walkway on a curbed street. Lamps and benches stand kerbside of it. */
-const THROUGH_ZONE = 2.6;
 /**
- * Centre of the *clear* walkway: kerb face + the furniture strip + half the through
- * zone (5.40 + 1.00 + 1.30 = 7.70), matching `RoadNetwork.throughZoneOffset` for the
- * street profile. `FOOTWAY_CENTRE` is the geometric middle of the slab and sits 0.50
- * kerbside of this, where the furniture lattice puts lamp posts — fine for a camera
- * vantage, not for a point a character has to stand on.
+ * Centre of the *clear* walkway, straight off `RoadNetwork.walkwayOffset` so the
+ * spawn and the sidewalk graph can never disagree: 7.70 on a street, 10.20 on a
+ * boulevard. `FOOTWAY_CENTRE` is the geometric middle of the slab and sits
+ * kerbside of this, where the furniture lattice puts lamp posts — fine for a
+ * camera vantage, not for a point a character has to stand on.
  */
-const WALKWAY_CENTRE =
-  CITY.streetHalfWidth + (CITY.sidewalkWidth - THROUGH_ZONE) + THROUGH_ZONE / 2;
+const WALKWAY_CENTRE = walkwayOffset(CENTRE_LINE);
 
 /**
  * Where the world drops you: the east walkway of Boba Boulevard, 18 units south of
@@ -82,9 +93,15 @@ const VANTAGES: Record<string, { x: number; z: number }> = {
   // Derived from the city lattice: (centerX, centerZ) is a four-way junction.
   'street-corner': { x: CITY.centerX + FOOTWAY_CENTRE, z: CITY.centerZ + FOOTWAY_CENTRE },
   crosswalk: { x: CITY.centerX, z: CITY.centerZ + CROSSWALK_CENTRE },
-  // Mid-block on the east-west highway, far enough from a junction that the
-  // centre line and lane dashes run uninterrupted through the frame.
+  // Mid-block on the east-west boulevard, far enough from a junction that the
+  // planted median and the lane dashes run uninterrupted through the frame.
   arterial: { x: CITY.centerX - 72, z: CITY.centerZ },
+  // §F.1. Standing ON the median, two blocks west of the square: the 25.00 ROW,
+  // four travel lanes and the planted refuge are all in one frame, receding.
+  'district:boulevard': { x: CITY.centerX - 40, z: CITY.centerZ },
+  // §F.1. The boulevard crossing at kerb height — the signalised arterial x
+  // arterial junction, and the 15.00 crossing split into two 7.50 halves.
+  'district:boulevard-cross': { x: CITY.centerX + FOOTWAY_CENTRE, z: CITY.centerZ + ROW_HALF + 2 },
   // The footway beside the main street, where the sidewalk graph is busiest.
   'npc-crowd': { x: CITY.centerX - 16, z: CITY.centerZ + FOOTWAY_CENTRE },
   // Open meadow away from every road, so grass fills the near field.
@@ -648,6 +665,10 @@ export class Game {
       teleport: (x: number, z: number) => {
         this.moveTo(x, z);
       },
+      // §F.2: read the road cross-section back at a point. Pure query on the
+      // profile tables — the same source the ribbon is lofted from — so a test
+      // can assert "there is a planted median here" without a screenshot.
+      roadProfileAt: (x: number, z: number) => roadProfileAt(x, z),
       setNpcCount: (count: number) => {
         this.world.setNpcRenderBudget(count);
       },

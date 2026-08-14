@@ -21,7 +21,13 @@ import { SkySystem } from './Sky';
 import { Terrain } from './Terrain';
 import { WorldOutlines, markNoOutline } from './outline';
 import { buildRoadMesh, type RoadMeshOutput } from './RoadMesh';
-import { buildRoadNetwork, signalStateAt, type RoadNetwork, type SignalState } from './RoadNetwork';
+import {
+  buildRoadNetwork,
+  roadFieldStats,
+  signalStateAt,
+  type RoadNetwork,
+  type SignalState,
+} from './RoadNetwork';
 import { createRoadSurfaceSampler, type RoadSurfaceSample, type RoadSurfaceSampler } from './RoadSurface';
 import { buildRoadSigns, type RoadSignsOutput } from './RoadSigns';
 import { createTrafficControl, type TrafficControl } from './TrafficControl';
@@ -55,6 +61,19 @@ export type WorldSubsystemStats = {
     signals: number;
     stopSigns: number;
     props: number;
+    /**
+     * The analytic distance field behind every plot, plant and NPC placement:
+     * how many segments it indexes, per class; the fullest broadphase cell
+     * (a proxy for worst-case query cost); and how many queries have been
+     * served since load. `profiles.arterial > 0` is the machine-readable proof
+     * that the boulevards exist as their own class and not as wide streets.
+     */
+    field: {
+      segments: number;
+      profiles: Record<'highway' | 'arterial' | 'street', number>;
+      bucketMax: number;
+      distanceQueries: number;
+    };
     /**
      * Live §2.6 state of the town-centre junction (Boba x Custard), from the
      * same clock the lenses, the NPC gating and TrafficControl read. Lets a
@@ -251,6 +270,7 @@ export class World {
             signals: this.roadSigns.signals,
             stopSigns: this.roadSigns.stopSigns,
             props: this.roadSigns.props,
+            field: roadFieldStats(),
             centreSignal: centre
               ? {
                   node: centre.id,

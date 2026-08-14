@@ -301,7 +301,7 @@ approaching driver's point of view.
 | Class | Travel lanes × width | Parking | Median | Carriageway | Curb | Sidewalk each | ROW | Speed cap (NPC vehicles) |
 |---|---|---|---|---|---|---|---|---|
 | `highway` | 2 × 3.60 | — | — | **10.80** (incl. 2 × 1.80 shoulder) | no | 0 (verge 3.00) | 16.80 | 22.0 m/s |
-| `arterial` | 4 × 3.20 | — | 2.20 | **15.00** | yes 0.15 | 5.00 | 25.00 | 11.0 m/s |
+| `arterial` | 4 × 3.20 | — | 2.20 **planted** | **15.00** | yes 0.15 | 5.00 | 25.00 | 8.0 m/s |
 | `street` | 2 × 3.20 | 2 × 2.20 | — | **10.80** | yes 0.15 | 3.60 | 18.00 | 7.0 m/s |
 | `lane` | 2 × 3.20 shared | — | — | 6.40 | no | flush verge 0.80 | 8.00 | 3.5 m/s |
 | `path` | — | — | — | — | no | 2.60 total | 2.60 | — |
@@ -311,6 +311,22 @@ and already correct). `15.00 = 4 × 3.20 + 2.20`. `18.00 = 10.80 + 2 × 3.60` an
 `3.60 = SETBACK 9.00 − streetHalfWidth 5.40`. `5.00 = 1.00 frontage + 2.60 through + 1.40
 furniture`. Sidewalk share is **40% on every curbed class** — this is a hard rule, not a
 coincidence: carriageway > 50% of ROW is the direct cause of the "empty airfield" read.
+
+**Two amendments landed with the boulevards** (`RoadNetwork.PROFILES` is the source of truth):
+
+1. The arterial median is **grass, raised 0.15, with its own kerb faces** — not concrete.
+   It is the entire visual difference between a boulevard and a wide street, and it is the
+   safety story: the 15.00 crossing becomes two 7.50 halves (1.4 s each at the 5.20 walk,
+   against an 8.0 s walk phase) with a refuge in the middle, and a left turn out of a
+   mid-block mouth becomes physically impossible.
+2. The arterial speed cap is **8.0 m/s, was 11.0**. 11.0 is 40 km/h down the main street of
+   a town whose player is five. 8.0 (29 km/h) still reads as distinctly faster than the 7.0
+   street and far slower than the 22.0 highway.
+
+Consequences the table does not show: a divided road carries **no centre line** (§2.3's
+double-yellow separates opposing directions, and here the median does that — u = 0 is
+planting, not asphalt), so the arterial's only longitudinal paint is the white lane dash at
+±4.30 and the edge line.
 
 ### 2.3 Markings
 
@@ -322,7 +338,7 @@ resolution. All widths are **2 × the trim module**, which keeps them on the mod
 | Normal line width | **0.30** | 2 × trim module 0.15 |
 | Wide line (edge, turn, stop bar, crosswalk bar) | **0.60** | 4 × trim module |
 | Lane dash | **3.00 on / 6.00 off**, period 9.00 | 1 storey on, 2 storeys off (1:2) |
-| Centre line, undivided two-way | **two 0.30 solid lines, 0.30 apart** (assembly 0.90), warm yellow | double solid = no passing; mandatory on `street`, `arterial`, `highway` |
+| Centre line, undivided two-way | **two 0.30 solid lines, 0.30 apart** (assembly 0.90), warm yellow | double solid = no passing; mandatory on `street` and `highway`. **Not** `arterial` — it is divided, and its median is the divider |
 | Lane line, same-direction (arterial only) | 0.30 white, dashed 3.00 / 6.00 | never yellow between same-direction lanes |
 | Edge line | 0.30 white, inset **0.30** from the gutter line | |
 | Crosswalk (continental / ladder) | bars **0.60 wide, 0.60 gap**, crossing depth **3.60**, outer edge 0.60 from the curb-return tangent | bar = wide line; depth = sidewalk width, so the through zone continues across |
