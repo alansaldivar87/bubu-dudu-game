@@ -23,3 +23,9 @@ src/assets/voice/**/*.mp3
 src/assets/voice/**/*.ogg
 src/assets/voice/**/*.wav
 src/assets/voice/**/*.m4a
+
+# Night-shift ledger (machine state for the autonomous pipeline).
+.claude/nightshift/
+
+# Machine-local Claude Code permission grants never belong in the repo
+.claude/settings.local.json

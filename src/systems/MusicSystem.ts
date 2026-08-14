@@ -228,7 +228,10 @@ export class MusicSystem {
     const now = context.currentTime;
     // Fade in gently rather than snapping to full volume — no startle, ever.
     master.gain.setValueAtTime(0.0001, now);
-    master.gain.exponentialRampToValueAtTime(this.volume, now + 1.4);
+    // An exponential ramp cannot target zero — it throws a RangeError, which is a
+    // console error, which fails the gate. The settings panel can hold the music
+    // slider at 0, so the target is floored and the silent case rides the floor.
+    master.gain.exponentialRampToValueAtTime(Math.max(this.volume, 0.0001), now + 1.4);
     master.connect(destination);
     this.master = master;
 
