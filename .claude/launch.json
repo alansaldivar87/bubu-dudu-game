@@ -37,6 +37,19 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev", "--", "--port", "5189"],
       "port": 5189
+    },
+    {
+      // A server for LOOKING at the game, not for verifying it. Point it at a
+      // clean checkout of origin/main (e.g. .claude/worktrees/warden) when Alan
+      // wants to see the integrated whole rather than one branch's change.
+      //
+      // 5190 on purpose: 5188/5189 belong to interactive sessions and the night
+      // shift's gate takes 5200-5260, so a showroom server can sit here for hours
+      // without colliding with anything or being mistaken for a gate run.
+      "name": "bubu-dudu-showroom",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev", "--", "--port", "5190"],
+      "port": 5190
     }
   ]
 }
