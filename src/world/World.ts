@@ -33,7 +33,7 @@ import { buildRoadSigns, type RoadSignsOutput } from './RoadSigns';
 import { createTrafficControl, type TrafficControl } from './TrafficControl';
 import type { PlacedBuilding, VenueRegistry } from './VenueCatalogue';
 import type { InteriorSystem } from './interior/InteriorKit';
-import { CITY, WORLD, heightAt } from './worldMap';
+import { CITY, WORLD, gradeReport, heightAt } from './worldMap';
 
 type Collider = { x: number; z: number; radius: number };
 
@@ -85,6 +85,21 @@ export type WorldSubsystemStats = {
       eastWest: SignalState;
       northSouth: SignalState;
     } | null;
+  } | null;
+  /**
+   * The §C grade audit, computed once at world build. `gradeSamplesOverCap` is a
+   * CI gate and must stay 0: it counts every 1 m sample along every carriageway
+   * and footway centre line whose 8 m central-difference grade exceeds 8 %.
+   */
+  terrain: {
+    districtRelief: number;
+    maxStreetGrade: number;
+    maxSidewalkGrade: number;
+    maxTerrainGrade: number;
+    gradeSamplesOverCap: number;
+    /** Open country beyond the city rectangle: measured, not gated. */
+    outsideMaxGrade: number;
+    outsideSamplesOverCap: number;
   } | null;
   city: CityDiagnostics | null;
   interiors: InteriorSystem['diagnostics'] | null;
@@ -139,6 +154,13 @@ export class World {
   private roadSigns: RoadSignsOutput | null = null;
   private interiors: InteriorSystem | null = null;
   private cityDiagnostics: CityDiagnostics | null = null;
+  /**
+   * The grade audit rakes ~15 k terrain samples and walks every centre line, so
+   * it runs once on the first diagnostics read rather than per frame or at build
+   * time — nothing in gameplay depends on it, and the field it measures is a
+   * pure function of the seed, so one evaluation is the whole truth.
+   */
+  private terrainDiagnostics: WorldSubsystemStats['terrain'] = null;
   private npcs: NpcSystem | null = null;
   private critters: CritterSystem | null = null;
   /** Live punchable trees / breakables; null until the scatter lands. */
@@ -281,8 +303,21 @@ export class World {
               : null,
           }
         : null;
+    if (!this.terrainDiagnostics) {
+      const grades = gradeReport();
+      this.terrainDiagnostics = {
+        districtRelief: grades.districtRelief,
+        maxStreetGrade: grades.maxCarriageway,
+        maxSidewalkGrade: grades.maxSidewalk,
+        maxTerrainGrade: grades.maxTerrainGrade,
+        gradeSamplesOverCap: grades.samplesOverCap,
+        outsideMaxGrade: grades.outsideDistrict.maxGrade,
+        outsideSamplesOverCap: grades.outsideDistrict.samplesOverCap,
+      };
+    }
     return {
       roads,
+      terrain: this.terrainDiagnostics,
       city: this.cityDiagnostics,
       interiors: this.interiors ? this.interiors.diagnostics : null,
       grass: this.terrain.grass ? this.terrain.grass.getStats() : null,

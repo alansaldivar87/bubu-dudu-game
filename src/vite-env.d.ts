@@ -104,6 +104,33 @@ interface ThreeGameTestHooks {
     x: number,
     z: number,
   ): { cls: string | null; band: string | null; lateral: number };
+  /**
+   * The terrain grade audit: worst grade on any carriageway and any footway,
+   * how many 1 m samples exceed the 8 % cap (must be 0), and the district's
+   * relief. Walks the road graph rather than a fixed rectangle, so it stays
+   * honest when the lattice changes.
+   */
+  gradeReport(): {
+    cap: number;
+    maxCarriageway: number;
+    atCarriageway: readonly [number, number];
+    carriagewaySamples: number;
+    maxSidewalk: number;
+    atSidewalk: readonly [number, number];
+    sidewalkSamples: number;
+    samplesOverCap: number;
+    outsideDistrict: {
+      maxGrade: number;
+      at: readonly [number, number];
+      samples: number;
+      samplesOverCap: number;
+    };
+    districtRelief: number;
+    reliefMin: number;
+    reliefMax: number;
+    maxTerrainGrade: number;
+    atTerrain: readonly [number, number];
+  };
   /** Cap the townsfolk instanced batch. Simulation is unaffected. */
   setNpcCount(count: number): void;
   /**
