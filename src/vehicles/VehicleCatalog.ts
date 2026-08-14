@@ -20,7 +20,7 @@ import * as THREE from 'three';
  */
 
 /** Pastel paint, sampled to sit beside the Kenney nature palette and the NPC wardrobe. */
-const PAINT = {
+export const PAINT = {
   tire: 0x3f3a45,
   hub: 0xf4ecdd,
   eyeWhite: 0xffffff,
@@ -52,31 +52,31 @@ const PAINT = {
   rainbow: [0xff6b6b, 0xffa94d, 0xffe066, 0x8ce99a, 0x74c0fc] as readonly number[],
 } as const;
 
-type Part = { geometry: THREE.BufferGeometry; color: number };
+export type Part = { geometry: THREE.BufferGeometry; color: number };
 
-function box(w: number, h: number, d: number, color: number): Part {
+export function box(w: number, h: number, d: number, color: number): Part {
   return { geometry: new THREE.BoxGeometry(w, h, d), color };
 }
 
-function cyl(rt: number, rb: number, h: number, seg: number, color: number): Part {
+export function cyl(rt: number, rb: number, h: number, seg: number, color: number): Part {
   return { geometry: new THREE.CylinderGeometry(rt, rb, h, seg), color };
 }
 
-function sphere(r: number, color: number, wSeg = 8, hSeg = 6): Part {
+export function sphere(r: number, color: number, wSeg = 8, hSeg = 6): Part {
   return { geometry: new THREE.SphereGeometry(r, wSeg, hSeg), color };
 }
 
-function cone(r: number, h: number, seg: number, color: number): Part {
+export function cone(r: number, h: number, seg: number, color: number): Part {
   return { geometry: new THREE.ConeGeometry(r, h, seg), color };
 }
 
 /** An arc of tube in the XY plane, facing ±Z. Used for the smile. */
-function arc(radius: number, tube: number, sweep: number, color: number): Part {
+export function arc(radius: number, tube: number, sweep: number, color: number): Part {
   return { geometry: new THREE.TorusGeometry(radius, tube, 5, 12, sweep), color };
 }
 
 /** Positions a part in vehicle-local space (optionally rotated/scaled) and folds it in. */
-function at(
+export function at(
   parts: Part[],
   part: Part,
   x: number,
@@ -146,7 +146,7 @@ export interface VehicleFace {
   readonly eyeAnchor: THREE.Matrix4;
 }
 
-function face(
+export function face(
   parts: Part[],
   y: number,
   z: number,
@@ -207,7 +207,7 @@ function face(
 }
 
 /** Merges parts into one indexed BufferGeometry with baked vertex colours. */
-function merge(parts: Part[]): THREE.BufferGeometry {
+export function merge(parts: Part[]): THREE.BufferGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const colors: number[] = [];
@@ -243,7 +243,7 @@ function merge(parts: Part[]): THREE.BufferGeometry {
 }
 
 /** A wheel: dark tire + light hub, axis along local X so spin is a rotation about X. */
-function wheelGeometry(radius: number, width: number, hubColor: number = PAINT.hub): THREE.BufferGeometry {
+export function wheelGeometry(radius: number, width: number, hubColor: number = PAINT.hub): THREE.BufferGeometry {
   const parts: Part[] = [];
   const spin = new THREE.Euler(0, 0, Math.PI / 2);
   at(parts, cyl(radius, radius, width, 10, PAINT.tire), 0, 0, 0, spin);
@@ -557,6 +557,102 @@ function sunnyBicycle(): VehicleModel {
     wheelSlots: [{ x: 0, y: r, z: -0.62 }, { x: 0, y: r, z: 0.62 }], wheelRadius: r,
     halfLength: 1.0, cruise: 3.8, highwayOk: false,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Riders
+// ---------------------------------------------------------------------------
+
+/**
+ * Where a rider sits in a vehicle's local space (the SEAT surface, not the
+ * head): rider origin lands here, facing the vehicle's -Z unless `yaw` says
+ * otherwise. Rail coaches and aircraft declare a `seatSlots` list and the
+ * systems instance one rider geometry per slot in the same BatchedMesh as the
+ * bodywork, so a full train of passengers still costs zero extra draw calls.
+ */
+export interface SeatSlot {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  /** Radians about +Y. 0 faces the vehicle's forward (-Z). */
+  readonly yaw?: number;
+}
+
+export interface RiderVariant {
+  readonly id: string;
+  /** Seated chibi passenger, origin at the seat surface, facing -Z. */
+  readonly geometry: THREE.BufferGeometry;
+}
+
+/** Soft plushy head tones, kept clear of the two hero palettes. */
+const RIDER_FUR = { cream: 0xfff1dd, honey: 0xf2c98d, cocoa: 0xb98a6a } as const;
+
+/**
+ * One seated passenger. The pose is baked: a squashed body sphere sitting on
+ * the origin, stubby knee bumps forward, paws in the lap, and a big head with
+ * the same dot-eye/cheek treatment the NPCs wear. ~0.62 tall seated so a rider
+ * reads through a coach window without poking through its roof.
+ */
+function rider(
+  id: string,
+  fur: number,
+  outfit: number,
+  ears: 'round' | 'tall' | 'droop' | 'none',
+  hat: 'cap' | 'bow' | 'none',
+  hatColor: number,
+): RiderVariant {
+  const parts: Part[] = [];
+  // Seated body: squashed sphere, bottom on the origin.
+  at(parts, sphere(0.24, outfit, 10, 8), 0, 0.2, 0.02, undefined, new THREE.Vector3(1, 0.82, 0.9));
+  // Knees peeking forward, paws resting on them.
+  for (const side of [-1, 1]) {
+    at(parts, sphere(0.09, outfit, 8, 6), side * 0.11, 0.16, -0.2);
+    at(parts, sphere(0.06, fur, 6, 5), side * 0.12, 0.24, -0.16);
+  }
+  // Head: oversized, chibi.
+  const headY = 0.52;
+  at(parts, sphere(0.21, fur, 12, 9), 0, headY, 0);
+  // Dot eyes with glints, pink cheeks, on the -Z face of the head.
+  for (const side of [-1, 1]) {
+    at(parts, sphere(0.032, PAINT.pupil, 6, 5), side * 0.08, headY + 0.02, -0.185);
+    at(parts, sphere(0.012, PAINT.eyeWhite, 5, 4), side * 0.08 - 0.012, headY + 0.035, -0.205);
+    at(parts, sphere(0.028, PAINT.cheek, 6, 5), side * 0.14, headY - 0.05, -0.155, undefined, new THREE.Vector3(1, 0.8, 0.5));
+  }
+  if (ears === 'round') {
+    for (const side of [-1, 1]) at(parts, sphere(0.07, fur, 7, 5), side * 0.15, headY + 0.16, 0);
+  } else if (ears === 'tall') {
+    for (const side of [-1, 1]) {
+      at(parts, sphere(0.055, fur, 7, 5), side * 0.09, headY + 0.26, 0.01, undefined, new THREE.Vector3(0.8, 2.1, 0.8));
+    }
+  } else if (ears === 'droop') {
+    for (const side of [-1, 1]) {
+      at(parts, sphere(0.06, fur, 7, 5), side * 0.2, headY + 0.02, 0.01, undefined, new THREE.Vector3(0.75, 1.7, 0.75));
+    }
+  }
+  if (hat === 'cap') {
+    at(parts, sphere(0.16, hatColor, 10, 6), 0, headY + 0.14, 0, undefined, new THREE.Vector3(1.1, 0.62, 1.1));
+    at(parts, box(0.18, 0.03, 0.14, hatColor), 0, headY + 0.13, -0.22);
+  } else if (hat === 'bow') {
+    at(parts, sphere(0.05, hatColor, 6, 5), 0.1, headY + 0.18, 0);
+    at(parts, sphere(0.075, hatColor, 6, 5), 0.16, headY + 0.21, 0, undefined, new THREE.Vector3(1.4, 0.8, 0.6));
+    at(parts, sphere(0.075, hatColor, 6, 5), 0.04, headY + 0.24, 0, undefined, new THREE.Vector3(1.4, 0.8, 0.6));
+  }
+  return { id, geometry: merge(parts) };
+}
+
+/**
+ * The passenger pool, in seat-fill rotation order — interleaved like the
+ * vehicle catalogue so one coach of six shows six different riders.
+ */
+export function buildRiderVariants(): RiderVariant[] {
+  return [
+    rider('rider-mint-cap', RIDER_FUR.cream, PAINT.mint, 'round', 'cap', PAINT.coral),
+    rider('rider-pink-bow', RIDER_FUR.honey, PAINT.liner, 'tall', 'bow', PAINT.cherry),
+    rider('rider-banana', RIDER_FUR.cocoa, PAINT.banana, 'droop', 'none', 0),
+    rider('rider-pea-cap', RIDER_FUR.cream, PAINT.peaLight, 'tall', 'cap', PAINT.horn),
+    rider('rider-sky', RIDER_FUR.honey, PAINT.glass, 'round', 'none', 0),
+    rider('rider-coral-bow', RIDER_FUR.cocoa, PAINT.coral, 'droop', 'bow', PAINT.mane),
+  ];
 }
 
 /**

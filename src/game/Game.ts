@@ -784,6 +784,8 @@ export class Game {
       'active-play',
       'complete',
       'traffic-demo',
+      'metro-demo',
+      'sky-demo',
       ...Object.keys(VANTAGES),
       ...Object.keys(ZONING_STATES),
       ...Object.keys(VENUE_STATES),
@@ -799,6 +801,38 @@ export class Game {
   private applyTrafficDemo(): void {
     const junction = this.world.stageTrafficDemo(CITY.centerX, CITY.centerZ);
     this.moveTo(junction.x + FOOTWAY_CENTRE, junction.z + ROW_HALF + 9);
+  }
+
+  /**
+   * Park the train mid-dwell at Berrybell station and stand the pair on the
+   * lawn past the stair foot, aimed at the platform. Staging runs BEFORE the
+   * teleport (same reasoning as the traffic demo). Throws before `world.ready`.
+   */
+  private applyMetroDemo(): void {
+    const staged = this.world.stageRailDemo();
+    this.applyAimedVantage({
+      x: staged.x,
+      z: staged.z,
+      look: staged.look,
+      // Close and low: the viaduct deck rides ~3.5 m over the lawn, so a short
+      // camera arm keeps train, platform and canopy inside the 52-degree fov.
+      camera: { distance: 16, height: 5.5 },
+    });
+  }
+
+  /**
+   * Snap all three aircraft over the park and aim the frame up at the nearest
+   * (the helicopter). A long low camera arm raises the apparent horizon enough
+   * that the stacked altitude bands all land inside the frustum.
+   */
+  private applySkyDemo(): void {
+    const staged = this.world.stageSkyDemo();
+    this.applyAimedVantage({
+      x: staged.x,
+      z: staged.z,
+      look: staged.look,
+      camera: { distance: 26, height: 3.5 },
+    });
   }
 
   /**
@@ -834,6 +868,8 @@ export class Game {
         if (name === 'active-play') this.resetRun();
         else if (name === 'complete') this.completeRun();
         else if (name === 'traffic-demo') this.applyTrafficDemo();
+        else if (name === 'metro-demo') this.applyMetroDemo();
+        else if (name === 'sky-demo') this.applySkyDemo();
         else if (name in VENUE_STATES) this.applyVenueState(name, VENUE_STATES[name]);
         else if (name in VANTAGES) {
           const vantage = VANTAGES[name];

@@ -12,6 +12,8 @@ import { createNpcSystem, type NpcSystem } from '../systems/NpcDirector';
 import type { Npc } from '../entities/Npc';
 import { ParticleFx } from '../systems/ParticleFx';
 import { createTrafficSystem, type TrafficSystem } from '../systems/TrafficSystem';
+import { createRailSystem, type RailSystem } from '../systems/RailSystem';
+import { createSkyTrafficSystem, type SkyTrafficSystem } from '../systems/SkyTrafficSystem';
 import { AssetLibrary } from './AssetLibrary';
 import { HittableProps, type HittableKind, type PunchResult } from './HittableProps';
 import { COMMERCIAL_MODELS, SUBURBAN_MODELS, buildCity, type CityDiagnostics } from './CityDistrict';
@@ -122,6 +124,8 @@ export type WorldSubsystemStats = {
   hittables: ReturnType<HittableProps['diagnostics']> | null;
   particles: ReturnType<ParticleFx['diagnostics']>;
   vehicles: ReturnType<TrafficSystem['diagnostics']> | null;
+  rail: ReturnType<RailSystem['diagnostics']> | null;
+  skyTraffic: ReturnType<SkyTrafficSystem['diagnostics']> | null;
 };
 
 /**
@@ -184,6 +188,10 @@ export class World {
    * PRs #4 and #5 auto-merged.
    */
   private fleet: TrafficSystem | null = null;
+  /** The elevated park railway (§7.3): viaduct, three stations, one train. */
+  private rail: RailSystem | null = null;
+  /** Ambient aircraft on closed-form circles above the town. */
+  private skyTraffic: SkyTrafficSystem | null = null;
 
   private readonly library: AssetLibrary;
   private readonly surfaceScratch: RoadSurfaceSample = { delta: 0, kind: null };
@@ -345,6 +353,8 @@ export class World {
       hittables: this.hittables ? this.hittables.diagnostics() : null,
       particles: this.particles.diagnostics(),
       vehicles: this.fleet ? this.fleet.diagnostics() : null,
+      rail: this.rail ? this.rail.diagnostics() : null,
+      skyTraffic: this.skyTraffic ? this.skyTraffic.diagnostics() : null,
     };
   }
 
@@ -424,6 +434,8 @@ export class World {
     this.npcs?.update(ctx);
     this.critters?.update(ctx);
     this.fleet?.update(ctx);
+    this.rail?.update(ctx);
+    this.skyTraffic?.update(ctx);
 
     // The world streams ~5k props in over several seconds, so one scan at startup
     // adopts almost nothing. `register` is idempotent and skips meshes it already
@@ -452,6 +464,8 @@ export class World {
     this.hittables?.dispose();
     this.particles.dispose();
     this.fleet?.dispose();
+    this.rail?.dispose();
+    this.skyTraffic?.dispose();
     this.interiors?.dispose();
     this.outlines.dispose();
     this.terrain.dispose();
@@ -569,6 +583,25 @@ export class World {
     markNoOutline(this.npcs.group);
     markNoOutline(this.critters.group);
     markNoOutline(this.fleet.group);
+
+    // The park railway and the sky flight. Both run here (before the physics
+    // bake) because the viaduct's piers and stair feet are solid colliders.
+    // They mark their own batches no-outline internally — the rail's STATIC
+    // viaduct mesh deliberately stays adoptable by the world ink pass.
+    this.rail = createRailSystem({
+      scene: this.group,
+      ground,
+      seed: WORLD_SEED,
+      mobile: this.mobile,
+    });
+    for (const collider of this.rail.colliders) this.pendingColliders.push(collider);
+    this.stats.colliders += this.rail.colliders.length;
+    this.skyTraffic = createSkyTrafficSystem({
+      scene: this.group,
+      ground,
+      seed: WORLD_SEED,
+      mobile: this.mobile,
+    });
   }
 
   /**
@@ -581,6 +614,29 @@ export class World {
       throw new Error("Test state 'traffic-demo' needs the fleet; await world.ready before setState");
     }
     return this.fleet.stageDemo(x, z);
+  }
+
+  /**
+   * Parks the train mid-dwell at Berrybell and returns the framing vantage.
+   * Backs the `metro-demo` test state; throws before `ready` (CLAUDE.md — no
+   * silent no-op hooks).
+   */
+  stageRailDemo(): { x: number; z: number; look: { x: number; z: number } } {
+    if (!this.rail) {
+      throw new Error("Test state 'metro-demo' needs the railway; await world.ready before setState");
+    }
+    return this.rail.stageDemo();
+  }
+
+  /**
+   * Snaps all three aircraft over the park and returns the framing vantage.
+   * Backs the `sky-demo` test state; throws before `ready`.
+   */
+  stageSkyDemo(): { x: number; z: number; look: { x: number; z: number } } {
+    if (!this.skyTraffic) {
+      throw new Error("Test state 'sky-demo' needs the sky traffic; await world.ready before setState");
+    }
+    return this.skyTraffic.stageDemo();
   }
 
   private adopt(group: THREE.Object3D, colliders: readonly Collider[]): void {
