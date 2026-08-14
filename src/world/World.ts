@@ -24,8 +24,10 @@ import { WorldOutlines, markNoOutline } from './outline';
 import { buildRoadMesh, type RoadMeshOutput } from './RoadMesh';
 import {
   buildRoadNetwork,
+  roadCurvatureReport,
   roadFieldStats,
   signalStateAt,
+  type RoadCurvatureReport,
   type RoadNetwork,
   type SignalState,
 } from './RoadNetwork';
@@ -75,6 +77,13 @@ export type WorldSubsystemStats = {
       bucketMax: number;
       distanceQueries: number;
     };
+    /**
+     * §B/§F.3 curvature gates. `maxTurnDeg` must stay under 31.79 or a bow's
+     * waypoint stops mitring and grows an intersection deck; `maxTrim` reads
+     * out how far a crossing was pushed off square, against 8.40 for a right
+     * angle. `curvedEdges` going to 0 means the lattice quietly went straight.
+     */
+    curvature: RoadCurvatureReport;
     /**
      * Live §2.6 state of the town-centre junction (Boba x Custard), from the
      * same clock the lenses, the NPC gating and TrafficControl read. Lets a
@@ -295,6 +304,7 @@ export class World {
             stopSigns: this.roadSigns.stopSigns,
             props: this.roadSigns.props,
             field: roadFieldStats(),
+            curvature: roadCurvatureReport(),
             centreSignal: centre
               ? {
                   node: centre.id,

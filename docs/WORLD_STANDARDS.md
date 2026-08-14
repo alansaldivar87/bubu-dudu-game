@@ -696,7 +696,8 @@ Every new system MUST publish:
 
 | Namespace | Fields |
 |---|---|
-| `world.roads` | `nodes`, `edges`, `triangles`, `drawCalls`, `crosswalks`, `signals` |
+| `world.roads` | `nodes`, `edges`, `triangles`, `drawCalls`, `crosswalks`, `signals`, `props`, `field: {segments, profiles, bucketMax, distanceQueries}`, `curvature` (below) |
+| `world.roads.curvature` | `curvedEdges`, `maxTurnDeg`, `maxTurnRoute`, `maxStreetTurnDeg`, `maxTrim` — **measured off the built graph, never derived**, because the curve arithmetic only holds where one of the two lines at a crossing bows. Gate on `maxStreetTurnDeg < 31.79` (past that a waypoint stops mitring and grows an intersection deck); `maxTurnDeg` alone would gate on an authored highway corner, which is what `maxTurnRoute` is there to expose. `curvedEdges === 0` means the lattice quietly went straight |
 | `world.venues` | `placed`, `enterable`, `shellTriangles` |
 | `world.interiors` | `resident`, `triangles`, `drawCalls`, `builtTotal`, `evicted` |
 | `world.npcs` | `simulated`, `rendered`, `drawCalls`, `triangles`, `tierCounts: [T0,T1,T2,T3]` |

@@ -388,6 +388,40 @@ threshold ≥ 24.00 has to be found and fixed first.
 Net effect: with the broadphase, the whole of this spec makes world build **~49 % faster than
 today** despite 4× the segments.
 
+**Landed: the real cost was not the one this section budgeted for.** The broadphase held (the
+build got faster, exactly as predicted, and `field.bucketMax` reads 5 against the 21 measured
+here). What bit instead was a structural consequence of §B.1 that no per-line arithmetic
+catches:
+
+> `RoadEdge.points` is four floats. A curved line is therefore a **chain of straight 12.00 m
+> edges**, and *every* per-edge and per-span consumer in the codebase silently changed its input
+> distribution the moment four lines bowed.
+
+Two consumers broke, and both broke by counting rather than by looking wrong:
+
+1. **Line ends are named by the cross line's nominal value** (`cityStreetRuns`), but a bowed
+   cross line is not at its nominal value. `z = −208` passes `x = −102` at `z = −212`, so the
+   boulevard stopped 4.00 short of the junction it was supposed to meet, grew a dead-end stub in
+   open ground (which §2.5 forbids outright), and quietly cost the district two signalised
+   T-junctions — six of its signal heads. Fixed by `cityStreetEnd()`, which corrects a run's
+   endpoint by the cross line's offset there. **One correction step is exact enough to be
+   exact**: both bows are stationary at a lattice crossing (§B.2), so moving the sample by the
+   cross line's offset changes this line's own offset by under 0.07 — two orders of magnitude
+   below the 0.15 kerb it would be measured against.
+2. **Street furniture charged its 2.00 m end margin at every span end.** The margin exists to
+   keep corner returns and crosswalk landings clear, and before this phase every span end *was*
+   an intersection deck. On a bowed line most span ends are tessellation vertices in the middle
+   of open kerb — nothing to keep clear. Charging both ends took a 12.00 m piece down to 8.00 m
+   usable (one slot instead of two), and the short pieces either side of every junction went
+   negative and emitted nothing at all: **a quarter of the district's street furniture vanished**
+   (332 → 251 props). Fixed by paying the margin at deck ends only, using the `startDeck` /
+   `endDeck` flags `RoadSpan` already carries. Props land at 340.
+
+The generalisable warning, for whoever curves the next thing: **audit every consumer that
+divides by span length, indexes by edge, or names a position by a nominal lattice value.**
+Neither of these produced a visibly bent road — they produced a correct-looking district with
+6 missing signal heads and 81 missing props, and only a diffed diagnostics row found them.
+
 ---
 
 ## C. Hills
@@ -778,7 +812,43 @@ reads `lane: 5`; that count is the gate, and it is the same number as `zoning.al
 
 There is no four-way alley crossing on the boulevard any more: no two alleys share a mouth, so
 every mouth is a T-junction. The signal set is unchanged at **42** — the pre-alley baseline —
-which is the regression gate §D.3 exists to hold.
+which is the regression gate §D.3 exists to hold. (Phase 4 moves that baseline to 41; the one
+head is spent on the park, and §F.3 attributes it.)
+
+**Phase 4 correction: the bisect rule above is wrong, and the straight lattice was hiding it.**
+Picking the larger interior is a *shape* preference. Bisecting `x` puts every shop on the
+block's two `x` lines, so §D.5 rule 3 — which spends no new corridor width and simply takes the
+kerbside parking band the profile already has — requires that **both** fronting lines carry one.
+The `arterial` profile has no parking band at all. On the straight lattice the shape answer never
+once picked an axis whose fronting lines were boulevards, so the two rules never disagreed and
+the omission cost nothing.
+
+Bowing `x = −150` shaved 4.00 m off `interiorX` for the blocks at `(−176, −86.25)` and
+`(−28, −86.25)`, taking them from 30.0 to 26.0 against an `interiorZ` of 26.5. The shape answer
+flipped to `z`, which put four shopfronts on the boulevard `z = −112`, which has no kerb to park
+at — `kerbBay` came back null and all four plots downgraded to residential. `commercialPlots`
+20 → 16, `downgraded` 0 → 4. A 4-metre geometry change, two blocks away, deleted a fifth of the
+commercial district.
+
+The rule is now two tests in this order:
+
+```
+serviceable(axis) := both lines the axis fronts have a kerbside parking band
+axis = serviceable(byShape) ? byShape                       // 1. legality
+     : serviceable(other)   ? other                         // 2. …then shape
+     : byShape                                              // neither: §D.5 failure path
+```
+
+Serviceability is a **legality test, not a preference to weigh**: an axis whose fronting lines
+cannot park is not a worse plot, it is an illegal one. With neither axis serviceable the block
+keeps the shape answer and its plots downgrade downstream through §D.5 as normal — never a
+silent rejection, which would punch a hole in the street wall. Restores `commercialPlots 20 ·
+downgraded 0` exactly.
+
+**The alley mouths also had to be snapped onto the bowed streets.** A mouth authored at a
+bounding street's nominal value can miss where that street actually runs by up to 4.00 m, and
+`buildGraph` would then either weld a junction into open pavement or fail to weld one at all.
+Both endpoints now go through `cityStreetOffsetAt`.
 
 Deck cost check: a `lane` leg's trim is `3.20 + CORNER_RADIUS 3.00` = 6.20; the street legs at
 a mid-block T trim at 8.40. Remaining street span per half-face = 24.00 − 8.40 − 8.40 = 7.20 m,
@@ -987,7 +1057,23 @@ exist. All names must be registered in `VANTAGES`/`VENUE_STATES` in
 - `district:alley-parking` originally stood at the **midpoint of plot centre and bay**, which is
   inside the building. It stands in the bay now.
 - `district:hill` and `district:hilltop` remain unregistered — both frame Bellflower Hill, which
-  lands with the park super-block.
+  did **not** land with the park super-block; see the phase-4 note below.
+
+**Phase 4 adds one name the table above does not list: `district:park`.** It stands 6.00 m
+inside the super-block's east edge at `z = −160`, looking west down the line `z = −160` would
+have taken had the park not swallowed it. It exists because truncation is the one part of §C.4
+that can fail *silently and legibly at the same time*: a stub of carriageway left poking into
+the grass still renders as road, still passes every count gate, and only a frame shows it. The
+capture reads street → kerb → lawn with nothing beyond the boundary, at
+`ok · nonblank · entropy 5.09 · edge 0.324 · contrast 159.1`, 286 898 triangles.
+
+Six metres in, not on the edge: `x = −150` is a bowed line (§B) and moves up to 4.00, so a
+vantage authored on the nominal boundary can land in the gutter of a street that went
+somewhere else.
+
+`district:hill` and `district:hilltop` stay unregistered for the same reason as before —
+Bellflower Hill is deferred to the follow-up PR, and a state that frames flat ground while
+claiming to frame a hill is the no-op hook CLAUDE.md bans.
 
 **Capture note (harness bug fixed here).** State names are namespaced with `:`, and on NTFS a
 colon in a path opens an **alternate data stream**: `desktop-district:alley.png` wrote the PNG
@@ -1025,8 +1111,42 @@ produce the table in §C.6 (8.00 m central difference, 1 m spacing on centre lin
 | `world.terrain` (new) | `districtRelief`, `maxStreetGrade`, `maxSidewalkGrade`, `gradeSamplesOverCap` |
 
 Gate values for CI: `world.zoning.violations === 0`, `world.terrain.gradeSamplesOverCap === 0`,
-`world.roads.maxTurnDeg < 31.79`, `world.roads.signals` unchanged from today,
+`world.roads.curvature.maxStreetTurnDeg < 31.79`, `world.roads.signals === 41`,
 `scaleClamped === 0`.
+
+**Two of those gates moved when phase 4 landed, and both moves are attributed rather than
+absorbed.**
+
+*The curvature row is nested and split.* It ships as `world.roads.curvature`, a
+`RoadCurvatureReport` — `{curvedEdges, maxTurnDeg, maxTurnRoute, maxStreetTurnDeg, maxTrim}` —
+rather than the three loose fields the table names, and it is **measured off the built graph,
+never predicted**. §B.4's derivation (a bow's waypoints turn at most 5.59°, a crossing stays
+square because the cosine is stationary where lattice lines meet) assumed only *one* of the two
+lines at a crossing bows. Where both do, the crossing moves off square, and walking the graph is
+the only honest way to learn by how much.
+
+Landed: `curvedEdges 80 · maxTurnDeg 28.96 · maxTurnRoute "hwy:0" · maxStreetTurnDeg 5.589 ·
+maxTrim 11.92`. The gate is on **`maxStreetTurnDeg`**, not `maxTurnDeg`, and that split is the
+point of carrying `maxTurnRoute`: the 28.96° worst turn in the district is an authored highway
+corner that predates this work and has nothing to do with §B. The number §B actually controls is
+**5.589°**, against the 5.59 the spec predicted — the derivation holds to three decimal places.
+Gating on the undifferentiated maximum would have meant gating on `hwy:0`, which is not a curve
+this spec authored and cannot regress from anything done here. `maxTrim 11.92` is likewise a
+pre-existing highway × highway skew at `(88, 44)`; the worst *curve-attributable* trim is
+**10.923**, on the street legs at `(−150,−112)`, `(−102,−212)`, `(−102,−12)` and `(−54,−112)`,
+against 10.50 for the same crossing square — a 0.42 m widening, not a new intersection.
+`curvedEdges` falling to 0 is the gate that catches the lattice quietly going straight again.
+
+*`signals` is 41, not the 42 it was before.* This is not drift and it is not a regression: park
+truncation retires the north leg of the boulevard junction at `(−198, −112)`, turning a 4-way
+into a T, and a T needs three signal heads where a cross needs four. (`world.roads.signals`
+counts **heads**, not signalised nodes — the district's 10–12 signalised junctions carry 41 of
+them.) The attribution was measured, not reasoned: a temporary build with curvature on and the
+park off returns **42**, isolating the missing head to the park rather than to the bows.
+
+That isolation experiment is also what caught the two real regressions this phase introduced —
+see §B.5's landed notes on `cityStreetEnd` and the deck-only furniture margin. Without it, a
+curvature change and a park change would have shared one unexplained −7.
 
 **`world.zoning` is published unconditionally, beside `city` rather than inside it**, because
 zoning is a pure function of the lattice and answers whether or not the kit models have
@@ -1039,9 +1159,18 @@ alleyBays 20 · alleys 5 · highwayVetoed 2 · civicPromoted 1 · highwayBlocked
 `world.city`: `scaleClamped 0 · plotsUnfit 0 · plotsSkipped 14 · catalogMismatch 0 · plots 60 ·
 venuesPlaced 20 · venuesUnplaced [] · kitBuildings 54 · minFrontage 12.455 · tallest 41.02`.
 
+**Phase 4 holds `world.zoning` byte-identical** — every field above is unchanged after the
+lattice bowed and four blocks became parkland. That is a stronger statement than it looks:
+`downgraded 0` survived only because of the §D.3 serviceability rule, and it took a real
+regression (20 → 16 commercial plots) to find. `world.city` moves as expected —
+`plotsSkipped 13 · kitBuildings 59 · minFrontage 10.575` (was 12.455) — because a bowed street
+edge trims frontage off the blocks it fronts.
+
 **`world.roads.props` has no honest baseline for this change.** The road prop count grows as
-spans stream in, so a mid-build reading is meaningless; at full build it reads **332**. No
-warmed pre-alley reading was taken, so this PR makes no props-regression claim either way.
+spans stream in, so a mid-build reading is meaningless; at full build it read **332** before
+phase 4 and **340** after. No warmed pre-alley reading was taken, so this PR makes no
+props-regression claim either way — but see §B.5: the intermediate 251 was a real bug, not
+streaming, and it is what the deck-only furniture margin fixes.
 
 ---
 

@@ -3,6 +3,8 @@ import {
   CITY_STREETS,
   authoredHighwayDistanceAt,
   cityLineClass,
+  cityParkRect,
+  cityStreetOffsetAt,
   roadProfile,
 } from './RoadNetwork';
 import { SEED_OFFSET } from './seeds';
@@ -236,16 +238,15 @@ export interface ZoningTotals {
 // ---------------------------------------------------------------------------
 
 /**
- * Bellflower Park's super-block: the north-west 2x2 of the lattice (§C.4). At
- * the current lattice that is x in [-246, -150], z in [-208, -112], exactly the
- * rectangle §D.2 tabulates. Derived from the lattice rather than written out, so
- * it follows the grid if the district rectangle moves.
+ * Bellflower Park's super-block (§C.4) — x in [-246, -150], z in [-208, -112].
+ *
+ * `RoadNetwork` owns it, because it is the road graph that has to truncate the
+ * park's two interior lines out of the super-block; zoning is the second
+ * consumer, not the author. Two derivations of the same rectangle would
+ * eventually disagree, and the disagreement would read as a street running
+ * through a lawn.
  */
-function parkRect(): { x0: number; x1: number; z0: number; z1: number } | null {
-  const { x, z } = CITY_STREETS;
-  if (x.length < 3 || z.length < 3) return null;
-  return { x0: x[0], x1: x[2], z0: z[0], z1: z[2] };
-}
+const parkRect = cityParkRect;
 
 /**
  * §D.1, verbatim: a pure function of the block centre. No randomness, no state,
@@ -264,6 +265,76 @@ export function zoneOfBlock(cx: number, cz: number): Zone {
 /** Half the right-of-way of the lattice line at `value` (§A.3). */
 function setbackFor(axis: 'x' | 'z', value: number): number {
   return roadProfile(cityLineClass(axis, value)).rightOfWay / 2;
+}
+
+/** Sample spacing for the curve hull. 24 samples across a 48 m face. */
+const HULL_STEP = 2.0;
+
+/**
+ * How far a bowed line reaches INTO the block it bounds, over one face (§B.4).
+ *
+ * Plot enumeration cannot read a line's value as a coordinate any more: a curved
+ * line is at `value + offset(s)`, and the offset varies along the face. It takes
+ * the **conservative hull** instead — the worst excursion into the block over 24
+ * deterministic samples, never an average — because a plot placed against the
+ * mean of a bow is a plot whose corner stands in the road at one end of it.
+ *
+ * `side` is +1 for the block's low-coordinate boundary (a positive offset eats
+ * into the block) and -1 for its high one. Returns a non-negative number of
+ * metres to add to the setback; 0 for every straight line, which is ten of the
+ * twelve.
+ */
+function curveHull(
+  axis: 'x' | 'z',
+  value: number,
+  from: number,
+  to: number,
+  side: 1 | -1,
+): number {
+  let worst = 0;
+  const steps = Math.max(1, Math.ceil((to - from) / HULL_STEP));
+  for (let i = 0; i <= steps; i += 1) {
+    const offset = cityStreetOffsetAt(axis, value, from + ((to - from) * i) / steps) * side;
+    if (offset > worst) worst = offset;
+  }
+  return worst;
+}
+
+/**
+ * Which interior does the service alley halve (§D.3)?
+ *
+ * Two tests, in this order:
+ *
+ * 1. **Serviceable.** Bisecting `x` fronts every shop on the block's two x
+ *    lines, so those lines must both carry a kerbside parking band — §D.5
+ *    rule 3 spends no new corridor width, it takes the band the profile
+ *    already has. An axis whose fronting lines lack one is not a shape
+ *    preference to weigh, it is an illegal plot to refuse.
+ * 2. **Shape.** Between two serviceable axes, halve the larger interior: the
+ *    strips come out shallow and the frontage long.
+ *
+ * With neither axis serviceable the block keeps the shape answer and its plots
+ * downgrade to residential downstream, which is the §D.5 failure path — never
+ * a silent rejection that would punch a hole in the street wall.
+ */
+function bisectAxis(block: {
+  interiorX: number;
+  interiorZ: number;
+  lineX0: number;
+  lineX1: number;
+  lineZ0: number;
+  lineZ1: number;
+}): 'x' | 'z' {
+  const servable = (axis: 'x' | 'z'): boolean => {
+    const [a, b] =
+      axis === 'x' ? [block.lineX0, block.lineX1] : [block.lineZ0, block.lineZ1];
+    return parkingBandCentre(axis, a) !== null && parkingBandCentre(axis, b) !== null;
+  };
+  const byShape: 'x' | 'z' = block.interiorX >= block.interiorZ ? 'x' : 'z';
+  const other: 'x' | 'z' = byShape === 'x' ? 'z' : 'x';
+  if (servable(byShape)) return byShape;
+  if (servable(other)) return other;
+  return byShape;
 }
 
 /** Does the highway right-of-way reach into this interior rectangle? */
@@ -318,10 +389,22 @@ function buildBlocks(): CityBlock[] {
 
   for (let bz = 0; bz < linesZ.length - 1; bz += 1) {
     for (let bx = 0; bx < linesX.length - 1; bx += 1) {
-      const x0 = linesX[bx] + setbackFor('x', linesX[bx]);
-      const x1 = linesX[bx + 1] - setbackFor('x', linesX[bx + 1]);
-      const z0 = linesZ[bz] + setbackFor('z', linesZ[bz]);
-      const z1 = linesZ[bz + 1] - setbackFor('z', linesZ[bz + 1]);
+      // The setback is measured from where the line actually RUNS, not from its
+      // nominal value: `CITY_STREETS` keeps the nominal numbers because they are
+      // each line's identity (and every mask-extent consumer still wants them),
+      // so the bow has to be added here.
+      const faceZ0 = linesZ[bz];
+      const faceZ1 = linesZ[bz + 1];
+      const faceX0 = linesX[bx];
+      const faceX1 = linesX[bx + 1];
+      const x0 =
+        faceX0 + setbackFor('x', faceX0) + curveHull('x', faceX0, faceZ0, faceZ1, 1);
+      const x1 =
+        faceX1 - setbackFor('x', faceX1) - curveHull('x', faceX1, faceZ0, faceZ1, -1);
+      const z0 =
+        faceZ0 + setbackFor('z', faceZ0) + curveHull('z', faceZ0, faceX0, faceX1, 1);
+      const z1 =
+        faceZ1 - setbackFor('z', faceZ1) - curveHull('z', faceZ1, faceX0, faceX1, -1);
       const interiorX = x1 - x0;
       const interiorZ = z1 - z0;
       if (interiorX < 6 || interiorZ < 6) continue;
@@ -384,22 +467,39 @@ function buildBlocks(): CityBlock[] {
     if (draft.zone === 'commercial') {
       // §D.3: bisect the LARGER interior, so the strips come out shallow and
       // the frontage long — a shopfront row, not a pair of deep sheds.
-      const axis: 'x' | 'z' = draft.interiorX >= draft.interiorZ ? 'x' : 'z';
+      //
+      // Shape is the preference, not the rule. Bisecting one axis puts every
+      // shopfront on the OTHER pair of streets, and §D.5 rule 3 requires each
+      // shop to take a kerbside bay out of the street it fronts — so an axis
+      // whose fronting lines have no parking band cannot produce a legal
+      // commercial plot at all. The boulevard is exactly that: four travel
+      // lanes and a planted median, no kerbside band anywhere in the profile.
+      // The straight lattice hid this (the two blocks that could hit it were
+      // wider than they were deep, so shape already picked the other axis);
+      // curving x = -150 shaved 4.00 off their interiorX, flipped the shape
+      // test, and put four shopfronts on the boulevard with nowhere to park.
+      // Shape decides between two legal axes; it does not get to pick an
+      // illegal one.
+      const axis = bisectAxis(draft);
       stripDepth = ((axis === 'x' ? draft.interiorX : draft.interiorZ) - alleyRow) / 2;
+      // The mouth has to land on where the bounding street RUNS, not on its
+      // nominal value — otherwise a bowed street leaves the alley ending up to
+      // 4 m short of (or 4 m past) the carriageway, and `buildGraph` would
+      // either weld a junction into open pavement or fail to weld one at all.
       alley =
         axis === 'x'
           ? {
               ax: draft.centreX,
-              az: draft.lineZ0,
+              az: draft.lineZ0 + cityStreetOffsetAt('z', draft.lineZ0, draft.centreX),
               bx: draft.centreX,
-              bz: draft.lineZ1,
+              bz: draft.lineZ1 + cityStreetOffsetAt('z', draft.lineZ1, draft.centreX),
               axis,
               route: `alley:x:${draft.centreX}:${draft.bz}`,
             }
           : {
-              ax: draft.lineX0,
+              ax: draft.lineX0 + cityStreetOffsetAt('x', draft.lineX0, draft.centreZ),
               az: draft.centreZ,
-              bx: draft.lineX1,
+              bx: draft.lineX1 + cityStreetOffsetAt('x', draft.lineX1, draft.centreZ),
               bz: draft.centreZ,
               axis,
               route: `alley:z:${draft.centreZ}:${draft.bx}`,
