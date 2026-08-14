@@ -1,27 +1,24 @@
 /**
- * Townsfolk appearance generator — the IP firewall in code.
+ * Townsfolk appearance generator.
  *
- * WORLD_STANDARDS §7.3 (NPC seam) + ART_BIBLE §10.1/§10.2.
+ * WORLD_STANDARDS §7.3 (NPC seam) + ART_BIBLE §10.1/§10.2, as amended below.
  *
- * Every non-hero character in the town is generated here, deterministically, from
- * a seed. The point of the file is not variety for its own sake: it is that the
- * supporting cast can be proven original. `Bubu` (cream panda `#fff8f0`) and
- * `Dudu` (biscuit-tan bear `#c89878`) are licensed designs owned by Huang Xiao B;
- * see CLAUDE.md. The two of them are the ONLY characters in this project that may
- * look like that, so:
+ * OWNER OVERRIDE (Alan, 2026-08-13): this module used to be an "IP firewall" that
+ * kept the supporting cast deliberately UNLIKE the heroes — no bear/panda species,
+ * hero cream/tan ΔE-reserved, brown furs excluded. Alan has revoked that rule:
+ * the town should look like the heroes' world — bears and pandas in the same
+ * plushie style, hero-family furs allowed everywhere. Do not reintroduce the
+ * species ban or the reserved-colour guard. The one IP constraint that remains
+ * HARD is in CLAUDE.md: this repo is never published anywhere public.
  *
- *   1. `Species` does not contain `panda` or `bear`. It cannot be spelled.
- *   2. `PaletteBook.reserved` holds the hero fur/accent pairs, and `makeAppearance`
- *      re-rolls any fur or ear colour that lands within `reservedDeltaE` (CIE76,
- *      default 10 per ART_BIBLE §10.2 rule 5) of one of them.
- *   3. `AccessoryKind` does not contain `bowtie` (ART_BIBLE §10.2 rule 3 — the bow
- *      tie is Bubu's exclusive identifier).
- *   4. `sizeScale` is clamped to 0.85..0.95 of hero height (rule 6), so the player
- *      and companion are always the tallest figures in a crowd.
+ * What still holds, because it is craft rather than IP:
+ *   - Everything is deterministic from a seed (no Math.random).
+ *   - `sizeScale` stays at 0.85..0.95 of hero height so the player and companion
+ *     read as the leads in a crowd (gameplay readability, not IP).
+ *   - The palette machinery (`PaletteBook.reserved`, `isReservedColor`) is kept
+ *     with an EMPTY reserved list so callers (CritterSystem) compile unchanged.
  *
- * `auditPalette()` at the bottom turns 1-4 into an assertion a test can run over
- * thousands of seeds; it is exported precisely so the guard is testable rather
- * than aspirational.
+ * `auditPalette()` at the bottom remains as a determinism/diversity audit.
  */
 
 import { createSeededRandom } from '../utils/random';
@@ -41,10 +38,12 @@ export type Rng = () => number;
 // ---------------------------------------------------------------------------
 
 /**
- * ART_BIBLE §10.2 rule 2, exactly. There is deliberately no `panda` and no `bear`
- * member: a reserved silhouette must be unspellable, not merely discouraged.
+ * ART_BIBLE §10.2 rule 2 as amended by the 2026-08-13 owner override: `bear` and
+ * `panda` are first-class townsfolk species, styled after the heroes.
  */
 export type Species =
+  | 'bear'
+  | 'panda'
   | 'rabbit'
   | 'cat'
   | 'duck'
@@ -239,18 +238,18 @@ export const HERO_CREAM = '#fff8f0';
 export const HERO_TAN = '#c89878';
 
 /**
- * Fur candidates: ART_BIBLE §6.2/§6.5 entries whose "Never" column permits fur.
- *
- * Deliberately excluded, with reasons, because each exclusion is a decision:
- *   - Cloud Cream `#FFF8F0` / Biscuit Tan `#C89878` — the hero furs.
- *   - Toffee Shade `#A87A5C`, Cocoa Soil `#8A6B4F` — legal on ΔE but they read as
- *     "brown bear" at 30 gu, which is the exact confusion the firewall exists to
- *     prevent. The brief's wording is "never tan-bear", not "never that hex".
+ * Fur candidates: ART_BIBLE §6.2/§6.5 entries whose "Never" column permits fur,
+ * PLUS the hero-family furs the 2026-08-13 owner override let back in (cream,
+ * biscuit tan, toffee, cocoa). Still excluded, for craft reasons only:
  *   - Sage Stone `#B9C4A8` — §6.5 lists "character fur" in its Never column.
  *   - Warm Slate `#7B7382` — §6.5 asphalt only.
  *   - Espresso `#332621` — §6.2 forbids fills larger than 0.5 gu².
  */
 const TOWN_FUR: readonly string[] = [
+  '#fff8f0', // Cloud Cream (hero family)
+  '#c89878', // Biscuit Tan (hero family)
+  '#a87a5c', // Toffee Shade
+  '#8a6b4f', // Cocoa Soil
   '#a6e3cb', // Mint
   '#ffd866', // Butter Yellow
   '#c6b6f0', // Lilac
@@ -262,6 +261,12 @@ const TOWN_FUR: readonly string[] = [
   '#c9d96a', // Meadow Gold
   '#8cd264', // Cute Grass
 ];
+
+/** Bears wear the Dudu family: biscuit, toffee, cocoa, honey, warm cream. */
+const BEAR_FUR: readonly string[] = ['#c89878', '#a87a5c', '#8a6b4f', '#e0b893', '#f2b77e'];
+
+/** Pandas wear the Bubu family: cream whites, espresso accents come from `accentMode`. */
+const PANDA_FUR: readonly string[] = ['#fff8f0', '#f5ede2', '#ede0c6'];
 
 const TOWN_BLUSH: readonly string[] = ['#f7b2c1', '#f2b77e', '#ee6b8e'];
 
@@ -277,27 +282,32 @@ const TOWN_ACCESSORY: readonly string[] = [
 
 /**
  * Accent = the value step used for muzzle patches and inner ears. Derived from
- * the fur rather than listed, so it always stays in the same hue family; the
- * reserved guard is applied to the result exactly as it is to the fur.
+ * the fur rather than listed, so it always stays in the same hue family.
  */
 function accentFor(fur: string): string {
   return mixHex(fur, '#ffd866', 0.3);
 }
 
-/** The default town palette, with the two hero palettes reserved. */
+/** Species-aware accent: hero-style reads for bears (cream) and pandas (espresso). */
+function accentForMode(fur: string, mode: 'warm' | 'cream' | 'espresso' | undefined): string {
+  if (mode === 'cream') return mixHex(fur, HERO_CREAM, 0.5);
+  if (mode === 'espresso') return mixHex(fur, ESPRESSO_LINE, 0.72);
+  return accentFor(fur);
+}
+
+/**
+ * The default town palette. `reserved` is EMPTY since the 2026-08-13 owner
+ * override — hero cream/tan are ordinary town colours now. The mechanism stays
+ * so `CritterSystem` and any future palette policy compile untouched.
+ */
 export function createPaletteBook(): PaletteBook {
   return {
     fur: TOWN_FUR,
     accent: TOWN_FUR.map(accentFor),
     blush: TOWN_BLUSH,
     accessory: TOWN_ACCESSORY,
-    reserved: [
-      // BUBU_SPEC: cream fur, espresso ears, warm-blush cheeks.
-      { label: 'bubu', colors: [HERO_CREAM] },
-      // DUDU_SPEC: biscuit-tan fur, cream inner ear, cream muzzle.
-      { label: 'dudu', colors: [HERO_TAN, '#e0b893', '#dfb28a'] },
-    ],
-    reservedDeltaE: 10,
+    reserved: [],
+    reservedDeltaE: 0,
   };
 }
 
@@ -336,9 +346,36 @@ interface SpeciesShape {
   readonly eye: EyeStyle;
   /** Nudge on top of the 0.85..0.95 band; a mole is a small townsperson. */
   readonly sizeBias: number;
+  /** Species-specific fur pool; falls back to `PaletteBook.fur` when absent. */
+  readonly furPool?: readonly string[];
+  /**
+   * How the accent (inner ear / muzzle patch) is derived from the fur:
+   * 'warm' (default) mixes toward butter, 'cream' toward hero cream (the Dudu
+   * read — cream inner ear on tan), 'espresso' toward the espresso line (the
+   * Bubu read — dark ears on cream).
+   */
+  readonly accentMode?: 'warm' | 'cream' | 'espresso';
 }
 
 const SPECIES_SHAPE: Record<Species, SpeciesShape> = {
+  bear: {
+    ear: 'round',
+    muzzle: 'round',
+    tail: 'stub',
+    eye: 'dot',
+    sizeBias: 0.03,
+    furPool: BEAR_FUR,
+    accentMode: 'cream',
+  },
+  panda: {
+    ear: 'round',
+    muzzle: 'round',
+    tail: 'stub',
+    eye: 'dot',
+    sizeBias: 0.02,
+    furPool: PANDA_FUR,
+    accentMode: 'espresso',
+  },
   rabbit: { ear: 'tall', muzzle: 'round', tail: 'ball', eye: 'dot', sizeBias: 0.0 },
   cat: { ear: 'tuft', muzzle: 'round', tail: 'bushy', eye: 'oval', sizeBias: -0.01 },
   duck: { ear: 'none', muzzle: 'bill', tail: 'stub', eye: 'dot', sizeBias: -0.02 },
@@ -384,19 +421,21 @@ interface RoleProfile {
   readonly species: readonly Species[];
 }
 
+// Every role can now cast a bear or a panda (2026-08-13 owner override) — about
+// a third of any crowd reads as the heroes' kin, the rest keeps the variety.
 const ROLE_PROFILE: Record<NpcRole, RoleProfile> = {
-  baker: { accessory: 'apron', socket: 'front', accessoryColor: 5, species: ['otter', 'sheep', 'mole'] },
-  nurse: { accessory: 'cap', socket: 'head', accessoryColor: 1, species: ['rabbit', 'deer', 'cat'] },
-  postmaster: { accessory: 'satchel', socket: 'back', accessoryColor: 4, species: ['sparrow', 'fox', 'squirrel'] },
-  shopkeep: { accessory: 'apron', socket: 'front', accessoryColor: 2, species: ['cat', 'otter', 'hedgehog'] },
-  gardener: { accessory: 'visor', socket: 'head', accessoryColor: 6, species: ['mole', 'frog', 'hedgehog'] },
-  student: { accessory: 'satchel', socket: 'back', accessoryColor: 0, species: ['rabbit', 'squirrel', 'duck'] },
-  commuter: { accessory: 'scarf', socket: 'neck', accessoryColor: 3, species: ['deer', 'fox', 'otter'] },
-  conductor: { accessory: 'cap', socket: 'head', accessoryColor: 2, species: ['duck', 'sheep', 'mole'] },
-  busker: { accessory: 'beret', socket: 'head', accessoryColor: 3, species: ['sparrow', 'cat', 'frog'] },
-  elder: { accessory: 'scarf', socket: 'neck', accessoryColor: 5, species: ['sheep', 'hedgehog', 'mole'] },
-  child: { accessory: 'cap', socket: 'head', accessoryColor: 0, species: ['rabbit', 'duck', 'squirrel'] },
-  vendor: { accessory: 'apron', socket: 'front', accessoryColor: 1, species: ['frog', 'fox', 'deer'] },
+  baker: { accessory: 'apron', socket: 'front', accessoryColor: 5, species: ['bear', 'otter', 'sheep'] },
+  nurse: { accessory: 'cap', socket: 'head', accessoryColor: 1, species: ['panda', 'rabbit', 'deer'] },
+  postmaster: { accessory: 'satchel', socket: 'back', accessoryColor: 4, species: ['bear', 'sparrow', 'fox'] },
+  shopkeep: { accessory: 'apron', socket: 'front', accessoryColor: 2, species: ['panda', 'cat', 'otter'] },
+  gardener: { accessory: 'visor', socket: 'head', accessoryColor: 6, species: ['bear', 'mole', 'frog'] },
+  student: { accessory: 'satchel', socket: 'back', accessoryColor: 0, species: ['panda', 'rabbit', 'squirrel'] },
+  commuter: { accessory: 'scarf', socket: 'neck', accessoryColor: 3, species: ['bear', 'deer', 'fox'] },
+  conductor: { accessory: 'cap', socket: 'head', accessoryColor: 2, species: ['panda', 'duck', 'sheep'] },
+  busker: { accessory: 'beret', socket: 'head', accessoryColor: 3, species: ['bear', 'sparrow', 'cat'] },
+  elder: { accessory: 'scarf', socket: 'neck', accessoryColor: 5, species: ['bear', 'sheep', 'hedgehog'] },
+  child: { accessory: 'cap', socket: 'head', accessoryColor: 0, species: ['panda', 'rabbit', 'duck'] },
+  vendor: { accessory: 'apron', socket: 'front', accessoryColor: 1, species: ['panda', 'frog', 'fox'] },
 };
 
 /** ART_BIBLE §10.2 rule 7. Original, food/nature derived, this project only. */
@@ -423,8 +462,12 @@ const NAMES: readonly string[] = [
 // Generator
 // ---------------------------------------------------------------------------
 
-/** Guard rail: even if `Species` were widened, these can never be generated. */
-const FORBIDDEN_SPECIES = new Set<string>(['panda', 'bear', 'bubu', 'dudu']);
+/**
+ * Emptied by the 2026-08-13 owner override — bear and panda are generatable
+ * townsfolk. The set (and its audit counter) is kept so any future reservation
+ * is one line, not an archaeology dig.
+ */
+const FORBIDDEN_SPECIES = new Set<string>([]);
 
 const MAX_REROLLS = 32;
 
@@ -435,11 +478,10 @@ function pick<T>(rng: Rng, list: readonly T[]): T {
 /**
  * Deterministic townsperson from a seed.
  *
- * The reserved guard runs on BOTH the fur and the derived accent, because §7.3
- * phrases the rule as a `(species, fur hue bucket, ear colour)` tuple. If the
- * palette were ever edited into a corner where no candidate passes, the fallback
- * is Mint — asserted non-reserved at module load, so the function can never
- * return a hero-adjacent colour even in the degenerate case.
+ * The reserved-colour loop is retained but vacuous while `book.reserved` is
+ * empty (2026-08-13 owner override); species with a `furPool` draw from it,
+ * everyone else from the town book. Fallback fur is Mint in the degenerate
+ * case where every candidate is reserved.
  */
 export function makeAppearance(seed: number, role: NpcRole, book: PaletteBook): NpcAppearance {
   const rng = createSeededRandom(seed >>> 0);
@@ -451,12 +493,13 @@ export function makeAppearance(seed: number, role: NpcRole, book: PaletteBook): 
   }
   const shape = SPECIES_SHAPE[species];
 
+  const furPool = shape.furPool ?? book.fur;
   let fur = SAFE_FUR;
-  let accent = accentFor(SAFE_FUR);
+  let accent = accentForMode(SAFE_FUR, shape.accentMode);
   let rerolls = 0;
   for (let attempt = 0; attempt < MAX_REROLLS; attempt += 1) {
-    const candidate = pick(rng, book.fur);
-    const candidateAccent = accentFor(candidate);
+    const candidate = pick(rng, furPool);
+    const candidateAccent = accentForMode(candidate, shape.accentMode);
     if (!isReservedColor(candidate, book) && !isReservedColor(candidateAccent, book)) {
       fur = candidate;
       accent = candidateAccent;
@@ -640,10 +683,9 @@ export interface PaletteAudit {
 }
 
 /**
- * §7.3: "A unit test MUST assert zero reserved collisions over 2,000 seeds."
- *
- * This is that assertion, packaged so the test is one call and the number it
- * reports is auditable rather than a boolean.
+ * Formerly the §7.3 reserved-collision assertion. With `reserved` empty it now
+ * audits determinism, size-band compliance and cast diversity; the collision
+ * counters stay so a future reservation is instantly measurable again.
  */
 export function auditPalette(seeds = 2000, book: PaletteBook = createPaletteBook()): PaletteAudit {
   let reservedCollisions = 0;

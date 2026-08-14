@@ -1,5 +1,15 @@
 import { defineConfig, devices } from '@playwright/test';
 
+/**
+ * 5188 is the fixed address (vite.config.ts pins it, CLAUDE.md documents it),
+ * but parallel agent sessions each hold a port with a DIFFERENT checkout on it,
+ * and a suite pointed at somebody else's tree measures the wrong code while
+ * looking green. `BUBU_BASE_URL=http://127.0.0.1:5190 npm test` retargets both
+ * the assertions and the spawned server; unset, nothing changes.
+ */
+const BASE_URL = process.env.BUBU_BASE_URL ?? 'http://127.0.0.1:5188';
+const PORT = new URL(BASE_URL).port || '5188';
+
 export default defineConfig({
   testDir: './tests',
   // One worker: parallel headless WebGL contexts contend for the GPU, and the
@@ -14,13 +24,13 @@ export default defineConfig({
     timeout: 5_000,
   },
   use: {
-    baseURL: 'http://127.0.0.1:5188',
+    baseURL: BASE_URL,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
   webServer: {
-    command: 'npm run dev',
-    url: 'http://127.0.0.1:5188',
+    command: `npm run dev -- --port ${PORT}`,
+    url: BASE_URL,
     // Reuse a dev server that is already on 5188 instead of racing it for the
     // port. With `false`, `npm test` is simply unrunnable whenever the Browser
     // pane (or another session) holds the port — which is most of the time —

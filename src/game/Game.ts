@@ -6,6 +6,7 @@ import { EXPOSURE, createRenderer, resizeRenderer } from '../core/Renderer';
 import { isMobileViewport } from '../core/device';
 import type { FrameContext } from '../core/types';
 import { setBlinkOverride } from '../characters/blink';
+import { START_HOUR, createWorldClock } from '../core/WorldClock';
 import { Companion } from '../entities/Companion';
 import { Pickup } from '../entities/Pickup';
 import { Player, type ArenaBounds } from '../entities/Player';
@@ -14,6 +15,7 @@ import { CameraRig } from '../systems/CameraRig';
 import { COMPANION_ACTOR, CollisionSystem, PLAYER_ACTOR } from '../systems/CollisionSystem';
 import { DebugTools, type DebugTuning } from '../systems/DebugTools';
 import { Hud } from '../systems/Hud';
+import { SettingsPanel, type GameSettings } from '../systems/SettingsPanel';
 import { createSeededRandom } from '../utils/random';
 import type { VenueKind } from '../world/VenueCatalogue';
 import { World } from '../world/World';
@@ -82,6 +84,20 @@ const SPAWN = { x: CITY.centerX + WALKWAY_CENTRE, z: CITY.centerZ + 18 };
 
 /** The old spawn: open meadow, highway arc ~20 units north. Kept as a vantage. */
 const MEADOW = { x: -8, z: 30 };
+
+/**
+ * Life, in hearts. Five is chosen so the row stays countable at a glance for a
+ * five-year-old (three is stingy, and past about six the pips stop being a
+ * number you can see and become a bar you have to read).
+ */
+const MAX_HEARTS = 5;
+
+/**
+ * How many times the companion can pick her up before she wakes up back home.
+ * Deliberately generous — the hug IS the failure state, and it should be a
+ * thing that happens to you rather than a resource you fear spending.
+ */
+const MAX_RESCUES = 3;
 
 /**
  * Landmarks the test hooks can jump to. Every entry MUST visibly change the frame —
@@ -364,6 +380,22 @@ export class Game {
   private readonly collision = new CollisionSystem();
   private readonly audio = new AudioSystem();
   private readonly hud = new Hud();
+  /**
+   * Settings live in their own overlay and own their persistence; the game only
+   * subscribes. Opening it pauses — a five-year-old opens a menu because she
+   * wants the world to stop, and a world that keeps running behind the panel is
+   * how she comes back to a dead bear she never saw get hurt.
+   */
+  private readonly settings = new SettingsPanel(this.getElement('#settings-root'), {
+    onChange: (next) => this.applySettings(next),
+    onOpenChange: (open) => {
+      this.menuOpen = open;
+    },
+    // Not a no-op: the only save-shaped state that exists today is the run
+    // itself, so "start over" starts the run over. When real save data lands,
+    // this is the one line that has to grow.
+    onResetSave: () => this.resetRun(),
+  });
   // Pulled back and flattened from the arena framing: a steeper angle frames the
   // ground at the player's feet, which hides the horizon an open world is for.
   private readonly cameraRig = new CameraRig(this.camera, new THREE.Vector3(0, 8.5, 17));
@@ -393,11 +425,31 @@ export class Game {
   private score = 0;
   private elapsed = 0;
   private complete = false;
+  /**
+   * Life. Owner decision (Alan, 2026-08-13): she really can lose hearts —
+   * enemies out in the woods take one by hitting or by jumping on her. Running
+   * out is not a game over: she sits down and cries, the companion runs over
+   * and hugs her back to full, and only when the hugs are spent does she wake
+   * up at home downtown. Nothing is ever lost.
+   *
+   * The HUD reads these today; the damage, the crying and the hug are the next
+   * pass — this slice is the interface, not the rules.
+   */
+  private hearts = MAX_HEARTS;
+  private rescues = MAX_RESCUES;
   // Route ALL gameplay randomness through this.rng (never Math.random) so the
   // seed() test hook keeps screenshot baselines and bot playtests deterministic.
   private rng = createSeededRandom(1);
   private pausedForScreenshot = false;
+  /** True while the settings overlay is up. Pauses simulation, not rendering. */
+  private menuOpen = false;
   private reducedMotion = false;
+  /**
+   * Time of day. Reads `this.elapsed`, never `animElapsed` — see WorldClock's
+   * header. Starts at noon so a cold boot matches every baseline shot before it
+   * existed.
+   */
+  private readonly clock = createWorldClock();
   private disposed = false;
   /** Rising-edge latch so a held dash startles the wildlife once, not every frame. */
   private wasDashing = false;
@@ -433,6 +485,9 @@ export class Game {
       lookStick: this.getElement('#look-stick'),
       lookKnob: this.getElement('#look-knob'),
       actionCluster: this.getElement('#action-cluster'),
+      // Run builds above the LEFT stick, under the thumb that is already
+      // steering, instead of across the screen next to the face buttons.
+      triggerDock: this.getElement('#run-dock'),
       lookSurface: canvas,
     });
 
@@ -441,8 +496,19 @@ export class Game {
       resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
     });
 
+    this.settings.bindTrigger(this.getElement('#btn-settings'));
+    // Whatever she chose last session is already loaded; push it into the audio
+    // graph now rather than waiting for the first change, or a muted game comes
+    // back loud.
+    this.applySettings(this.settings.settings);
+    // The map screen does not exist yet. A button that visibly does nothing is
+    // worse than no button for a player who cannot read the tooltip — she taps
+    // it, nothing happens, and she learns the UI lies. Unhide it in the same
+    // commit that lands the map.
+    this.getElement('#btn-map').hidden = true;
+
     this.createScene();
-    this.hud.setTarget(this.pickups.length);
+    this.syncHud();
     this.moveTo(SPAWN.x, SPAWN.z);
     resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
     this.installTestHooks();
@@ -454,6 +520,21 @@ export class Game {
     this.loop.start();
   }
 
+  /**
+   * Fan the panel's values out to the systems that own them. The panel writes
+   * `data-motion` / `data-text-size` / `data-hand` on <html> itself (CSS reads
+   * those); everything here is the part CSS cannot do.
+   */
+  private applySettings(next: Readonly<GameSettings>): void {
+    this.audio.setMusicVolume(this.settings.channel('music'));
+    this.audio.setSfxVolume(this.settings.channel('sound'));
+    // Calm mode is the same switch the screenshot harness throws, so one code
+    // path serves both the player who needs less movement and the baseline
+    // capture that needs none.
+    this.reducedMotion = next.motion === 'calm';
+    this.clock.setFrozen(this.reducedMotion, this.elapsed);
+  }
+
   /** Resolves when every streamed world prop is in the scene. */
   get worldReady(): Promise<void> {
     return this.world.ready;
@@ -463,6 +544,7 @@ export class Game {
     this.disposed = true;
     this.loop.stop();
     this.input.dispose();
+    this.settings.dispose();
     this.audio.dispose();
     this.debugTools.dispose();
     this.world.dispose();
@@ -495,7 +577,7 @@ export class Game {
   private update(delta: number, elapsed: number): void {
     this.frame += 1;
     resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
-    const paused = this.pausedForScreenshot;
+    const paused = this.pausedForScreenshot || this.menuOpen;
     // Reduced motion freezes ambient animation time so screenshots are stable.
     const animElapsed = this.reducedMotion ? 0 : elapsed;
     const animDelta = this.reducedMotion ? 0 : delta;
@@ -503,6 +585,11 @@ export class Game {
     if (!paused) {
       if (!this.complete) this.elapsed += delta;
       const ground = this.ground;
+      // Run state before movement is read: the stick-to-the-rim run is derived
+      // from the stick's own deflection, and `Player` asks for it via
+      // isDashHeld() during its update below.
+      this.input.updateRun();
+
       // Camera first: movement is resolved against the heading you can already see.
       this.updateCameraLook(delta);
       this.player.update(
@@ -523,6 +610,12 @@ export class Game {
         ARENA,
         ground,
       );
+
+      // Footsteps: edge-triggered per planted foot, gated to grounded — see
+      // Player/Companion.consumeFootstep. `heavy` just swaps in the companion's
+      // lower thud, no character identity involved (§ CLAUDE.md rig seam).
+      if (this.player.consumeFootstep()) this.audio.footstep(false);
+      if (this.companion.consumeFootstep()) this.audio.footstep(true);
 
       for (const pickup of this.pickups) {
         pickup.update(animDelta, animElapsed);
@@ -569,7 +662,7 @@ export class Game {
     const ctx = this.frameContext(paused ? 0 : delta, animElapsed, paused);
     if (!paused) {
       this.world.update(this.player.group.position, ctx);
-      this.hud.update(this.score, this.pickups.length, this.elapsed, this.complete);
+      this.syncHud();
     }
     // ALWAYS, including on a frozen frame. Outline hulls, NPC tiering and interior
     // streaming key off player/camera position; the inspector jumps state and pauses
@@ -599,8 +692,26 @@ export class Game {
       playerZ: this.player.group.position.z,
       reducedMotion: this.reducedMotion,
       paused,
+      // `this.elapsed`, NOT the `elapsed` argument: that one is `animElapsed`,
+      // which reduced motion pins to zero. Feeding it here would snap the town
+      // back to noon the moment a capture froze, discarding the hour the state
+      // jump had just set.
+      hour: this.clock.hourAt(this.elapsed),
       mobile: this.mobile,
     };
+  }
+
+  /**
+   * Re-pose every presentation system for the current vantage and hour, on a
+   * frame where no time passes. A capture calls `setState(...)` and
+   * `setPausedForScreenshot(true)` in one synchronous block, so anything that
+   * only refreshed on the simulation path would be photographed holding its
+   * pre-jump state.
+   */
+  private reposePresentation(): void {
+    this.world.updatePresentation(
+      this.frameContext(0, this.reducedMotion ? 0 : this.elapsed, true),
+    );
   }
 
   /**
@@ -773,7 +884,7 @@ export class Game {
     this.collision.clearActor(COMPANION_ACTOR);
     // Re-pose the presentation systems for the new vantage immediately: a capture
     // pauses on the very next frame and would otherwise photograph the old one.
-    this.world.updatePresentation(this.frameContext(0, this.reducedMotion ? 0 : this.elapsed, true));
+    this.reposePresentation();
   }
 
   /**
@@ -829,6 +940,8 @@ export class Game {
       'active-play',
       'complete',
       'traffic-demo',
+      'menu',
+      'no-hearts',
       ...Object.keys(VANTAGES),
       ...Object.keys(ZONING_STATES),
       ...Object.keys(VENUE_STATES),
@@ -879,6 +992,17 @@ export class Game {
         if (name === 'active-play') this.resetRun();
         else if (name === 'complete') this.completeRun();
         else if (name === 'traffic-demo') this.applyTrafficDemo();
+        // The settings overlay over a live world — the only way to photograph
+        // the panel, and the state that proves opening it really pauses.
+        else if (name === 'menu') {
+          this.resetRun();
+          this.settings.openPanel();
+        }
+        // Out of hearts: controls faded, vitals grown, "Wait for a hug!".
+        else if (name === 'no-hearts') {
+          this.resetRun();
+          this.setHearts(0);
+        }
         else if (name in VENUE_STATES) this.applyVenueState(name, VENUE_STATES[name]);
         else if (name in VANTAGES) {
           const vantage = VANTAGES[name];
@@ -934,6 +1058,18 @@ export class Game {
       },
       setReducedMotion: (enabled: boolean) => {
         this.reducedMotion = enabled;
+        // LATCH the hour, never reset it. Reduced motion pins `animElapsed` to
+        // zero, and a clock that read that would rewind the town to noon here —
+        // which is exactly the frame a capture is about to photograph.
+        this.clock.setFrozen(enabled, this.elapsed);
+      },
+      setHour: (hour: number) => {
+        // Throws outside 0..24 rather than clamping: a clamping setter turns a
+        // typo in a capture script into a plausible-looking wrong baseline.
+        this.clock.setHour(hour, this.elapsed);
+        // Schedules and shopfronts are hour-derived, so the new hour has to be
+        // on screen before the very next frame, which may already be paused.
+        this.reposePresentation();
       },
       hideDebugUi: (hidden: boolean) => {
         this.debugTools.setHidden(hidden);
@@ -971,6 +1107,20 @@ export class Game {
           codes: [...action.codes],
           slot: action.slot,
         })),
+      setHearts: (hearts: number, rescues?: number) => this.setHearts(hearts, rescues),
+      setSettingsOpen: (open: boolean) => {
+        if (open) this.settings.openPanel();
+        else this.settings.close();
+      },
+      isSettingsOpen: () => this.settings.isOpen,
+      // Sustained running without having to hold a pointer down for the length
+      // of a capture. Drives the same latch the on-screen pill sets, so a
+      // "running" screenshot goes through the real run path.
+      setRunLatched: (on: boolean) => {
+        this.input.setRunLatched(on);
+        this.syncHud();
+      },
+      isRunning: () => this.input.isRunning(),
       giveMallet: () => this.collectMallet(),
       nearestHittable: (kind: 'tree' | 'breakable') => {
         const position = this.player.group.position;
@@ -979,17 +1129,43 @@ export class Game {
     };
   }
 
+  /**
+   * The one writer for life state, so the HUD can never disagree with the game.
+   * Throws outside range rather than clamping — a capture script that asks for
+   * six hearts out of five has a bug, and clamping would hide it in a baseline.
+   */
+  private setHearts(hearts: number, rescues?: number): void {
+    if (!Number.isInteger(hearts) || hearts < 0 || hearts > MAX_HEARTS) {
+      throw new Error(`hearts must be an integer in 0..${MAX_HEARTS}, got ${hearts}`);
+    }
+    if (rescues !== undefined) {
+      if (!Number.isInteger(rescues) || rescues < 0 || rescues > MAX_RESCUES) {
+        throw new Error(`rescues must be an integer in 0..${MAX_RESCUES}, got ${rescues}`);
+      }
+      this.rescues = rescues;
+    }
+    this.hearts = hearts;
+    this.syncHud();
+  }
+
   private resetRun(): void {
+    // A reset that left the menu up would pause the very run it just started.
+    this.settings.close();
     this.score = 0;
     this.elapsed = 0;
     this.complete = false;
+    // A fresh run is a fresh noon. Without this an earlier `setHour` would leak
+    // its offset across the reset, so `active-play` would capture at whatever
+    // hour the previous state happened to leave behind.
+    this.clock.setHour(START_HOUR, 0);
     this.moveTo(SPAWN.x, SPAWN.z);
     for (const pickup of this.pickups) {
       pickup.reset();
       pickup.group.rotation.y = this.rng() * Math.PI * 2;
     }
-    this.hud.setTarget(this.pickups.length);
-    this.hud.update(this.score, this.pickups.length, this.elapsed, this.complete);
+    this.hearts = MAX_HEARTS;
+    this.rescues = MAX_RESCUES;
+    this.syncHud();
   }
 
   private completeRun(): void {
@@ -998,7 +1174,37 @@ export class Game {
     }
     this.score = this.pickups.length;
     this.complete = true;
-    this.hud.update(this.score, this.pickups.length, this.elapsed, this.complete);
+    this.syncHud();
+  }
+
+  /**
+   * Push the whole HUD from game state. Safe to call every frame: every setter
+   * in `Hud` early-outs when its value has not changed, which is what stops
+   * `setProgress` tearing down and rebuilding its pip elements 60 times a
+   * second for a readout that changes eight times a level.
+   */
+  private syncHud(): void {
+    const down = this.hearts <= 0;
+    this.hud.setHearts(this.hearts, MAX_HEARTS);
+    this.hud.setRescues(this.rescues, MAX_RESCUES);
+    this.hud.setCoins(this.score);
+    this.hud.setProgress(this.score, this.pickups.length);
+    this.hud.setDown(down);
+    // The objective is decided HERE, after setDown, and it has to account for
+    // `down` itself: this method runs every frame, so a line that only ever
+    // said "Find the flowers" would overwrite the hug prompt one frame after
+    // `setDown` wrote it, and the sat-down bear would be telling her to go
+    // pick flowers.
+    if (down) this.hud.setObjective('🫂', 'Wait for a hug!');
+    else {
+      this.hud.setObjective(
+        this.complete ? '🎉' : '🌸',
+        this.complete ? 'All found!' : 'Find the flowers',
+      );
+    }
+    // "Give some transparency, like when running by" — the panels recede while
+    // she is moving fast, so the world stays readable through them.
+    this.hud.setDimmed(this.input.isRunning());
   }
 
   private publishDiagnostics(): void {
@@ -1011,6 +1217,7 @@ export class Game {
       score: this.score,
       targetScore: this.pickups.length,
       complete: this.complete,
+      clock: this.clock.diagnostics(this.elapsed),
       player: {
         position: {
           x: this.player.group.position.x,

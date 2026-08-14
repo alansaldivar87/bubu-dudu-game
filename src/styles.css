@@ -1,15 +1,153 @@
+/* ===========================================================================
+   BUBU AND DUDU WORLD — player-facing UI
+   ---------------------------------------------------------------------------
+   The old sheet was a dark-glass sci-fi HUD. This one is made of the same stuff
+   as the world: soft cut-out stickers with a thick warm outline, a plush "lip"
+   under every panel, no sharp corners, and not one grey.
+
+   Laws this file obeys (they are not style preferences):
+     * ART_BIBLE §6.1 — #000000 and #FFFFFF are BANNED. Darkest = Espresso
+       #332621, lightest = Cloud Cream #FFF8F0. No desaturated grey anywhere.
+     * ART_BIBLE §7.1 — no sharp corners. Everything is filleted or a circle.
+     * GAME_DESIGN §0  — icon first, text second. Nothing is text-only.
+     * GAME_DESIGN §9  — touch targets >= 44px; the primary verbs are >= 64px.
+     * GAME_DESIGN §12.7 — reduced motion, text size, never colour alone, plays
+       fine with the sound off.
+
+   Section map
+     1  Tokens
+     2  Reset and stage
+     3  Sticker recipe (the one visual idea, reused)
+     4  HUD — vitals, objective, tools
+     5  Controls — sticks, run dock, action cluster
+     6  Dim states (translucency while moving)
+     7  Settings / pause overlay
+     8  Responsive: phone landscape, phone portrait, tablet, desktop
+     9  Reduced motion + forced colours
+   ========================================================================= */
+
+/* ---------------------------------------------------------------------------
+   1. TOKENS
+   Every number the UI is allowed to have lives here. Retune the UI by editing
+   this block; nothing below invents a colour, a radius or a size.
+--------------------------------------------------------------------------- */
 :root {
-  color: #f6f1df;
-  background: #111312;
-  font-family:
-    Avenir Next,
-    Avenir,
-    "Segoe UI",
-    sans-serif;
+  /* -- Palette, straight from ART_BIBLE §6. Names match the bible. -------- */
+  --c-espresso: #332621;
+  --c-cream: #fff8f0;
+  --c-biscuit: #c89878;
+  --c-toffee: #a87a5c;
+  --c-blush: #f7b2c1;
+  --c-honey: #f2b77e;
+  --c-berry: #ee6b8e;
+  --c-sky: #8fcbf0;
+  --c-butter: #ffd866;
+  --c-grass: #8cd264;
+  --c-violet: #8fa0c8;
+  --c-mint: #a6e3cb;
+  --c-lilac: #c6b6f0;
+  --c-sand: #ede0c6;
+  --c-peach: #ffbfa0;
+  --c-strawberry: #f1738c;
+  --c-sage: #b9c4a8;
+
+  /* -- Ink and line. The only "dark" in the UI. -------------------------- */
+  --ink: var(--c-espresso);
+  --ink-soft: rgba(51, 38, 33, 0.66);
+  --ink-faint: rgba(51, 38, 33, 0.3);
+  --line: rgba(51, 38, 33, 0.88);
+  --line-w: 3px;
+  --line-w-thin: 2px;
+
+  /* -- Panel fills. Alpha is a token because the dim state animates it. --- */
+  --panel-rgb: 255, 248, 240; /* Cloud Cream */
+  --panel-alt-rgb: 237, 224, 198; /* Warm Sand — secondary surfaces */
+  --panel-alpha: 0.88;
+  --panel: rgba(var(--panel-rgb), var(--panel-alpha));
+  --panel-alt: rgba(var(--panel-alt-rgb), var(--panel-alpha));
+
+  /* -- Radii. ART_BIBLE §7.1: nothing is square. ------------------------- */
+  --r-xs: 8px;
+  --r-sm: 12px;
+  --r-md: 18px;
+  --r-lg: 26px;
+  --r-xl: 34px;
+  --r-pill: 999px;
+
+  /* -- The plush lip + drop shadow. The "chunky toy" read. --------------- */
+  --lip: 5px;
+  --lip-color: rgba(168, 122, 92, 0.85); /* Toffee Shade */
+  --lip-color-warm: rgba(200, 152, 120, 0.9); /* Biscuit Tan */
+  --drop: 0 12px 24px rgba(51, 38, 33, 0.2);
+  --drop-soft: 0 8px 18px rgba(51, 38, 33, 0.14);
+  --sticker-rim: 3px; /* the cream "paper" edge around every sticker */
+
+  /* -- Type. No web fonts: an external font is a 404 risk and the canvas
+        inspector gates on zero console errors. Rounded where the OS has it. */
+  --font: ui-rounded, "SF Pro Rounded", "Nunito", "Baloo 2", "Segoe UI Variable Text",
+    "Segoe UI", system-ui, -apple-system, sans-serif;
+  --ui-base: 17px;
+  --ui-scale: 1.15; /* LARGE is the default — the player reads slowly. */
+  --fs-xs: calc(var(--ui-base) * 0.62 * var(--ui-scale));
+  --fs-sm: calc(var(--ui-base) * 0.78 * var(--ui-scale));
+  --fs-md: calc(var(--ui-base) * 0.95 * var(--ui-scale));
+  --fs-lg: calc(var(--ui-base) * 1.18 * var(--ui-scale));
+  --fs-xl: calc(var(--ui-base) * 1.55 * var(--ui-scale));
+
+  /* -- Safe areas. Used everywhere instead of raw env() so one edit retunes
+        the whole frame, and so notch + rounded-corner phones in EITHER
+        orientation keep controls off the display cutout. ------------------ */
+  --gutter: 16px;
+  --safe-top: max(var(--gutter), env(safe-area-inset-top));
+  --safe-right: max(var(--gutter), env(safe-area-inset-right));
+  --safe-bottom: max(var(--gutter), env(safe-area-inset-bottom));
+  --safe-left: max(var(--gutter), env(safe-area-inset-left));
+
+  /* -- Control sizing. One number per control family. -------------------- */
+  --stick-size: 132px; /* move stick outer ring */
+  --stick-knob: 46%; /* knob diameter as % of the ring */
+  --look-size: 84px; /* camera nub — deliberately secondary */
+  --face-size: 64px; /* satellite verbs (Hit / Wave / Talk) */
+  --face-primary: 92px; /* the primary verb (Jump) */
+  --face-cell: 68px; /* diamond grid cell; keeps the circles apart */
+  --run-h: 54px; /* run pill height */
+  --tool-size: 64px; /* HUD tool buttons (Map, Menu) */
+  --tap-min: 44px; /* the floor. Nothing interactive goes under this. */
+
+  /* -- Dim state timings. Recede slowly, come back fast. ----------------- */
+  --dim-in: 420ms;
+  --dim-out: 160ms;
+  --ease: cubic-bezier(0.22, 0.68, 0.35, 1);
+
+  --chrome-opacity: 1;
+  --control-opacity: 1;
+
+  --z-hud: 10;
+  --z-controls: 20;
+  --z-overlay: 40;
+
+  color: var(--ink);
+  background: var(--c-cream);
+  font-family: var(--font);
   font-synthesis: none;
-  text-rendering: geometricPrecision;
+  -webkit-tap-highlight-color: transparent;
 }
 
+/* Text size is one attribute on <html>; every size above derives from it, so
+   changing it genuinely REFLOWS the UI instead of scaling a bitmap. */
+html[data-text-size="medium"] {
+  --ui-scale: 1;
+}
+html[data-text-size="large"] {
+  --ui-scale: 1.15;
+}
+html[data-text-size="huge"] {
+  --ui-scale: 1.34;
+}
+
+/* ---------------------------------------------------------------------------
+   2. RESET AND STAGE
+--------------------------------------------------------------------------- */
 * {
   box-sizing: border-box;
 }
@@ -25,14 +163,18 @@ body,
 
 body {
   min-width: 320px;
+  /* iOS: stop the whole page rubber-banding when a thumb misses the stick. */
+  overscroll-behavior: none;
 }
 
 #app {
   position: relative;
+  /* Only ever visible for the split second before the first frame, or if WebGL
+     fails. It must still look like this world, not like a void. */
   background:
-    radial-gradient(circle at 18% 18%, rgba(245, 186, 73, 0.16), transparent 26rem),
-    radial-gradient(circle at 82% 72%, rgba(72, 186, 167, 0.14), transparent 24rem),
-    #111312;
+    radial-gradient(circle at 20% 16%, rgba(255, 216, 102, 0.5), transparent 30rem),
+    radial-gradient(circle at 82% 78%, rgba(143, 203, 240, 0.45), transparent 28rem),
+    var(--c-cream);
 }
 
 #game-canvas {
@@ -43,139 +185,579 @@ body {
   touch-action: none;
 }
 
+[hidden] {
+  display: none !important;
+}
+
+/* Focus is visible and on-brand — a keyboard child (or a parent) must always be
+   able to see where they are. Never removed, never a hairline. */
+:focus-visible {
+  outline: 4px solid var(--c-sky);
+  outline-offset: 3px;
+}
+
+/* ---------------------------------------------------------------------------
+   3. THE STICKER RECIPE
+   One idea, reused everywhere: a die-cut sticker — cream paper rim, thick
+   Espresso outline, a plush lip underneath, and a soft warm shadow. Because it
+   is a box-shadow stack and not a border, it never affects layout, so a chip and
+   a 92px button can share it without any size maths.
+--------------------------------------------------------------------------- */
+.sticker,
+.chip,
+.tool-btn,
+.action-btn,
+.stick,
+#run-dock .action-btn,
+.set-card,
+.set-panel {
+  box-shadow:
+    0 0 0 var(--sticker-rim) rgba(var(--panel-rgb), 0.95),
+    0 0 0 calc(var(--sticker-rim) + var(--line-w)) var(--line),
+    0 var(--lip) 0 var(--lip-color),
+    var(--drop);
+}
+
+/* ---------------------------------------------------------------------------
+   4. HUD
+--------------------------------------------------------------------------- */
 #hud {
   position: absolute;
-  top: max(16px, env(safe-area-inset-top));
-  left: max(16px, env(safe-area-inset-left));
+  top: var(--safe-top);
+  right: var(--safe-right);
+  left: var(--safe-left);
+  z-index: var(--z-hud);
+  display: grid;
+  /* minmax(0, …) on every track: an `auto` track refuses to go below its
+     min-content width, and at 375px the vitals group is wider than its share —
+     which silently pushed the Menu button off the right edge of the screen. */
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) minmax(0, auto);
+  align-items: start;
+  gap: 10px;
+  /* The HUD never eats a canvas drag. Only real controls opt back in. */
+  pointer-events: none;
+  opacity: var(--chrome-opacity);
+  transition: opacity var(--dim-out) var(--ease);
+}
+
+.hud-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  pointer-events: none;
+}
+
+/* The tools must never wrap or shrink: Map and Menu are the two controls the
+   player has to be able to hit at any width. Everything else yields first. */
+#hud-tools {
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
+}
+
+#hud-tools {
+  justify-self: end;
+  justify-content: flex-end;
+}
+
+/* -- chips: hearts and coins ------------------------------------------- */
+.chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--tap-min);
+  padding: 6px 14px 6px 10px;
+  border-radius: var(--r-pill);
+  background: var(--panel);
+  color: var(--ink);
+  line-height: 1;
+  transition:
+    background-color var(--dim-out) var(--ease),
+    transform 140ms var(--ease);
+}
+
+.chip--hearts {
+  gap: 4px;
+  padding: 6px 12px;
+  background: rgba(247, 178, 193, var(--panel-alpha)); /* Warm Blush */
+}
+
+#hud-hearts[hidden] {
+  display: none;
+}
+
+.heart {
+  display: block;
+  width: calc(22px * var(--ui-scale));
+  height: calc(22px * var(--ui-scale));
+}
+
+.heart svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+/* FULL heart: solid fill + a shine dot.
+   EMPTY heart: hollow with a DASHED outline and no shine.
+   The pair differs by fill, by stroke pattern and by the presence of the dot —
+   three signals, so it survives greyscale and every colour-vision type. */
+.heart .heart-body {
+  fill: var(--c-berry);
+  stroke: var(--line);
+  stroke-width: 2.2;
+  stroke-linejoin: round;
+}
+
+.heart .heart-shine {
+  fill: rgba(var(--panel-rgb), 0.9);
+}
+
+.heart.is-empty .heart-body {
+  fill: rgba(var(--panel-rgb), 0.55);
+  stroke-dasharray: 3 3;
+}
+
+.heart.is-empty .heart-shine {
+  display: none;
+}
+
+/* ---------------------------------------------------------------------------
+   Hugs left — the companion's remaining rescues.
+
+   Same read as the hearts row on purpose: solid vs. hollow-and-dashed, so a
+   child who has learnt "hollow means gone" once has learnt it for both. Sized
+   slightly smaller than a heart because hearts are the urgent number and hugs
+   are the reassuring one, and the hierarchy should say so.
+--------------------------------------------------------------------------- */
+.chip--hugs {
+  gap: 3px;
+  padding: 6px 10px;
+  background: rgba(198, 182, 240, var(--panel-alpha)); /* --c-lilac */
+}
+
+#hud-rescues[hidden] {
+  display: none;
+}
+
+.hug {
+  display: block;
+  width: calc(18px * var(--ui-scale));
+  height: calc(18px * var(--ui-scale));
+}
+
+.hug svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.hug .hug-body {
+  fill: var(--c-blush);
+  stroke: var(--line);
+  stroke-width: 2.2;
+  stroke-linejoin: round;
+}
+
+.hug .hug-paw {
+  fill: var(--c-biscuit);
+  stroke: var(--line);
+  stroke-width: 1.8;
+}
+
+.hug.is-spent .hug-body {
+  fill: rgba(var(--panel-rgb), 0.55);
+  stroke-dasharray: 3 3;
+}
+
+.hug.is-spent .hug-paw {
+  fill: rgba(var(--panel-rgb), 0.55);
+  stroke-dasharray: 2 2;
+}
+
+/* ---------------------------------------------------------------------------
+   Down — out of hearts, sitting and crying, waiting for a hug.
+
+   The one moment the game asks the player to WAIT instead of act, so the
+   controls stop demanding input: they fade and stop accepting pointers, while
+   the vitals and the objective bubble stay bright and grow slightly, because
+   that is where the answer ("a hug is coming") is. Nothing flashes red and
+   nothing is dismissable — it resolves itself.
+--------------------------------------------------------------------------- */
+:root.is-down #touch-controls {
+  opacity: 0.35;
+  pointer-events: none;
+  transition: opacity var(--dim-in) var(--ease);
+}
+
+:root.is-down #hud-vitals,
+:root.is-down #hud-objective {
+  transform: scale(1.06);
+  transition: transform var(--dim-in) var(--ease);
+}
+
+:root.is-down .chip--hearts {
+  animation: heartbeat-wait 1.6s ease-in-out infinite;
+}
+
+@keyframes heartbeat-wait {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.05);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root.is-down .chip--hearts {
+    animation: none;
+  }
+}
+
+:root[data-motion='calm'] .chip--hearts {
+  animation: none;
+}
+
+.chip--coins {
+  background: rgba(255, 216, 102, var(--panel-alpha)); /* Butter Yellow */
+}
+
+.chip-icon {
+  display: block;
+  width: calc(28px * var(--ui-scale));
+  height: calc(28px * var(--ui-scale));
+  flex: 0 0 auto;
+}
+
+.chip-icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.chip-count {
+  font-size: var(--fs-lg);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The currency NAME. Present for a reader, never load-bearing: the icon and the
+   number carry the meaning on their own. First thing to drop when space is
+   tight (see §8). */
+.chip-name {
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  color: var(--ink-soft);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+/* -- objective bubble --------------------------------------------------- */
+#hud-objective {
+  justify-self: center;
   display: flex;
   align-items: center;
   gap: 10px;
-  pointer-events: none;
-  color: #f6f1df;
-  text-transform: uppercase;
-  letter-spacing: 0;
+  max-width: min(46ch, 52vw);
+  min-height: var(--tap-min);
+  padding: 8px 16px;
+  border-radius: var(--r-lg);
+  background: var(--panel);
+  transition:
+    background-color var(--dim-out) var(--ease),
+    transform 160ms var(--ease);
 }
 
-.hud-metric {
-  min-width: 92px;
-  padding: 8px 10px;
-  border: 1px solid rgba(246, 241, 223, 0.24);
-  background: rgba(17, 19, 18, 0.72);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
-  backdrop-filter: blur(10px);
+.objective-icon {
+  font-size: var(--fs-xl);
+  line-height: 1;
+  /* Emoji are colour glyphs with their own hinting; do not fight it. */
+  text-rendering: auto;
 }
 
-.hud-metric span {
-  display: block;
-  color: rgba(246, 241, 223, 0.68);
-  font-size: 0.68rem;
+.objective-text {
+  font-size: var(--fs-md);
+  font-weight: 800;
+  /* Reflow, never clip: the text-size setting must be able to grow this. */
+  overflow-wrap: break-word;
 }
 
-.hud-metric strong {
-  display: block;
-  margin-top: 2px;
-  font-size: 1.08rem;
+/* Progress PIPS, not a score. GAME_DESIGN §5 bans a score on the HUD; "3 of 8
+   flowers" as filled dots is an objective readout a pre-reader can count, and
+   it disappears entirely when the objective has no count. */
+.pips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 96px;
 }
 
-#status-line {
-  min-width: 132px;
-  padding: 9px 11px;
-  border-left: 3px solid #f5ba49;
-  background: rgba(17, 19, 18, 0.6);
-  font-weight: 700;
-  font-size: 0.78rem;
+.pip {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: rgba(var(--panel-alt-rgb), 0.9);
+  box-shadow: inset 0 0 0 2px var(--ink-faint);
 }
 
+.pip.is-done {
+  background: var(--c-grass);
+  box-shadow:
+    inset 0 0 0 2px var(--line),
+    0 2px 0 rgba(79, 158, 68, 0.9);
+}
+
+/* -- tool buttons: Map, Menu -------------------------------------------- */
+.tool-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: var(--tool-size);
+  height: var(--tool-size);
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-lg);
+  background: var(--panel);
+  color: var(--ink);
+  font-family: inherit;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+  user-select: none;
+  transition:
+    transform 110ms var(--ease),
+    background-color var(--dim-out) var(--ease),
+    box-shadow 110ms var(--ease);
+}
+
+.tool-btn--map {
+  background: rgba(166, 227, 203, var(--panel-alpha)); /* Mint */
+}
+
+.tool-btn--paw {
+  background: rgba(198, 182, 240, var(--panel-alpha)); /* Lilac */
+}
+
+.tool-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(30px * var(--ui-scale));
+  height: calc(30px * var(--ui-scale));
+  font-size: calc(26px * var(--ui-scale));
+  text-rendering: auto;
+}
+
+.paw-svg {
+  width: 100%;
+  height: 100%;
+  fill: var(--ink);
+}
+
+.tool-label {
+  font-size: var(--fs-xs);
+  font-weight: 800;
+}
+
+.tool-btn:active,
+.action-btn.is-pressed,
+.set-card:active {
+  transform: translateY(calc(var(--lip) - 1px));
+  box-shadow:
+    0 0 0 var(--sticker-rim) rgba(var(--panel-rgb), 0.95),
+    0 0 0 calc(var(--sticker-rim) + var(--line-w)) var(--line),
+    0 1px 0 var(--lip-color),
+    var(--drop-soft);
+}
+
+/* ---------------------------------------------------------------------------
+   5. CONTROLS
+--------------------------------------------------------------------------- */
 #touch-controls {
   position: absolute;
-  right: max(18px, env(safe-area-inset-right));
-  bottom: max(18px, env(safe-area-inset-bottom));
-  left: max(18px, env(safe-area-inset-left));
+  right: var(--safe-right);
+  bottom: var(--safe-bottom);
+  left: var(--safe-left);
+  z-index: var(--z-controls);
   display: flex;
   justify-content: space-between;
   align-items: flex-end;
+  gap: 12px;
+  pointer-events: none;
+  opacity: var(--control-opacity);
+  transition: opacity var(--dim-out) var(--ease);
+}
+
+/* Left-handed players mirror the whole control frame. One attribute on <html>,
+   set from the settings panel. The sticks and the cluster are symmetric by
+   construction so nothing else has to change. */
+html[data-hand="left"] #touch-controls {
+  flex-direction: row-reverse;
+}
+
+html[data-hand="left"] #right-cluster {
+  flex-direction: row-reverse;
+  align-items: flex-end;
+}
+
+#left-cluster {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
   pointer-events: none;
 }
 
 #right-cluster {
   display: flex;
   align-items: flex-end;
-  gap: clamp(6px, 1.6vw, 14px);
+  gap: 14px;
   pointer-events: none;
 }
 
+/* -- sticks ------------------------------------------------------------- */
 .stick {
   position: relative;
   width: var(--stick-size);
   aspect-ratio: 1;
-  border: 1px solid rgba(246, 241, 223, 0.28);
   border-radius: 50%;
-  background: rgba(17, 19, 18, 0.52);
+  background: rgba(var(--panel-rgb), calc(var(--panel-alpha) * 0.82));
   pointer-events: auto;
   touch-action: none;
+  transition: background-color var(--dim-out) var(--ease);
+}
+
+/* The camera nub is smaller and quieter on purpose: the follow camera does the
+   work, and a second full-size stick is the thing that made the old layout
+   unreachable on a phone. */
+.stick--look {
+  --stick-knob: 42%;
+  width: var(--look-size);
+  background: rgba(var(--panel-alt-rgb), calc(var(--panel-alpha) * 0.7));
 }
 
 .stick-knob {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 42%;
+  width: var(--stick-knob);
   aspect-ratio: 1;
   border-radius: 50%;
-  background: #f5ba49;
-  box-shadow: 0 0 24px rgba(245, 186, 73, 0.44);
+  background: var(--c-honey);
+  box-shadow:
+    inset 0 -4px 0 rgba(168, 122, 92, 0.55),
+    0 0 0 var(--line-w-thin) var(--line),
+    0 4px 0 rgba(168, 122, 92, 0.7);
   transform: translate(-50%, -50%);
   pointer-events: none;
+  /* No transition: the knob must track the thumb 1:1 or it feels broken. */
+}
+
+.stick--move .stick-knob {
+  background: var(--c-butter);
 }
 
 .stick-label {
   position: absolute;
-  top: -17px;
+  top: calc(-1 * (var(--fs-xs) + 14px));
   left: 0;
   display: flex;
   justify-content: center;
   align-items: center;
   gap: 5px;
   width: 100%;
-  color: rgba(246, 241, 223, 0.6);
-  font-size: 0.62rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
+  color: var(--ink-soft);
+  font-size: var(--fs-xs);
+  font-weight: 800;
   text-align: center;
-  text-transform: uppercase;
 }
 
-/* ---------------------------------------------------------------------------
-   Action cluster — the gamepad half.
-
-   A shoulder row (hold verbs) above a face-button diamond (tap verbs), sitting
-   immediately beside the camera stick. Markup is generated by InputController
-   from src/core/actions.ts; the class names below are the contract.
-
-   Every circle carries three things a five-year-old can use in this order:
-   the icon (navigated by shape), the word, and the keycap for whoever is on a
-   keyboard. --face-size drives the whole cluster, including the diamond's
-   nesting, so one number retunes it.
---------------------------------------------------------------------------- */
-:root {
-  --stick-size: clamp(88px, 22vw, 132px);
-  --face-size: clamp(58px, 15vw, 78px);
-  /* 0.72 is the tightest nesting that keeps DIAGONAL neighbours (north/west)
-     from overlapping: their centres are 0.72 * sqrt(2) = 1.018 face apart. */
-  --face-cell: calc(var(--face-size) * 0.72);
+.stick-glyph {
+  font-size: calc(var(--fs-xs) * 1.3);
+  text-rendering: auto;
 }
 
+/* -- RUN: the speed-lines ring ------------------------------------------
+   InputController adds .is-running to #touch-stick when the player is actually
+   running — from the stick being pushed to the edge, from the latched pill, or
+   from Shift. Three signals so it is never colour alone:
+     1. a ring of speed lines appears around the stick (a SHAPE that was not
+        there before),
+     2. it spins,
+     3. the Run pill fills in and its little switch slides across.
+   Reduced motion keeps 1 and 3 and drops 2. ---------------------------- */
+.stick-speedlines {
+  position: absolute;
+  inset: -14px;
+  border-radius: 50%;
+  border: 5px dashed var(--c-butter);
+  opacity: 0;
+  transform: scale(0.86);
+  pointer-events: none;
+  transition:
+    opacity 140ms var(--ease),
+    transform 140ms var(--ease);
+}
+
+.stick--move.is-running .stick-speedlines {
+  opacity: 1;
+  transform: scale(1);
+  animation: run-spin 1.4s linear infinite;
+}
+
+.stick--move.is-running .stick-knob {
+  box-shadow:
+    inset 0 -4px 0 rgba(168, 122, 92, 0.55),
+    0 0 0 var(--line-w-thin) var(--line),
+    0 0 0 6px rgba(255, 216, 102, 0.45),
+    0 4px 0 rgba(168, 122, 92, 0.7);
+}
+
+@keyframes run-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* -- run dock (the pill above the move stick) ---------------------------- */
+#run-dock {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  pointer-events: none;
+}
+
+#run-dock .trigger-row {
+  display: flex;
+  gap: 8px;
+}
+
+/* -- action cluster ------------------------------------------------------
+   InputController builds: #action-cluster > .trigger-row + .face-diamond, with
+   .slot-north/.slot-west/.slot-east/.slot-south circles. Those class names are
+   the contract and are unchanged. What changed is the SHAPE of the diamond: the
+   south slot (Jump, the primary verb) is now much bigger than the other three
+   and sits nearest the bottom-right corner, where a thumb actually rests. */
 #action-cluster {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   pointer-events: none;
 }
 
-.trigger-row {
-  display: flex;
-  gap: 6px;
+/* The in-cluster trigger row is empty once the Run pill moves to #run-dock;
+   collapse it so it cannot leave a gap. */
+#action-cluster .trigger-row:empty {
+  display: none;
 }
 
 .face-diamond {
@@ -196,6 +778,10 @@ body {
 }
 .slot-south {
   grid-area: 3 / 2;
+  /* The primary verb overflows its cell symmetrically. Centre-to-centre from a
+     satellite is sqrt(2)*68 = 96px; radii are 46 + 32 = 78, so an 18px gap
+     survives even at the largest size. */
+  --face-size: var(--face-primary);
 }
 
 .action-btn {
@@ -207,127 +793,848 @@ body {
   width: var(--face-size);
   aspect-ratio: 1;
   padding: 0;
-  border: 1px solid rgba(17, 19, 18, 0.34);
+  border: 0;
   border-radius: 50%;
-  background: #d8d2c4;
-  box-shadow:
-    0 4px 0 rgba(17, 19, 18, 0.28),
-    0 8px 18px rgba(0, 0, 0, 0.3);
-  color: #111312;
+  background: var(--c-sand);
+  color: var(--ink);
   font-family: inherit;
   line-height: 1;
+  cursor: pointer;
   pointer-events: auto;
   touch-action: none;
   user-select: none;
   transition:
-    transform 90ms ease-out,
-    box-shadow 90ms ease-out;
-}
-
-/* Pressed state is driven by the InputController latch, not :active, so the
-   button lights up for a keyboard press too — the on-screen circle doubles as
-   the keyboard legend, and a legend that never reacts teaches nothing. */
-.action-btn.is-pressed {
-  transform: translateY(3px);
-  box-shadow:
-    0 1px 0 rgba(17, 19, 18, 0.28),
-    0 3px 8px rgba(0, 0, 0, 0.3);
+    transform 90ms var(--ease),
+    box-shadow 90ms var(--ease),
+    background-color var(--dim-out) var(--ease);
 }
 
 .action-icon {
-  font-size: calc(var(--face-size) * 0.34);
-  /* Emoji are colour glyphs; the surrounding text-rendering hint does not apply
-     and would otherwise fight the system emoji font's own hinting. */
+  font-size: calc(var(--face-size) * 0.36);
   text-rendering: auto;
 }
 
 .action-label {
-  font-size: calc(var(--face-size) * 0.15);
+  font-size: calc(var(--face-size) * 0.16);
   font-weight: 800;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
+  letter-spacing: 0.01em;
 }
 
 .action-key,
 .stick-label kbd {
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: rgba(17, 19, 18, 0.74);
-  color: #f6f1df;
+  padding: 1px 5px;
+  border-radius: var(--r-xs);
+  background: rgba(51, 38, 33, 0.8);
+  color: var(--c-cream);
   font-family: inherit;
-  font-size: calc(var(--face-size) * 0.13);
+  font-size: calc(var(--face-size) * 0.14);
   font-weight: 700;
-  letter-spacing: 0.04em;
 }
 
 .stick-label kbd {
-  font-size: 0.55rem;
-  opacity: 0.85;
+  font-size: var(--fs-xs);
+  opacity: 0.9;
 }
 
-/* Trigger: a wide pill, because it is HELD rather than tapped and the shape
-   should say so before the word does. */
+/* -- per-verb colour. Colour is decoration here; the emoji and the position
+      carry the meaning, so a colour-blind player loses nothing. ---------- */
+.action-btn--jump {
+  background: var(--c-butter);
+}
+.action-btn--punch {
+  background: var(--c-blush);
+}
+.action-btn--wave {
+  background: var(--c-grass);
+}
+.action-btn--talk {
+  background: var(--c-sky);
+}
+.action-btn--run {
+  background: var(--c-mint);
+}
+
+/* -- the Run pill -------------------------------------------------------
+   Wide, because it is a MODE, not a tap. It is a latch: one tap turns running
+   on and it stays on; one tap turns it off. A six-year-old cannot hold one
+   thumb still on a trigger while steering with the other, and this removes the
+   requirement entirely. --------------------------------------------------- */
 .action-btn.slot-trigger {
   flex-direction: row;
-  gap: 5px;
+  gap: 8px;
   width: auto;
-  min-width: calc(var(--face-cell) * 2.2);
-  padding: 5px 10px;
+  min-width: calc(var(--stick-size) - 8px);
+  height: var(--run-h);
+  padding: 0 16px 0 10px;
   aspect-ratio: auto;
-  border-radius: 999px;
+  border-radius: var(--r-pill);
 }
 
 .action-btn.slot-trigger .action-icon {
-  font-size: calc(var(--face-size) * 0.24);
+  font-size: calc(var(--run-h) * 0.46);
 }
 
-.action-btn--run {
-  background: #48baa7;
+.action-btn.slot-trigger .action-label {
+  font-size: var(--fs-sm);
 }
 
-/* Jump is the primary verb now that the motor has a real arc, so it gets the
-   warm key colour and the south slot — the one under a resting thumb. */
-.action-btn--jump {
-  background: #f5ba49;
+/* The physical switch: a nub that slides from left (off) to right (on). Shape
+   and POSITION, so the on/off state never depends on the fill colour. */
+.action-btn.slot-trigger::after {
+  content: "";
+  width: 34px;
+  height: 22px;
+  margin-left: auto;
+  border-radius: var(--r-pill);
+  background: rgba(var(--panel-rgb), 0.9);
+  box-shadow:
+    inset 0 0 0 2px var(--line),
+    inset 12px 0 0 -2px var(--c-toffee);
+  transition: box-shadow 160ms var(--ease);
 }
 
-/* Hit: cartoon pink, west slot (J on the keyboard). */
-.action-btn--punch {
-  background: #ef8ba7;
+.action-btn--run.is-running {
+  background: var(--c-butter);
 }
 
-/* Wave and Talk are the social verbs — cooler, softer, clearly not combat. */
-.action-btn--wave {
-  background: #94d68f;
+.action-btn--run.is-running::after {
+  box-shadow:
+    inset 0 0 0 2px var(--line),
+    inset -12px 0 0 -2px var(--c-grass);
 }
 
-.action-btn--talk {
-  background: #b3a4e8;
+/* Auto-run from stick magnitude is not a latch — show it as "on, but I am not
+   holding it for you" with a dotted switch track. */
+.action-btn--run.is-auto::after {
+  border: 2px dotted var(--line);
 }
 
-@media (pointer: coarse), (max-width: 760px) {
-  #hud {
-    right: max(12px, env(safe-area-inset-right));
-    left: max(12px, env(safe-area-inset-left));
-    flex-wrap: wrap;
-    gap: 8px;
+/* ---------------------------------------------------------------------------
+   6. DIM STATES — "give some transparency, like when running by"
+   ---------------------------------------------------------------------------
+   Game.ts toggles ONE class on <html>. Everything else falls out of the tokens.
+
+     calm  (default)  panels 0.88 alpha, chrome 1.00, controls 1.00
+     dimmed           panels 0.46 alpha, chrome 0.42, controls 0.68
+
+   Floors are deliberate:
+     * chrome never goes below 0.40 — a HUD you cannot find is a HUD that scares
+       a five-year-old,
+     * CONTROLS never go below 0.68 and never lose their outline, because a
+       control you cannot see is a control you cannot press. Fading the thing
+       under your thumb is the classic version of this idea done wrong.
+
+   Asymmetric timing: receding is slow (420ms) so it reads as the world opening
+   up; returning is fast (160ms) so the instant you stop, the UI is back.
+   The base rules carry the fast duration; the .hud-dimmed block overrides it
+   with the slow one, so each direction gets its own curve for free.
+--------------------------------------------------------------------------- */
+html.hud-dimmed {
+  --panel-alpha: 0.46;
+  --chrome-opacity: 0.42;
+  --control-opacity: 0.68;
+}
+
+html.hud-dimmed #hud,
+html.hud-dimmed #touch-controls,
+html.hud-dimmed .chip,
+html.hud-dimmed #hud-objective,
+html.hud-dimmed .stick,
+html.hud-dimmed .tool-btn,
+html.hud-dimmed .action-btn {
+  transition-duration: var(--dim-in);
+}
+
+/* Touching anything cancels the dim instantly, whatever the game thinks the
+   player's speed is. :focus-within covers keyboard and pointer both. */
+#touch-controls:focus-within,
+#hud:focus-within {
+  --control-opacity: 1;
+  --chrome-opacity: 1;
+}
+
+/* ---------------------------------------------------------------------------
+   7. SETTINGS / PAUSE OVERLAY
+   ---------------------------------------------------------------------------
+   One screen. Opening it PAUSES the game, so this is the pause screen and the
+   settings screen at once — one fewer thing to find, and the big green Play
+   button is both "resume" and "close".
+--------------------------------------------------------------------------- */
+#settings-root {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-overlay);
+  pointer-events: none;
+}
+
+.set-scrim {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+  background: rgba(143, 160, 200, 0.42); /* Shadow Violet, never black */
+  backdrop-filter: blur(6px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 180ms var(--ease);
+}
+
+.set-scrim.is-open {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* "One screen" means ONE SCREEN OF CONTROLS — no sub-menus, no tabs, no
+   back-stack. It does not mean zero scrolling: seven rows do not fit in the
+   375px height of a phone held sideways, and shrinking them to fit would break
+   the 44px floor. So the panel is a fixed frame with a scrolling middle:
+   the ✕ and the Play button are pinned and can never scroll away. */
+.set-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100%);
+  max-height: 100%;
+  padding: 18px;
+  border-radius: var(--r-xl);
+  background: rgba(var(--panel-rgb), 0.97);
+  overflow: hidden;
+  transform: translateY(12px) scale(0.98);
+  transition: transform 200ms var(--ease);
+}
+
+.set-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* A soft fade at the bottom edge of the scroller — the "there is more below"
+   cue for a player who cannot read a scrollbar. Sticky, so it rides the bottom
+   of the visible area without needing a wrapper element or a magic offset. */
+.set-body::after {
+  content: "";
+  position: sticky;
+  bottom: 0;
+  display: block;
+  height: 24px;
+  margin-top: -24px;
+  background: linear-gradient(rgba(var(--panel-rgb), 0), rgba(var(--panel-rgb), 0.97));
+  pointer-events: none;
+}
+
+.set-scrim.is-open .set-panel {
+  transform: none;
+}
+
+.set-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding-right: calc(var(--tool-size) + 12px); /* room for the close button */
+}
+
+.set-head-icon {
+  font-size: var(--fs-xl);
+  text-rendering: auto;
+}
+
+.set-title {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 800;
+}
+
+/* ALWAYS the same corner, ALWAYS present, always 64px. This is the only way out
+   a child needs to learn, and it is identical on every overlay in the game. */
+.set-close {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  width: var(--tool-size);
+  height: var(--tool-size);
+  border: 0;
+  border-radius: var(--r-lg);
+  background: var(--c-blush);
+  color: var(--ink);
+  font-family: inherit;
+  cursor: pointer;
+  box-shadow:
+    0 0 0 var(--sticker-rim) rgba(var(--panel-rgb), 0.95),
+    0 0 0 calc(var(--sticker-rim) + var(--line-w)) var(--line),
+    0 var(--lip) 0 var(--lip-color),
+    var(--drop-soft);
+}
+
+.set-close .set-close-glyph {
+  font-size: calc(26px * var(--ui-scale));
+  font-weight: 900;
+  line-height: 1;
+}
+
+.set-close .set-close-word {
+  font-size: var(--fs-xs);
+  font-weight: 800;
+}
+
+.set-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+/* Wide enough for two columns: halves the scroll on a phone in landscape and
+   removes it entirely on a tablet or a desktop. The grown-ups row always spans
+   the full width — it is the one row that must not be mistaken for a toy. */
+@media (min-width: 660px) {
+  .set-grid {
+    grid-template-columns: 1fr 1fr;
   }
 
-  .hud-metric {
-    min-width: 78px;
-    padding: 7px 8px;
+  .set-row--adult {
+    grid-column: 1 / -1;
+  }
+}
+
+.set-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-lg);
+  background: rgba(var(--panel-alt-rgb), 0.75);
+  box-shadow: inset 0 0 0 var(--line-w-thin) var(--ink-faint);
+}
+
+.set-row-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(34px * var(--ui-scale));
+  font-size: calc(28px * var(--ui-scale));
+  text-rendering: auto;
+}
+
+.set-row-label {
+  flex: 1 1 8ch;
+  font-size: var(--fs-sm);
+  font-weight: 800;
+}
+
+.set-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* -- 5-step volume ladder. NOT a drag slider: precise dragging is exactly what
+      small hands are bad at. Five fat bars, each its own tap target, each a
+      different HEIGHT so the level reads as a staircase shape rather than as a
+      colour. ------------------------------------------------------------- */
+.vol-ladder {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+/* Each bar is its own tap target, so each bar is at least 44px WIDE as well as
+   tall — the staircase silhouette runs 46 -> 70px, which keeps the shape
+   information without any step dipping under the floor. */
+.vol-step {
+  width: 46px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: rgba(var(--panel-rgb), 0.9);
+  box-shadow: inset 0 0 0 2px var(--ink-faint);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.vol-step[data-step="1"] {
+  height: 46px;
+}
+.vol-step[data-step="2"] {
+  height: 52px;
+}
+.vol-step[data-step="3"] {
+  height: 58px;
+}
+.vol-step[data-step="4"] {
+  height: 64px;
+}
+.vol-step[data-step="5"] {
+  height: 70px;
+}
+
+.vol-step.is-on {
+  background: var(--c-grass);
+  box-shadow:
+    inset 0 0 0 2px var(--line),
+    0 3px 0 rgba(79, 158, 68, 0.85);
+}
+
+.vol-mute {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: 52px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: rgba(var(--panel-rgb), 0.9);
+  box-shadow: inset 0 0 0 2px var(--ink-faint);
+  font-size: calc(22px * var(--ui-scale));
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.vol-mute.is-on {
+  background: var(--c-strawberry);
+  box-shadow: inset 0 0 0 2px var(--line);
+}
+
+/* -- choice cards (motion, text size, language, handedness) --------------
+   Selected state is carried by THREE signals: a check glyph, a thicker outline
+   and a raised position. Colour is the fourth, not the first. */
+.set-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 84px;
+  min-height: 56px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: rgba(var(--panel-rgb), 0.94);
+  color: var(--ink);
+  font-family: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+  --lip: 4px;
+}
+
+.set-card-icon {
+  font-size: calc(24px * var(--ui-scale));
+  line-height: 1;
+  text-rendering: auto;
+}
+
+.set-card-label {
+  font-size: var(--fs-xs);
+  font-weight: 800;
+}
+
+.set-card[aria-pressed="true"] {
+  background: var(--c-butter);
+}
+
+.set-card[aria-pressed="true"]::before {
+  content: "✓";
+  position: absolute;
+  top: -8px;
+  right: -6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--c-grass);
+  box-shadow: 0 0 0 2px var(--line);
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 900;
+  line-height: 22px;
+  text-align: center;
+}
+
+/* The text-size cards show their own size, so the choice is legible without
+   reading the word. */
+.set-card--text-medium .set-card-icon {
+  font-size: calc(18px * var(--ui-scale));
+}
+.set-card--text-large .set-card-icon {
+  font-size: calc(24px * var(--ui-scale));
+}
+.set-card--text-huge .set-card-icon {
+  font-size: calc(32px * var(--ui-scale));
+}
+
+/* -- grown-ups row + parental gate --------------------------------------- */
+.set-row--adult {
+  background: rgba(255, 191, 160, 0.55); /* Sherbet Peach */
+  box-shadow: inset 0 0 0 var(--line-w-thin) var(--c-toffee);
+}
+
+.set-gate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.set-gate-q {
+  flex: 1 1 12ch;
+  font-size: var(--fs-md);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.set-gate-note {
+  flex: 1 1 100%;
+  font-size: var(--fs-xs);
+  color: var(--ink-soft);
+}
+
+.set-gate-option {
+  min-width: 64px;
+  min-height: var(--tap-min);
+  border: 0;
+  border-radius: var(--r-md);
+  background: rgba(var(--panel-rgb), 0.94);
+  box-shadow: inset 0 0 0 2px var(--line);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: var(--fs-md);
+  font-weight: 800;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.set-gate-option.is-wrong {
+  background: rgba(var(--panel-alt-rgb), 0.9);
+  opacity: 0.55;
+}
+
+.set-danger {
+  min-height: 56px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--c-strawberry);
+  box-shadow: inset 0 0 0 2px var(--line);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 800;
+  cursor: pointer;
+}
+
+/* -- the big Play (resume) button --------------------------------------- */
+.set-foot {
+  display: flex;
+  justify-content: center;
+  margin-top: 16px;
+}
+
+.set-play {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-width: 220px;
+  min-height: 68px;
+  padding: 0 28px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--c-grass);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: var(--fs-lg);
+  font-weight: 900;
+  cursor: pointer;
+  box-shadow:
+    0 0 0 var(--sticker-rim) rgba(var(--panel-rgb), 0.95),
+    0 0 0 calc(var(--sticker-rim) + var(--line-w)) var(--line),
+    0 var(--lip) 0 rgba(79, 158, 68, 0.9),
+    var(--drop);
+}
+
+.set-play-icon {
+  font-size: calc(28px * var(--ui-scale));
+}
+
+/* Short viewports (a phone held sideways): claw back every pixel of the
+   scrolling middle from the frame, without shrinking a single target. */
+@media (max-height: 480px) {
+  .set-scrim {
+    padding: 8px;
   }
 
-  #status-line {
-    min-width: min(148px, 48vw);
-    font-size: 0.72rem;
+  .set-panel {
+    padding: 12px;
   }
 
-  /* Both sticks plus the diamond have to share one phone width: at 375 CSS px
-     that is 88 + 125 + 88 = 301 inside 339 of usable width. The keycaps stay —
-     a tablet with a keyboard hits this branch too. */
+  .set-head {
+    margin-bottom: 8px;
+  }
+
+  .set-foot {
+    margin-top: 10px;
+  }
+
+  .set-play {
+    min-height: 60px;
+  }
+
+  .set-close {
+    top: 10px;
+    right: 10px;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   8. RESPONSIVE
+   ---------------------------------------------------------------------------
+   Four cases, in the order the audience actually holds the device:
+     8a phone LANDSCAPE  — the default posture for this game
+     8b phone PORTRAIT   — the tight one: 375px has to fit stick + cluster
+     8c tablet           — everything grows, controls move further into the
+                           corners because the thumbs are further apart
+     8d desktop / mouse  — controls become a quiet legend, not a target
+--------------------------------------------------------------------------- */
+
+/* Keycaps are pure clutter for a pre-reader on a touchscreen. Hidden whenever
+   the primary pointer is a finger; a tablet with a keyboard attached reports a
+   fine pointer and keeps them. */
+@media (pointer: coarse) {
+  .action-key,
+  .stick-label kbd {
+    display: none;
+  }
+}
+
+/* -- 8a phone landscape --------------------------------------------------
+   Keyed on SIZE, not on `pointer: coarse`. The project's own definition of
+   mobile (src/core/device.ts) is "coarse pointer OR narrow viewport", because a
+   headless capture at a phone size reports a fine pointer and would otherwise
+   get desktop metrics — and the canvas inspector captures exactly that way.
+   Two windowing cases that must not be caught: a tall narrow desktop window
+   (handled by the portrait branch's max-width) and a wide short one, which is
+   why this branch also caps the width. */
+@media (max-height: 480px) and (max-width: 950px) {
+  :root {
+    --gutter: 12px;
+    --stick-size: 128px;
+    --look-size: 76px;
+    --face-size: 62px;
+    --face-primary: 88px;
+    --face-cell: 66px;
+    --run-h: 50px;
+  }
+
+  /* Vertical room is the scarce thing here, not width: drop the objective's
+     second line and let the bubble shrink toward its icon. */
+  #hud-objective {
+    max-width: min(34ch, 40vw);
+    padding: 6px 12px;
+  }
+
+  .stick-label {
+    display: none; /* the shapes are learned in 10 seconds; the words are not */
+  }
+}
+
+/* -- 8b phone portrait ---------------------------------------------------
+   375px wide minus a 12px gutter each side = 351px of usable width.
+     stick 118 + gap 12 + cluster (3 x 62 = 186) = 316px. 35px to spare.
+   The camera nub cannot fit on that row, so in portrait the right cluster
+   becomes a COLUMN and the nub sits above the verbs, where the right thumb
+   reaches by sliding up rather than stretching across. ------------------- */
+@media (max-width: 560px) and (orientation: portrait) {
+  :root {
+    --gutter: 12px;
+    --stick-size: 118px;
+    --look-size: 68px;
+    --face-size: 58px;
+    --face-primary: 84px;
+    --face-cell: 62px;
+    --run-h: 48px;
+  }
+
+  #right-cluster {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 10px;
+  }
+
+  html[data-hand="left"] #right-cluster {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  /* Portrait has vertical room to spare: give the thumbs a taller resting
+     zone by lifting the whole control frame off the bottom edge. */
   #touch-controls {
-    right: max(12px, env(safe-area-inset-right));
-    left: max(12px, env(safe-area-inset-left));
+    bottom: calc(var(--safe-bottom) + 10px);
+  }
+
+  /* Three columns of HUD do not fit across 375px. Vitals and tools stay on the
+     top row; the objective drops to its own full-width row underneath. */
+  #hud {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  #hud-objective {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    justify-self: start;
+    max-width: 100%;
+  }
+
+  /* The currency word is the first thing to go — the coin and the number are
+     the message. */
+  .chip-name {
+    display: none;
+  }
+}
+
+/* -- 8c tablet -----------------------------------------------------------
+   A coarse pointer on a big screen. This one legitimately needs `coarse`: a
+   1024px desktop window is not a tablet and must not get 156px thumbsticks. */
+@media (pointer: coarse) and (min-width: 820px) and (min-height: 481px) {
+  :root {
+    --gutter: 26px;
+    --stick-size: 156px;
+    --look-size: 96px;
+    --face-size: 76px;
+    --face-primary: 108px;
+    --face-cell: 80px;
+    --tool-size: 72px;
+    --run-h: 62px;
+    --ui-base: 18px;
+  }
+
+  /* On a tablet the hands are further apart and the thumbs sit right in the
+     corners; pull the clusters outward so they land under them. */
+  #touch-controls {
+    right: calc(var(--safe-right) + 8px);
+    left: calc(var(--safe-left) + 8px);
+  }
+}
+
+/* -- 8d desktop / mouse --------------------------------------------------
+   The sticks and the cluster stay in the DOM (the visual test drives the move
+   stick, and they are the keyboard legend), but they step back so they are not
+   competing with the world for a player who is using WASD. Hovering brings any
+   of them back to full. */
+@media (hover: hover) and (pointer: fine) {
+  /* Set on :root, NOT on #touch-controls. A token declared on the element
+     itself shadows the inherited one, so `html.hud-dimmed` could never reach
+     it and the dim state silently did nothing on desktop. Declared here it
+     loses to html.hud-dimmed (0,1,1) on specificity, exactly as intended. */
+  :root {
+    --control-opacity: 0.72;
+  }
+
+  /* No thumb rests on these on a mouse machine, so the 0.68 touch floor does
+     not apply and they may recede further. Hover brings them straight back. */
+  html.hud-dimmed {
+    --control-opacity: 0.5;
+  }
+
+  #touch-controls:hover {
+    --control-opacity: 1;
+  }
+
+  .action-btn:hover,
+  .tool-btn:hover {
+    transform: translateY(-2px);
+  }
+}
+
+/* Very short and WIDE desktop windows (a laptop with the devtools open). The
+   phone-landscape branch caps out at 950px, so this covers the rest. Nothing
+   here drops below the 44px floor. */
+@media (max-height: 420px) and (min-width: 951px) {
+  :root {
+    --stick-size: 112px;
+    --look-size: 68px;
+    --face-size: 56px;
+    --face-primary: 78px;
+    --face-cell: 62px;
+    --run-h: 46px;
+  }
+
+  .stick-label {
+    display: none;
+  }
+}
+
+/* The lil-gui debug panel (only present with ?debug) autoplaces top-right,
+   straight on top of the Map and Menu buttons. Push it below them. */
+.lil-gui.autoPlace {
+  top: calc(var(--safe-top) + var(--tool-size) + 16px);
+  z-index: var(--z-hud);
+}
+
+/* ---------------------------------------------------------------------------
+   9. REDUCED MOTION AND FORCED COLOURS
+   ---------------------------------------------------------------------------
+   Honoured from BOTH sources: the OS preference and the in-game Motion setting
+   (html[data-motion="calm"]), because a child on a shared tablet cannot change
+   an OS setting but can tap a card in our own panel.
+
+   Note what is NOT removed: opacity cross-fades and the run speed-line RING.
+   Reduced motion means no vestibular triggers — spinning, sliding, scaling —
+   not "remove the feedback that tells you what state you are in".
+--------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+html[data-motion="calm"] .stick--move.is-running .stick-speedlines,
+html[data-motion="calm"] .set-panel {
+  animation: none;
+}
+
+html[data-motion="calm"] * {
+  transition-duration: 0.001ms !important;
+}
+
+/* Under reduced motion the ring cannot spin, so make it unmistakable while
+   standing still: solid double ring instead of a dashed one. */
+@media (prefers-reduced-motion: reduce) {
+  .stick--move.is-running .stick-speedlines {
+    border-style: double;
+    border-width: 8px;
+  }
+}
+
+html[data-motion="calm"] .stick--move.is-running .stick-speedlines {
+  border-style: double;
+  border-width: 8px;
+}
+
+@media (forced-colors: active) {
+  .sticker,
+  .chip,
+  .tool-btn,
+  .action-btn,
+  .stick,
+  .set-card,
+  .set-panel {
+    border: 2px solid CanvasText;
+    box-shadow: none;
   }
 }

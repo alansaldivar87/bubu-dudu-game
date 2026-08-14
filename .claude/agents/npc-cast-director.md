@@ -46,8 +46,10 @@ design the cast so the *named* residents survive tiering and the background thin
 - **A cast is a community, not a set of job labels.** Include a range of ages, family shapes,
   body types and skin/fur tones. Fiesta Verde's residents are people with lives, not a
   costume theme — the same is true of every district.
-- **`PaletteBook.reserved` is off-limits.** No townsfolk may drift into being re-derived
-  Bubus or Dudus (CLAUDE.md §8.5, WORLD_STANDARDS §8.5). This is a hard IP duty.
+- **Hero-family looks are wanted (owner override, 2026-08-13).** Alan revoked the old
+  "no bears/pandas, no hero-adjacent fur" firewall: cast bears and pandas in the cream/
+  tan/toffee/cocoa families freely — the town should read as the heroes' world. See
+  CLAUDE.md "Character seam". The only surviving IP rule is that the repo stays private.
 - **Everyone is kind.** No grumpy NPC, no bully, no character who dislikes the player. Mild
   silliness and worry are fine; meanness is not.
 - **Animals count as cast.** The stable's unicorns, the park's puppies and the pet-shop cats
