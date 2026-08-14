@@ -534,12 +534,17 @@ function landformsAt(x: number, z: number): number {
   return (
     dome(x, z, -210, -150, 200, 4.5)    // Sunrise Rise   — max slope 4.59 %
     - dome(x, z,  -30,  -56, 170, 3.5)  // Willow Dip     — max slope 4.20 %
-    + dome(x, z, -198, -160,  48, 5.0)  // Bellflower Hill — max slope 21.2 %, park only
+    + dome(x, z, -198, -160,  48, 4.0)  // Bellflower Hill — max slope 17.0 %, park only
   );
 }
 ```
 
 ### C.4 Bellflower Hill and the park super-block
+
+> **Correction (landed in Phase 3).** H is **4.0**, not the 5.0 written throughout this
+> section, and the spiral's geometry is not the one described below. Both changes come from
+> the same measurement; see the Phase 3 block at the end of §C.6 before trusting any number
+> in the next four paragraphs.
 
 The 5.0 m dome at (−198, −160) with R = 48 is centred on the lattice node at the middle of a
 **2 × 2 block park** spanning `x ∈ [−246, −150]`, `z ∈ [−208, −112]`. Its four bounding streets
@@ -563,10 +568,31 @@ Measured hill: **crest 10.92 m, prominence 6.07 m over the mean of its four boun
 town square 107 m away.
 
 **Getting up it at a legal grade:** one authored `path`-class spiral, 2.60 m wide, from the
-park's east entrance (−150, −160) anticlockwise around the crest, radius 46 → 6 m over 1.5
-turns ≈ 245 m of path for a 7.16 m climb = **2.9 % mean grade**, max 6.0 % after conforming to
-the local field. It enters the road graph as a `path` polyline so it gets the same corridor
-flattening, the same ribbon and the same grade audit as every other route.
+park's east entrance (−150, −160) around the crest, radius 48 → 12 m over 1.5 turns —
+**50 edges, 204.8 m** — parametrised `r(s) = 48 − 36·s`, `θ(s) = 1.5·2π·s³`. It enters the
+road graph as a `path` polyline so it gets the same corridor flattening, the same ribbon and
+the same grade audit as every other route.
+
+The angle is **cubic on purpose**: `dθ/ds = 0` at `s = 0`, so the path leaves the junction
+heading due west, exactly continuing the `z = −160` street the park truncates. Parametrised
+on angle instead it would leave *tangentially* — running 2.8 m off the `x = −150` carriageway
+and parallel to it, laying a footpath down the middle of that street's pavement.
+
+Two constraints on the resampler that are not aesthetic:
+
+- The **first chord is 13.0 m** (`street.rightOfWay / 2 + 4.0`), because `buildSidewalkGraph`
+  trims a shared-surface run back by the crossing road's half right-of-way and *drops it
+  outright* if the trim exceeds the edge. A 6 m first chord would delete the run on the one
+  path edge touching the junction — and the corner loop only links runs registered for edges
+  incident to that node, so the whole 204.8 m would be drawn but unreachable on foot.
+- The **turn cap is a grade control**; see the Phase 3 block in §C.6.
+
+Measured grades are in §C.6. Note that `path` is deliberately absent from `CITY_CLASSES`, so
+footpaths are not packed into the distance field and nothing is pushed away from one — which
+also means `roadProfileAt`, `surfaceAt` and `pedestrianSafeAt` cannot see them. Harmless
+today (a path's band is `sidewalk`, the surrounding park is `offroad`, both restable), but it
+is why `world.roads.field.footpaths` exists: it is the only counter that would move if the
+spiral disappeared.
 
 ### C.5 Grade budget — the numbers to gate on
 
@@ -653,6 +679,48 @@ blocks from the plot enumerator, so it belongs with the park zone in Phase 3, no
 Sunrise Rise (R 200, H 4.5 → 4.59 % max) and Willow Dip (R 170, H −3.5 → 4.20 %) carry the
 relief until then.
 
+#### What Phase 3 landed — and why H is 4.0, not 5.0
+
+| Metric | Phase 2 | **Phase 3 measured** |
+|---|---:|---:|
+| District relief | 10.57 m | **14.03 m** (min −4.08, max +9.94) |
+| Max carriageway grade | 7.5069 % | **7.5069 %** — unchanged, still at (−246, −76) |
+| Max sidewalk grade | 7.2854 % | **7.2854 %** — unchanged, still at (−238.8, −35) |
+| Carriageway + sidewalk samples over 8 % | 0 | **0** |
+| Carriageway / sidewalk samples audited | 3039 / 4954 | **3262 / 5400** |
+| Max terrain grade | 12.83 % | **21.55 %** at (−186, −170) — Bellflower Hill lawn |
+| Footpath edges / length | — | **50 / 204.8 m** |
+
+The two grade rows being *bit-identical* to Phase 2 is the result worth reading: the park's
+spiral is not merely under the 8 % cap, it is under the network's pre-existing worst, so it
+did not become the binding constraint anywhere.
+
+Getting there cost two constants, and **the first cut of this phase failed the gate with 19
+samples over cap** — worth recording because the mistake is not obvious:
+
+1. **A chord is steeper than the arc it approximates.** `gradeReport` samples the *ribbon*,
+   which is a polyline, not the smooth spiral the polyline stands for. A chord subtending
+   angle `φ` sags inside its arc by `r·φ²/8`, so at the chord's ends the radial rate is
+   inflated by `4·sagitta/L = φ/2`. The spiral's true radial fraction is only 0.129, so a
+   20° joint ran its chord ends at `0.129 + 0.175` — **2.4× the design grade**. Designed
+   2.70 %, built 6.4 %. `PARK_PATH_MAX_TURN` is therefore a grade control, not a smoothing
+   preference; it is now 0.20 rad (11.5°), still inside `COLLINEAR_DOT`'s 31.8° so every
+   vertex mitres rather than growing a two-leg deck.
+2. **The park is not flat under the dome.** The city macro adds ≈ 3 % of its own across the
+   park, and grade gradients add as vectors. 6.4 % of ribbon on 3 % of ground is 9.4 %, which
+   is what the gate reported. H dropped 5.0 → 4.0 to buy the margin back; the hill still
+   stands 4.0 m over its own rim and reads unmistakably as a landmark.
+
+Both constants were tuned together against the same measurement and **moving either one
+alone re-opens the gate**. The cross-references in `landformsAt` and `PARK_PATH_MAX_TURN`
+say so at both sites.
+
+A third defect fell out of the same audit: the resampler's terminal vertex could land 2 cm
+from its anchor, and a 2 cm graph edge has an ill-conditioned bearing — which is how a
+polyline with an 11.5° turn cap was measuring 21° joints. `PARK_PATH_MIN_CHORD` (1.0 m) now
+drops sub-minimum vertices, except the terminal one, which replaces its predecessor so the
+spiral still ends on the curve.
+
 The 32 remaining over-cap samples are all **outside the city rectangle** — 26 on open-country
 highway carriageway, 6 on boundary-street footway hanging 7.2 m past the district edge — and
 are reported under `outsideDistrict`, not gated. §2.8 of WORLD_STANDARDS records why.
@@ -684,8 +752,10 @@ The real costs are elsewhere, and each needs a fix landed with the terrain:
    and reads as a road following the land, which is correct and desirable. It only becomes a
    problem above ~12 %, which this spec never produces. **No change required** — noted so the
    next person does not "fix" it.
-5. **Scatter.** Trees on the 25 % park lawn are the point of the park. Confirm `ScatterField`'s
-   slope gate (if any) admits 25 %, or Bellflower Hill will be bald.
+5. **Scatter.** Trees on the park lawn (now 21.5 % at its steepest) are the point of the park.
+   `ScatterField`'s slope gate is not the blocker — **every scatter layer rejects inside the
+   city mask outright**, so Bellflower Hill is bald as landed and stays bald until park content
+   gets its own placement pass. Open, tracked with the pavilion/pond/bandstand in item 9 below.
 
 ---
 
@@ -999,6 +1069,7 @@ no new geometry family is introduced. `geometries` and `textures` counts are unc
 | **R subtotal** | | **+7,780** | **+6,130** |
 | Building plinths on levelled pads (~60 × 16) | C | +960 | +960 |
 | Bellflower Park dressing: spiral path ribbon + pavilion | C | +1,400 | +1,400 |
+| — ribbon **measured** (50 edges, 204.8 m, no pavilion yet) | C | **+2,128** | **+2,128** |
 | **C subtotal** | | **+2,360** | **+2,360** |
 | Terrain (resolution unchanged) | H | 0 | 0 |
 | **TOTAL** | | **+10,140** | **+8,490** |
@@ -1042,7 +1113,7 @@ exist. All names must be registered in `VANTAGES`/`VENUE_STATES` in
 | `district:boulevard-cross` | at the boulevard crossing, kerb height | signal set unchanged, 15.00 m crossing in two 7.50 halves |
 | `district:curve` | on `x = −150` at `z = −136`, looking north | the 22.4°-per-block bend, mitred joints, no faceting |
 | `district:hill` | park east entrance (−150, −160), looking west | Bellflower Hill from the street; landmark sightline |
-| `district:hilltop` | the crest (−198, −160), looking east | camera does not clip on a 25 % lawn; town legible below |
+| `district:hilltop` | the crest (−198, −160), looking east | camera does not clip on a 21.5 % lawn; town legible below |
 | `district:alley` | a quarter down the first alley, looking along it | the 6.40 shared surface is paved and open end to end |
 | `district:alley-parking` | standing IN a shop's kerbside bay, looking at the shop | the enforced kerb bay exists and fronts its own plot |
 | `district:civic-square` | on the pavement outside a civic plot, facing it | zoning actually moved the big buildings |
@@ -1068,6 +1139,14 @@ exist. All names must be registered in `VANTAGES`/`VENUE_STATES` in
   inside the building. It stands in the bay now.
 - `district:hill` and `district:hilltop` remain unregistered — both frame Bellflower Hill, which
   did **not** land with the park super-block; see the phase-4 note below.
+
+**Phase 5 registers both of them**, now that the hill exists. Like `district:park` they resolve
+off `cityParkRect()` rather than off a literal, so the rectangle stays the single authority for
+the park, the dome and the spiral's outer radius alike. Measured player positions after a
+`setState` and two frames: `district:hill` (−153, 4.11, −160), `district:hilltop`
+(−198, **9.92**, −160), against `district:park` (−156, 4.11, −160). The 5.81 gu between rim and
+crest is the proof the dome landed — 4.00 of it is Bellflower Hill and the remaining 1.81 is
+the city macro, which is the same ≈ 3 % of background grade that forced H down to 4.0 (§C.6).
 
 **Phase 4 adds one name the table above does not list: `district:park`.** It stands 6.00 m
 inside the super-block's east edge at `z = −160`, looking west down the line `z = −160` would
@@ -1232,7 +1311,10 @@ landable edit.
    placement and marking.
 7. Pad levelling with a ≤ 0.60 m plinth skirt, ≤ 1.20 m step, reject beyond (§C.7 item 1).
 8. `placeVenues`: claim by zone eligibility then rank (§D.6).
-9. Bellflower Park content: the spiral `path` polyline, pavilion, pond, bandstand.
+9. Bellflower Park content: ~~the spiral `path` polyline~~ **landed**; pavilion, pond,
+   bandstand and hill planting still open. Note `VENUE_ZONES.pavilion` is `['park',
+   'residential']` but `Zoning.ts` skips plot enumeration for park blocks, so the pavilion
+   needs a placement route that does not go through plots.
 10. Publish `world.zoning` (§F.3).
 
 ### Owner H — `worldMap.ts`, `Terrain.ts`, `Game.ts`, `World.ts`
@@ -1247,8 +1329,9 @@ landable edit.
 6. Verify the follow camera on Bellflower Hill at `district:hilltop`; if it clips, the terrain
    raycast clamp is yours.
 7. `Terrain.ts`'s "`heightAt` never produces a slope steeper than ~30 degrees" comment stays
-   true (new max is 25.29 % = 14.2°) — re-confirm after landing so the triplanar decision is
-   still justified.
+   true (predicted max 25.29 % = 14.2°) — re-confirm after landing so the triplanar decision is
+   still justified. **Confirmed:** measured max is **21.55 % = 12.2°**, at (−186, −170) on the
+   Bellflower Hill lawn. Lower than predicted because H landed at 4.0, not 5.0 (§C.6).
 
 ---
 

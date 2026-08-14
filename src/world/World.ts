@@ -70,10 +70,16 @@ export type WorldSubsystemStats = {
      * (a proxy for worst-case query cost); and how many queries have been
      * served since load. `profiles.arterial > 0` is the machine-readable proof
      * that the boulevards exist as their own class and not as wide streets.
+     *
+     * `footpaths` is reported separately because `path`-class edges are NOT
+     * packed into the field — nothing should be pushed away from a footpath the
+     * way it is pushed away from a carriageway. `footpaths.edges > 0` is the
+     * only counter that proves §C.9's park spiral survived a rebuild.
      */
     field: {
       segments: number;
       profiles: Record<'highway' | 'arterial' | 'street', number>;
+      footpaths: { edges: number; length: number };
       bucketMax: number;
       distanceQueries: number;
     };
