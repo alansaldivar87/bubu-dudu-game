@@ -150,7 +150,7 @@ interface AimedVantage {
  * spawn point: a state that does not visibly change the frame is the no-op hook
  * CLAUDE.md bans, and it bakes a wrong screenshot into a baseline.
  */
-const ZONING_STATES: Record<string, () => AimedVantage> = {
+const ZONING_STATES: Record<string, (world: World) => AimedVantage> = {
   // Standing a quarter of the way down a service alley, looking along it: the
   // 6.40 carriageway recedes between two rows of shopfront backs, with the
   // loading bays either side. Camera low (18° of pitch) — at the default 45°
@@ -231,6 +231,45 @@ const ZONING_STATES: Record<string, () => AimedVantage> = {
       // stops and grass starts — and the default 45° photographs the roofs of
       // the street wall behind instead.
       camera: { distance: 14, height: 6.5 },
+    };
+  },
+  // ART_BIBLE §7.3/§7.4: the roof-and-wall capture. The frame must contain at
+  // least two kit buildings, so it can be read for the two rules the district is
+  // gated on — neighbouring roofs differ in colour, neighbouring walls on one
+  // block do not.
+  //
+  // Aimed off the BUILT buildings rather than off a plot, unlike the four states
+  // above. One residential plot in five is deliberately left as a yard, so a
+  // plot-derived vantage has a real chance of framing grass and reporting a pass
+  // on a district whose façades never changed at all.
+  'district:facades': (world) => {
+    const kit = world.placedBuildings.filter((building) => building.kit !== 'procedural');
+    if (kit.length < 2) {
+      throw new Error("Test state 'district:facades': fewer than two kit buildings were placed");
+    }
+    // The most crowded one: its neighbours are what the roof rule is about.
+    let subject = kit[0];
+    let best = -1;
+    for (const building of kit) {
+      const neighbours = kit.filter(
+        (other) =>
+          other !== building && Math.hypot(other.x - building.x, other.z - building.z) < 20,
+      ).length;
+      if (neighbours > best) {
+        best = neighbours;
+        subject = building;
+      }
+    }
+    // `yaw` points a model's +Z at the street, so stepping out along it clears
+    // the building's own depth and lands on the pavement in front of it.
+    const step = subject.size.z / 2 + 9;
+    return {
+      x: subject.x + Math.sin(subject.yaw) * step,
+      z: subject.z + Math.cos(subject.yaw) * step,
+      look: { x: subject.x, z: subject.z },
+      // Back and up enough to hold a whole roof pitch plus its neighbours' —
+      // the roof is the subject here, which is the opposite of `district:park`.
+      camera: { distance: 20, height: 11 },
     };
   },
 };
@@ -800,7 +839,7 @@ export class Game {
           const vantage = VANTAGES[name];
           this.moveTo(vantage.x, vantage.z);
         } else if (name in ZONING_STATES) {
-          this.applyAimedVantage(ZONING_STATES[name]());
+          this.applyAimedVantage(ZONING_STATES[name](this.world));
         } else {
           throw new Error(
             `Unknown test state: '${name}'. Known states: ${this.stateNames().join(', ')}`,

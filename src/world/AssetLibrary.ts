@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
+import { ROLE_ROOF, ROLE_WALL, applyKitSurfaces, classifyKitSurfaces } from './KitSurfaces';
+
 const MODEL_ROOT = 'assets/models/kenney';
 
 // The city GLBs are not self-contained: all 76 of them point at the same
@@ -37,9 +39,29 @@ export type ModelAsset = {
   readonly uv: Float32Array | null;
   readonly index: Uint32Array;
   readonly triangles: number;
+  /**
+   * Per-vertex `ROLE_*` from `classifyKitSurfaces`; null for colour-baked kits.
+   *
+   * Computed once at bake time because it depends only on the model, never on
+   * where the model is placed — the same house classified 30 times would give
+   * the same answer 30 times.
+   */
+  readonly surface: Uint8Array | null;
   /** Local-space bounds, used to size props against the world and each other. */
   readonly size: THREE.Vector3;
   readonly min: THREE.Vector3;
+};
+
+/**
+ * What construction and colour one placed building wears, from `KitSurfaces.kitCode`.
+ *
+ * Passed at `add()` time rather than baked, because it is the *placement* that
+ * has an identity — §7.3's "roof colour changes per building" is meaningless if
+ * two instances of `building-house-a` are forced to agree.
+ */
+export type KitTrait = {
+  readonly roof: number;
+  readonly wall: number;
 };
 
 function usesVertexColor(kit: KitId): boolean {
@@ -402,6 +424,9 @@ export function assetFromGeometry(
     color: colors,
     uv: null,
     index: indices,
+    // Vertex-coloured, so there is no atlas cell to classify and no kit shader
+    // to feed. Procedural venue shells carry their own palette.
+    surface: null,
     triangles: indices.length / 3,
     size: box.max.clone().sub(box.min),
     min: box.min.clone(),
@@ -422,9 +447,11 @@ export class GeometryBatch {
   private readonly positions: number[] = [];
   private readonly normals: number[] = [];
   private readonly extras: number[] = [];
+  private readonly traits: number[] = [];
   private readonly indices: number[] = [];
   private vertexCount = 0;
   private triangleCount = 0;
+  private readonly traited = { roof: 0, wall: 0, plain: 0 };
 
   private readonly normalMatrix = new THREE.Matrix3();
   private readonly vector = new THREE.Vector3();
@@ -439,7 +466,27 @@ export class GeometryBatch {
     return this.triangleCount === 0;
   }
 
-  add(asset: ModelAsset, matrix: THREE.Matrix4): void {
+  /**
+   * Vertices of traited adds by role.
+   *
+   * Published rather than kept private because "the classifier found no wall on
+   * this kit" is silent otherwise: the buildings still render, still batch and
+   * still pass every budget row — they simply keep the atlas colour, which looks
+   * exactly like a material that has not been tuned yet. `plain` is windows,
+   * doors and trim and is *supposed* to be large.
+   */
+  get traitedVertices(): { roof: number; wall: number; plain: number } {
+    return { ...this.traited };
+  }
+
+  /**
+   * `trait` is what turns a model into a *building*: without it the geometry
+   * renders exactly as the kit authored it. Street furniture, planters and the
+   * skyline backdrop pass nothing and are therefore untouched by the roof and
+   * wall shader, which is what stops a tree's canopy — the dominant up-facing
+   * surface of its model — from being shingled.
+   */
+  add(asset: ModelAsset, matrix: THREE.Matrix4, trait?: KitTrait): void {
     const extra = this.mode === 'color' ? asset.color : asset.uv;
     if (!extra) {
       throw new Error(`Asset "${asset.id}" has no ${this.mode} data for this batch`);
@@ -466,6 +513,24 @@ export class GeometryBatch {
       for (let i = 0; i < count * 3; i += 1) this.extras.push(extra[i]);
     } else {
       for (let i = 0; i < count * 2; i += 1) this.extras.push(extra[i]);
+
+      // Always written, even for un-traited adds: one material draws the whole
+      // batch, so every vertex in it has to carry the attribute the program
+      // declares. Role 0 is the "leave this alone" path.
+      const surface = trait ? asset.surface : null;
+      for (let i = 0; i < count; i += 1) {
+        const role = surface ? surface[i] : 0;
+        if (role === ROLE_ROOF) {
+          this.traits.push(ROLE_ROOF, trait!.roof);
+          this.traited.roof += 1;
+        } else if (role === ROLE_WALL) {
+          this.traits.push(ROLE_WALL, trait!.wall);
+          this.traited.wall += 1;
+        } else {
+          this.traits.push(0, 0);
+          if (trait) this.traited.plain += 1;
+        }
+      }
     }
 
     for (let i = 0; i < asset.index.length; i += 1) {
@@ -490,6 +555,10 @@ export class GeometryBatch {
       geometry.setAttribute('color', new THREE.BufferAttribute(Float32Array.from(this.extras), 3));
     } else {
       geometry.setAttribute('uv', new THREE.BufferAttribute(Float32Array.from(this.extras), 2));
+      geometry.setAttribute(
+        'kitTrait',
+        new THREE.BufferAttribute(Float32Array.from(this.traits), 2),
+      );
     }
     geometry.setIndex(
       new THREE.BufferAttribute(
@@ -561,8 +630,18 @@ export class AssetLibrary {
       material,
       usesVertexColor(kit)
         ? { rimStrength: 0.35, roughRange: [0.58, 0.84] }
-        : { toonMix: 0.42, rimStrength: 0.26, satBoost: 1.28, roughRange: [0.42, 0.86] },
+        : {
+            toonMix: 0.42,
+            rimStrength: 0.26,
+            satBoost: 1.28,
+            roughRange: [0.42, 0.86],
+            // The kit patch adds an attribute and three varyings on top of the
+            // grade, so its source is a different program from the plain grade
+            // and must not share the plain grade's cache key.
+            key: 'cuteGrade|kit',
+          },
     );
+    if (!usesVertexColor(kit)) applyKitSurfaces(material);
     this.materials.set(kit, material);
     return material;
   }
@@ -678,14 +757,20 @@ export class AssetLibrary {
       throw new Error(`Model "${kit}/${id}" contained no meshes`);
     }
 
+    const position = Float32Array.from(positions);
+    const normal = Float32Array.from(normals);
+    const uv = wantsColor ? null : Float32Array.from(extras);
+    const index = Uint32Array.from(indices);
+
     return {
       id,
       kit,
-      position: Float32Array.from(positions),
-      normal: Float32Array.from(normals),
+      position,
+      normal,
       color: wantsColor ? Float32Array.from(extras) : null,
-      uv: wantsColor ? null : Float32Array.from(extras),
-      index: Uint32Array.from(indices),
+      uv,
+      index,
+      surface: uv ? classifyKitSurfaces(position, normal, uv, index) : null,
       triangles,
       size: max.clone().sub(min),
       min: min.clone(),
