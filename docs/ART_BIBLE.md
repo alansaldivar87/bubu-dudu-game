@@ -693,6 +693,25 @@ Hard constraints on every non-hero character:
 | Butterflies / fireflies | butterflies at noon, fireflies at dusk, instanced billboards, ≤ 200 |
 | Rule | animals use the same toon ramp and espresso line as the characters. An animal rendered with world materials will read as a prop |
 
+### 10.4 Blink (one blink for the whole cast)
+
+Blinking is what separates a plushie from a puppet, and it is the cheapest aliveness
+cue in §9's checklist. There is exactly **one** blink in the game — the heroes, the
+ninety townsfolk and the fleet all read the same closed-form curve from
+[src/characters/blink.ts](../src/characters/blink.ts). Three separate curves would
+drift apart and the street would read as three different games, which is the same
+mistake §10.1 was written to undo.
+
+| Rule | Value |
+|---|---|
+| Cadence | one blink per **4.2 s** window, jittered inside it; 16% of blinks are doubles at a 0.13 s gap |
+| Shape | 0.055 s down, 0.03 s hold, 0.1 s up — **0.185 s total**, so a random frame catches a lid about 4% of the time |
+| Geometry | **no lid mesh.** The eye squashes to `LID_FLOOR` 0.16 of its height and spreads 12% wider, about the eye's own centre |
+| De-phasing | golden-ratio stride on the agent index, never a uniform draw — neighbours on a pavement are consecutive indices, and two people blinking in lockstep on one bench reads as a bug |
+| Determinism | stateless: `blinkLid(clock, phase)` with a murmur3 hash, so it neither owns RNG state nor perturbs `NpcDirector`'s per-agent stream. Clocks are integrated on `delta`, never read off `elapsed`, so a `--freeze` capture holds the lid it caught |
+| Cost | heroes: a scale on an existing mesh. Townsfolk: one branch in `npcTransform`, driven by `aFlags.w`. Vehicles: the eyes are a second geometry in the **same** `BatchedMesh`, blinked through the per-instance matrix — **zero extra draw calls** for all three |
+| Proving it | `__THREE_GAME_TEST_HOOKS__.setBlinkLid(0 \| 1 \| null)` pins every eyelid in the district at once. 0.185 s in 4.2 s is not something a screenshot can catch by waiting |
+
 ---
 
 ## 11. Reference discipline (IP — non-negotiable)
@@ -759,3 +778,4 @@ layout and scatter jitter. Capture with `--freeze`.
 | Date | Change | By |
 |---|---|---|
 | 2026-08-12 | Initial art bible. Scale contract, palette, hybrid grade recipe, Neutral tone mapping, analytic sky, street ROW re-split, density checklist. | art director |
+| 2026-08-13 | §10.4 Blink — one shared closed-form curve for heroes, townsfolk and fleet, at zero extra draw calls. | art director |
