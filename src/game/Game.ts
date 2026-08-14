@@ -25,6 +25,7 @@ import {
   roadProfileAt,
   walkwayOffset,
 } from '../world/RoadNetwork';
+import { cityBlocks, cityPlots, zoningReport } from '../world/Zoning';
 import { CITY, WORLD, gradeReport, surfaceAt } from '../world/worldMap';
 
 /** The whole heightfield is walkable; only the terrain edge is out of bounds. */
@@ -116,6 +117,93 @@ const VANTAGES: Record<string, { x: number; z: number }> = {
   'physics-playground': { x: CITY.centerX - 12.8, z: CITY.centerZ },
   // Just south-east of MALLET_SPOT, so the spinning mallet fills the frame.
   mallet: { x: -4.5, z: 39.5 },
+};
+
+/**
+ * A vantage that aims: where the pair stands, and what the camera must face.
+ *
+ * The default chase offset is `(0, 9.5, 9.5)` — 45° of pitch, looking down the
+ * −Z axis. Every zoning subject here is a ground-level thing (a 6.40 alley, a
+ * 2.20 kerb bay) that a 45° camera photographs as roofs, and three of them sit
+ * on whichever side of the player the lattice happened to put them, not on −Z.
+ * So a zoning vantage carries `look` and `camera` and the state applies both:
+ * the frame is aimed at the subject rather than at wherever the rig was left.
+ */
+interface AimedVantage {
+  readonly x: number;
+  readonly z: number;
+  /** World point the camera is placed to face across the player. */
+  readonly look: { x: number; z: number };
+  /** Ground distance from player to camera, and camera height above the player. */
+  readonly camera: { distance: number; height: number };
+}
+
+/**
+ * Vantages that zoning has to answer for (§F.1).
+ *
+ * These are functions, not literals, for two reasons. They resolve at
+ * `setState` time so this module never touches `Zoning` — and through it
+ * `worldMap` — while it is still initialising, which is the circular-import
+ * trap documented at the top of `RoadNetwork.ts`. And each one throws when
+ * zoning produced nothing to look at, rather than silently leaving you at the
+ * spawn point: a state that does not visibly change the frame is the no-op hook
+ * CLAUDE.md bans, and it bakes a wrong screenshot into a baseline.
+ */
+const ZONING_STATES: Record<string, () => AimedVantage> = {
+  // Standing a quarter of the way down a service alley, looking along it: the
+  // 6.40 carriageway recedes between two rows of shopfront backs, with the
+  // loading bays either side. Camera low (18° of pitch) — at the default 45°
+  // the two roofs either side close over the corridor and eat the frame.
+  'district:alley': () => {
+    const block = cityBlocks().find((candidate) => candidate.alley);
+    if (!block?.alley) {
+      throw new Error("Test state 'district:alley': zoning produced no alleys");
+    }
+    const { ax, az, bx, bz } = block.alley;
+    return {
+      x: ax + (bx - ax) * 0.25,
+      z: az + (bz - az) * 0.25,
+      look: { x: ax + (bx - ax) * 0.95, z: az + (bz - az) * 0.95 },
+      camera: { distance: 11, height: 3.6 },
+    };
+  },
+  // Standing IN the kerbside bay, looking back at the shop that owns it, so the
+  // frame reads bay → pavement → shopfront in that order. The first draft stood
+  // at the midpoint of plot centre and bay, which is inside the building: the
+  // capture was a blue wall from above and showed nothing it claimed to.
+  'district:alley-parking': () => {
+    const plot = cityPlots().find((candidate) => candidate.zone === 'commercial' && candidate.kerbBay);
+    if (!plot?.kerbBay) {
+      throw new Error("Test state 'district:alley-parking': no commercial plot has a kerbside bay");
+    }
+    return {
+      x: plot.kerbBay.x,
+      z: plot.kerbBay.z,
+      look: { x: plot.x, z: plot.z },
+      // 8 up rather than 5: at 5 the frame looked straight down the street to the
+      // downtown towers and drew 848 k triangles, over the 750 k desktop budget.
+      // The extra pitch drops the far horizon out of frame without losing the bay.
+      camera: { distance: 11, height: 8 },
+    };
+  },
+  // The civic core, from the pavement rather than from inside it: `yaw` points a
+  // plot's model +Z at the street, so stepping half the plot depth plus a
+  // pavement out along that heading puts the whole frontage in frame.
+  'district:civic-square': () => {
+    const plot = cityPlots().find(
+      (candidate) => candidate.zone === 'civic' && !candidate.highwayBlocked,
+    );
+    if (!plot) {
+      throw new Error("Test state 'district:civic-square': zoning produced no buildable civic plot");
+    }
+    const step = plot.depth / 2 + 8;
+    return {
+      x: plot.x + Math.sin(plot.yaw) * step,
+      z: plot.z + Math.cos(plot.yaw) * step,
+      look: { x: plot.x, z: plot.z },
+      camera: { distance: 15, height: 8 },
+    };
+  },
 };
 
 /**
@@ -575,6 +663,26 @@ export class Game {
     this.world.updatePresentation(this.frameContext(0, this.reducedMotion ? 0 : this.elapsed, true));
   }
 
+  /**
+   * Teleports the pair AND swings the chase camera to face the vantage's subject.
+   *
+   * The rig stores its offset in polar form, so the offset vector doubles as the
+   * heading: putting the camera on the far side of the player from `look` is the
+   * same as aiming the frame at `look`. Order matters — `setOffset` first, then
+   * `moveTo`, because `moveTo`'s `snapTo` reads the offset that is current.
+   */
+  private applyAimedVantage(vantage: AimedVantage): void {
+    const dx = vantage.x - vantage.look.x;
+    const dz = vantage.z - vantage.look.z;
+    const length = Math.hypot(dx, dz);
+    // A degenerate look point would collapse the offset to (0, h, 0), which the
+    // rig reads as yaw 0 — silently the default heading, i.e. an unaimed frame.
+    if (length < 1e-3) throw new Error('Aimed vantage: look point coincides with the stand point');
+    const scale = vantage.camera.distance / length;
+    this.cameraRig.setOffset(dx * scale, vantage.camera.height, dz * scale);
+    this.moveTo(vantage.x, vantage.z);
+  }
+
   private render(): void {
     this.renderer.render(this.scene, this.camera);
   }
@@ -609,6 +717,7 @@ export class Game {
       'complete',
       'traffic-demo',
       ...Object.keys(VANTAGES),
+      ...Object.keys(ZONING_STATES),
       ...Object.keys(VENUE_STATES),
     ];
   }
@@ -661,6 +770,8 @@ export class Game {
         else if (name in VANTAGES) {
           const vantage = VANTAGES[name];
           this.moveTo(vantage.x, vantage.z);
+        } else if (name in ZONING_STATES) {
+          this.applyAimedVantage(ZONING_STATES[name]());
         } else {
           throw new Error(
             `Unknown test state: '${name}'. Known states: ${this.stateNames().join(', ')}`,
@@ -679,6 +790,9 @@ export class Game {
       // 8.00 m central difference, 1 m spacing, every carriageway and both
       // footway centre lines — so the 8 % cap is a measured claim, not a hope.
       gradeReport: () => gradeReport(),
+      // §F.2: zoning is a pure function of the lattice, so this hook answers
+      // before — and independently of — anything the city places.
+      zoningReport: () => zoningReport(),
       setNpcCount: (count: number) => {
         this.world.setNpcRenderBudget(count);
       },

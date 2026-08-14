@@ -294,6 +294,22 @@ approaching driver's point of view.
     |   verge    | 3.20      | 3.20       |   verge    |
 ```
 
+**A `lane` is a real road in the graph, and a commercial block's service alley IS one.** It is
+not a decorative strip: it inherits the ribbon, the distance field, the collision and the
+diagnostics from the same code every other class uses, which is why `world.roads.field.profiles`
+reports `lane: N` and `world.zoning.alleys` reports the same N. Consequences that bind:
+
+- **`lane` travel surface is pedestrian-safe.** A shared surface is a shared surface by §2.1's
+  own definition; treating it as a carriageway tells NPCs the alley is a place to get run over,
+  and they refuse to enter it. `pedestrianSafeAt` returns true for `travel` on a `lane`.
+- **`lane` edges emit sidewalk-graph nodes along the centre line** at the standard 4.00 m
+  spacing with crossing code `CROSS_NONE`, even though `curbHeight` is 0. Without this the alley
+  gets no walk nodes and townsfolk route around the block instead of through it.
+- **A loading bay parks ON the 6.40 surface**, leaving 4.20 m of clear passing width — wider
+  than a §2.2 travel lane, at the 3.5 m/s cap. This is why an alley never needs widening.
+- **At least one bay per alley is forced empty.** An alley that reads as blocked is an alley a
+  five-year-old will not enter, so occupancy is never allowed to roll 100 %.
+
 **Path (`path`) — pedestrian only, 2.60 wide, gravel or kit stone, grade ≤ 8%, no curb.**
 
 ### 2.2 Road classes
@@ -655,6 +671,21 @@ Existing hooks MUST be kept. These changes and additions are mandatory:
 A state that does not visibly change the frame is a **no-op hook** and is banned by
 CLAUDE.md — it produces flaky baselines.
 
+**A state that frames the wrong thing is the same failure.** Two rules, both learned the hard
+way by the zoning vantages:
+
+- **Derive the subject, do not author its coordinates.** A hard-coded point goes stale the
+  moment the lattice or the zoning changes, and it goes stale silently — the capture still
+  succeeds, it just photographs somebody's lawn. Resolve from the live data at `setState` time
+  and **throw** when there is nothing to look at.
+- **Aim the camera.** The default chase offset is 45° of pitch looking down −Z, which
+  photographs anything at ground level as roofs, and the subject is rarely on −Z. A state whose
+  subject is a surface — a lane, a kerb bay, a frontage — must set the rig offset so the camera
+  sits on the far side of the player from what it claims to show.
+
+Namespaced state names use `:`, which on NTFS opens an **alternate data stream** when it reaches
+a path. Any harness that builds a filename from a state name MUST sanitise it.
+
 ### 5.3 Diagnostics (`window.__THREE_GAME_DIAGNOSTICS__`)
 
 `WorldStats` (`World.ts:15-26`), `publishDiagnostics` (`Game.ts:324-355`) and
@@ -672,6 +703,7 @@ Every new system MUST publish:
 | `world.critters` | `alive`, `flocks`, `drawCalls`, `triangles` |
 | `world.grass` | `instances`, `visibleTiles`, `drawCalls`, `triangles`, `density` |
 | `world.sky` | `pmremRebuilds`, `sunElevation`, `hour` |
+| `world.zoning` | `blocks`, `civic`, `commercial`, `residential`, `park`, `plots`, `commercialPlots`, `downgraded`, `violations`, `kerbBays`, `alleyBays`, `alleys`, `highwayVetoed`, `civicPromoted`, `highwayBlocked` — a pure function of the lattice, so it is published **beside** `world.city`, not inside it, and answers whether or not the kit models have streamed in |
 | `physics` | `stepIndex`, `substepsLastFrame`, `grounded`, `verticalVelocity`, `stepUps`, `colliders`, `queries` |
 | `world.ready` | unchanged — but see 5.4 |
 

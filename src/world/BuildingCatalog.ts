@@ -145,26 +145,36 @@ export const COMMERCIAL_BUILDING_IDS: readonly string[] = [
 /**
  * The whole point of the catalogue: **pick to fit, never shrink to fit.**
  *
- * Returns the entries whose larger horizontal dimension fits `allowance` at the
- * fixed 7.50 scale, ordered largest first so a caller that wants presence can
- * take the head of the list and a caller that wants variety can index into it.
- * An empty result means "this cell cannot hold this role" — the correct answer is
- * to place something else or leave a yard, not to place a miniature.
+ * Returns the entries that fit `frontage` x `depth` at the fixed 7.50 scale,
+ * ordered largest first so a caller that wants presence can take the head of the
+ * list and a caller that wants variety can index into it. An empty result means
+ * "this plot cannot hold this role" — the correct answer is to place something
+ * else or leave a yard, not to place a miniature.
+ *
+ * The two axes are not interchangeable and used to be: the old signature took one
+ * `allowance` and tested `max(width, depth)` against it, which is the fit test for
+ * a SQUARE plot. Zoning's commercial strips are 13.25 x 11.00 (§D.3) — measuring
+ * both dimensions against 11.00 would have thrown away every model between the
+ * two numbers, and measuring both against 13.25 would have pushed back walls
+ * 2.25 into the service alley. A model's `width` runs along the frontage because
+ * its +Z faces the street; `depth` runs street to alley.
  */
 export function fittingEntries(
   catalog: readonly KitEntry[],
-  allowance: number,
+  frontage: number,
+  depth: number,
 ): readonly KitEntry[] {
-  return catalog.filter((item) => Math.max(item.width, item.depth) <= allowance);
+  return catalog.filter((item) => item.width <= frontage && item.depth <= depth);
 }
 
 /** Deterministic pick from a fit-filtered list; null when nothing fits. */
 export function pickFitting(
   catalog: readonly KitEntry[],
-  allowance: number,
+  frontage: number,
+  depth: number,
   roll: number,
 ): KitEntry | null {
-  const options = fittingEntries(catalog, allowance);
+  const options = fittingEntries(catalog, frontage, depth);
   if (options.length === 0) return null;
   return options[Math.min(options.length - 1, Math.floor(roll * options.length))];
 }

@@ -327,7 +327,11 @@ async function main() {
   await page.waitForTimeout(args.wait);
 
   const mode = args.mobile ? 'mobile' : 'desktop';
-  const baseName = args.state ? `${mode}-${args.state}` : mode;
+  // State names are namespaced with ':' (`district:alley`). On NTFS a colon in a
+  // path opens an ALTERNATE DATA STREAM, so `desktop-district:alley.png` silently
+  // wrote the PNG into a hidden stream on a zero-byte file called
+  // `desktop-district` — the capture "succeeded" and left nothing openable behind.
+  const baseName = args.state ? `${mode}-${args.state.replace(/[^A-Za-z0-9._-]+/g, '-')}` : mode;
   const gpu = await readGpuInfo(page);
   const result = await sampleCanvas(page, mode);
   const screenshotPath = path.join(args.out, `${baseName}.png`);

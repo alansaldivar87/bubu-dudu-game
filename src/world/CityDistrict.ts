@@ -22,15 +22,10 @@ import {
   type VenueRegistry,
   type VenueSlot,
 } from './VenueCatalogue';
-import {
-  CITY,
-  CITY_STREETS,
-  WORLD,
-  heightAt,
-  highwayDistanceAt,
-  roadDistanceAt,
-} from './worldMap';
+import { CITY, CITY_STREETS, WORLD, heightAt, roadDistanceAt } from './worldMap';
 import { cityLineClass, roadProfile } from './RoadNetwork';
+import { SEED_OFFSET } from './seeds';
+import { cityPlots, downtownRadius, type ZonedPlot } from './Zoning';
 
 /**
  * The city district.
@@ -126,33 +121,18 @@ function sidewalkHalfFor(axis: 'x' | 'z', value: number): number {
 }
 
 /**
- * Half the highway right-of-way (§1.6: 16.8), measured from its centre-line —
- * the keep-out band around the highway where it crosses the lattice.
+ * Keep a hand's breadth of plot around a model so nothing kisses the kerb.
+ *
+ * Applied to the FRONTAGE only. A plot's depth already ends on the rear boundary
+ * — the alley verge on a commercial strip — and shaving another 6 % off it would
+ * cost a shopfront row its two deepest models for no gain a player can see.
  */
-const HIGHWAY_PLOT_CLEARANCE = 8.4;
-
-/**
- * Target plot sizes (§1.7). A suburban cell of 15.00 swallows the widest house in
- * the kit (13.71) with 1.29 to spare; a downtown cell of 30.00 swallows the widest
- * commercial block (17.40) and every tower.
- */
-const TARGET_CELL_SUBURBAN = 15.0;
-const TARGET_CELL_DOWNTOWN = 30.0;
-/** Keep a hand's breadth of plot around a model so nothing kisses the kerb. */
 const CELL_MARGIN = 0.94;
 /**
  * A venue may overhang its plot by 1.20 each side onto the 3.60 sidewalk, leaving
  * 2.40 walkable — comfortably over the 1.42 minimum passable gap.
  */
 const VENUE_OVERHANG = 2.4;
-/**
- * §1.7 asks for 96.00. Taken literally against the *current* 96x80 half-extents it
- * would swallow the whole lattice (the furthest block centre is 93.3 out) and make
- * every block downtown — the uniformity that made the map read as one grey grid.
- * Derived instead, it lands on exactly 96.00 at the §1.7 map size and leaves an
- * outer suburban ring at the current one.
- */
-const DOWNTOWN_RADIUS = Math.min(96, 0.55 * Math.hypot(CITY.halfX, CITY.halfZ));
 /** One plot in six is held back from the venues so the kit still gets a look-in. */
 const KIT_RESERVE_STRIDE = 6;
 /** Interiors built up front, so the town centre is furnished in a cold screenshot. */
@@ -173,8 +153,8 @@ export type CityDiagnostics = {
   venuesPlaced: number;
   venuesUnplaced: readonly string[];
   kitBuildings: number;
-  /** Smallest plot allowance the placer had to work with. */
-  minAllowance: number;
+  /** Smallest buildable frontage the placer had to work with. */
+  minFrontage: number;
   /** Tallest thing standing in the district, world units. */
   tallest: number;
   interiorTriangles: number;
@@ -202,32 +182,13 @@ type SectorBatches = {
   venue: GeometryBatch;
 };
 
-type Plot = {
-  x: number;
-  z: number;
-  yaw: number;
-  /** Smaller of the two cell dimensions — what a footprint has to fit inside. */
-  cell: number;
-  downtown: boolean;
-  sector: number;
-  rank: number;
-  seed: number;
-};
-
-/** Yaw that turns a model's +Z front towards (dx, dz), snapped to the grid. */
-function faceYaw(dx: number, dz: number): number {
-  if (Math.abs(dx) >= Math.abs(dz)) return dx >= 0 ? Math.PI / 2 : -Math.PI / 2;
-  return dz >= 0 ? 0 : Math.PI;
-}
-
-function cellHash(bx: number, bz: number, cx: number, cz: number): number {
-  let hash = 2166136261;
-  for (const value of [bx, bz, cx, cz]) {
-    hash ^= value + 0x9e3d;
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash >>> 0;
-}
+/**
+ * Plot enumeration moved to `Zoning.ts` when the district stopped being a
+ * uniform grid (§D). It has to live there rather than here: the service alleys
+ * are derived from the same block table, and `RoadNetwork` needs them before the
+ * city builds anything.
+ */
+type Plot = ZonedPlot;
 
 function sectorOf(x: number, z: number): number {
   return (x < CITY.centerX ? 0 : 1) + (z < CITY.centerZ ? 0 : 2);
@@ -285,72 +246,20 @@ export function buildCity(library: AssetLibrary): CityOutput {
     venuesPlaced: 0,
     venuesUnplaced: [],
     kitBuildings: 0,
-    minAllowance: Infinity,
+    minFrontage: Infinity,
     tallest: 0,
     interiorTriangles: 0,
     drawCalls: 0,
   };
 
-  // --- 1. Enumerate plots from the live lattice ------------------------------
+  // --- 1. Take the plots from zoning -----------------------------------------
 
-  const plots: Plot[] = [];
   const { x: streetsX, z: streetsZ } = CITY_STREETS;
-
-  for (let bz = 0; bz < streetsZ.length - 1; bz += 1) {
-    for (let bx = 0; bx < streetsX.length - 1; bx += 1) {
-      const x0 = streetsX[bx] + setbackFor('x', streetsX[bx]);
-      const x1 = streetsX[bx + 1] - setbackFor('x', streetsX[bx + 1]);
-      const z0 = streetsZ[bz] + setbackFor('z', streetsZ[bz]);
-      const z1 = streetsZ[bz + 1] - setbackFor('z', streetsZ[bz + 1]);
-      const interiorX = x1 - x0;
-      const interiorZ = z1 - z0;
-      if (interiorX < 6 || interiorZ < 6) continue;
-
-      const blockCentreX = (x0 + x1) / 2;
-      const blockCentreZ = (z0 + z1) / 2;
-      const downtown =
-        Math.hypot(blockCentreX - CITY.centerX, blockCentreZ - CITY.centerZ) < DOWNTOWN_RADIUS;
-      const target = downtown ? TARGET_CELL_DOWNTOWN : TARGET_CELL_SUBURBAN;
-      const cellsX = Math.max(1, Math.min(3, Math.round(interiorX / target)));
-      const cellsZ = Math.max(1, Math.min(3, Math.round(interiorZ / target)));
-      const cellX = interiorX / cellsX;
-      const cellZ = interiorZ / cellsZ;
-      const single = cellsX === 1 && cellsZ === 1;
-
-      for (let cz = 0; cz < cellsZ; cz += 1) {
-        for (let cx = 0; cx < cellsX; cx += 1) {
-          const centreX = x0 + (cx + 0.5) * cellX;
-          const centreZ = z0 + (cz + 0.5) * cellZ;
-          // A cell in a subdivided block faces out of the block; a block that *is*
-          // one cell faces the middle of town, so from the town square you are
-          // looking at shopfronts and not at back walls.
-          // The highway climbs through the lattice on its way north (see
-          // HIGHWAYS in RoadNetwork.ts): a plot its right-of-way intrudes
-          // into stays a yard. Half the cell diagonal is the farthest any
-          // footprint corner can sit from the plot centre.
-          const halfDiagonal = Math.hypot(cellX, cellZ) / 2;
-          if (highwayDistanceAt(centreX, centreZ) < halfDiagonal + HIGHWAY_PLOT_CLEARANCE) {
-            diagnostics.plotsSkipped += 1;
-            continue;
-          }
-          const yaw = single
-            ? faceYaw(CITY.centerX - centreX, CITY.centerZ - centreZ)
-            : faceYaw(centreX - blockCentreX, centreZ - blockCentreZ);
-          plots.push({
-            x: centreX,
-            z: centreZ,
-            yaw,
-            cell: Math.min(cellX, cellZ),
-            downtown,
-            sector: sectorOf(centreX, centreZ),
-            rank: Math.hypot(centreX - CITY.centerX, centreZ - CITY.centerZ),
-            seed: cellHash(bx, bz, cx, cz),
-          });
-        }
-      }
-    }
-  }
-
+  // A plot the highway right-of-way intrudes into stays a yard — half the plot
+  // diagonal from the centre is the farthest any footprint corner can reach, and
+  // zoning has already measured it.
+  const plots: Plot[] = cityPlots().filter((plot) => !plot.highwayBlocked);
+  diagnostics.plotsSkipped += cityPlots().length - plots.length;
   plots.sort((a, b) => a.rank - b.rank);
   diagnostics.plots = plots.length;
 
@@ -364,14 +273,21 @@ export function buildCity(library: AssetLibrary): CityOutput {
       x: plot.x,
       z: plot.z,
       yaw: plot.yaw,
-      allowance: plot.cell + VENUE_OVERHANG,
+      // The overhang buys depth, not frontage: a venue leans out over the
+      // pavement in front of it, never sideways into its neighbour. On a
+      // commercial strip it buys nothing at all — the rear boundary there is the
+      // service alley's verge, and 1.20 of back wall hanging into a 6.40 lane is
+      // a wall across the only route a delivery van has (§D.4).
+      frontage: plot.frontage,
+      depth: plot.depth + (plot.zone === 'commercial' ? 0 : VENUE_OVERHANG),
+      zone: plot.zone,
       rank: plot.rank,
     };
     slotToPlot.set(slot, plot);
     offered.push(slot);
   });
 
-  const venueResult = placeVenues(offered, createSeededRandom(WORLD.seed + 4201));
+  const venueResult = placeVenues(offered, createSeededRandom(WORLD.seed + SEED_OFFSET.venues));
   diagnostics.venuesPlaced = venueResult.placements.length;
   diagnostics.venuesUnplaced = venueResult.unplaced;
 
@@ -400,7 +316,7 @@ export function buildCity(library: AssetLibrary): CityOutput {
     colliders.push(...placement.venue.colliders);
     const height = wallHeight(spec) + spec.footprint.depth * 0.18;
     diagnostics.tallest = Math.max(diagnostics.tallest, height);
-    diagnostics.minAllowance = Math.min(diagnostics.minAllowance, placement.slot.allowance);
+    diagnostics.minFrontage = Math.min(diagnostics.minFrontage, placement.slot.frontage);
 
     placedBuildings.push({
       id: spec.id,
@@ -428,29 +344,37 @@ export function buildCity(library: AssetLibrary): CityOutput {
 
   for (const plot of plots) {
     if (claimed.has(plot)) continue;
-    const rng = createSeededRandom(WORLD.seed + 3301 + plot.seed);
+    const rng = createSeededRandom(WORLD.seed + SEED_OFFSET.interiors + plot.seed);
     const skipRoll = rng();
     const towerRoll = rng();
     const modelRoll = rng();
-    const jitterX = (rng() - 0.5) * plot.cell * 0.08;
-    const jitterZ = (rng() - 0.5) * plot.cell * 0.08;
+    // Jitter is capped by the tighter of the two plot axes, so a shallow
+    // shopfront strip cannot nudge its back wall into the alley.
+    const slack = Math.min(plot.frontage, plot.depth);
+    const jitterX = (rng() - 0.5) * slack * 0.08;
+    const jitterZ = (rng() - 0.5) * slack * 0.08;
 
-    // Gaps read as yards and car parks; a solid grid looks synthetic.
-    if (skipRoll < (plot.downtown ? 0.1 : 0.2)) {
+    // Gaps read as yards and car parks; a solid grid looks synthetic. The urban
+    // zones skip half as often — a downtown block full of holes stops reading as
+    // a downtown at all.
+    const urban = plot.zone === 'civic' || plot.zone === 'commercial';
+    if (skipRoll < (urban ? 0.1 : 0.2)) {
       diagnostics.plotsSkipped += 1;
       continue;
     }
 
-    const allowance = plot.cell * CELL_MARGIN;
-    diagnostics.minAllowance = Math.min(diagnostics.minAllowance, allowance);
+    // Frontage takes the margin; depth does not (see CELL_MARGIN).
+    const frontage = plot.frontage * CELL_MARGIN;
+    const depth = plot.depth;
+    diagnostics.minFrontage = Math.min(diagnostics.minFrontage, frontage);
 
     let entry: KitEntry | null = null;
-    const kit: KitBatchName = plot.downtown ? 'commercial' : 'suburban';
-    if (plot.downtown) {
-      if (towerRoll < 0.42) entry = pickFitting(TOWER_CATALOG, allowance, modelRoll);
-      if (!entry) entry = pickFitting(COMMERCIAL_CATALOG, allowance, modelRoll);
+    const kit: KitBatchName = urban ? 'commercial' : 'suburban';
+    if (urban) {
+      if (towerRoll < 0.42) entry = pickFitting(TOWER_CATALOG, frontage, depth, modelRoll);
+      if (!entry) entry = pickFitting(COMMERCIAL_CATALOG, frontage, depth, modelRoll);
     } else {
-      entry = pickFitting(SUBURBAN_CATALOG, allowance, modelRoll);
+      entry = pickFitting(SUBURBAN_CATALOG, frontage, depth, modelRoll);
     }
     if (!entry) {
       diagnostics.plotsUnfit += 1;
@@ -465,7 +389,7 @@ export function buildCity(library: AssetLibrary): CityOutput {
     if (catalogDrift(entry, asset) > 0.06) diagnostics.catalogMismatch += 1;
 
     // The invariant, asserted rather than assumed: nothing is ever rescaled to fit.
-    if (Math.max(entry.width, entry.depth) > allowance) diagnostics.scaleClamped += 1;
+    if (entry.width > frontage || entry.depth > depth) diagnostics.scaleClamped += 1;
 
     const px = plot.x + jitterX;
     const pz = plot.z + jitterZ;
@@ -514,7 +438,7 @@ export function buildCity(library: AssetLibrary): CityOutput {
     }
   });
 
-  const skyline = buildSkyline(library, createSeededRandom(WORLD.seed + 5107));
+  const skyline = buildSkyline(library, createSeededRandom(WORLD.seed + SEED_OFFSET.skyline));
   if (skyline) {
     group.add(skyline.mesh);
     meshes.push(skyline.mesh);
@@ -529,7 +453,7 @@ export function buildCity(library: AssetLibrary): CityOutput {
     group,
     venueResult.registry.all(),
     library.material('nature'),
-    WORLD.seed + 3301,
+    WORLD.seed + SEED_OFFSET.interiors,
     (x, z) => heightAt(x, z) - 0.02,
   );
 
@@ -606,7 +530,7 @@ function addStreetFurniture(
   streetsZ: readonly number[],
   colliders: CityCollider[],
 ): void {
-  const random = createSeededRandom(WORLD.seed + 6113);
+  const random = createSeededRandom(WORLD.seed + SEED_OFFSET.streetFurniture);
   const matrix = new THREE.Matrix4();
   const quaternion = new THREE.Quaternion();
   const euler = new THREE.Euler();
@@ -705,7 +629,7 @@ function buildSkyline(
 
       // Near the lattice the margin reads as more city, so it gets real towers.
       const nearCity =
-        Math.hypot(px - CITY.centerX, pz - CITY.centerZ) < DOWNTOWN_RADIUS + 40;
+        Math.hypot(px - CITY.centerX, pz - CITY.centerZ) < downtownRadius() + 40;
       const catalog = nearCity ? TOWER_CATALOG : BACKDROP_CATALOG;
       const entry = catalog[Math.floor(modelRoll * catalog.length)];
       const asset = library.get('commercial', entry.id);

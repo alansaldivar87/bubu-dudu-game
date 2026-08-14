@@ -689,37 +689,72 @@ that is what a real alley wall is.
 
 ### D.2 The resulting district (verified block by block)
 
-Interiors computed with per-class setbacks (§A.3) and the curve bows (§B.4).
+**This table is the LANDED result, read back from `zoningReport()`, and it is not the one
+this spec first predicted.** Two things moved it, and both are worth reading before trusting
+any number derived from the old table:
 
-| Block centre | d | Zone | Interior X × Z | Alley axis | Strip depth |
-|---|---:|---|---|---|---:|
-| (−222, −184) | 140 | park | 30.0 × 26.0 | — | — |
-| (−222, −136) | 122 | park | 30.0 × 26.5 | — | — |
-| (−222, −88) | 122 | residential | 30.0 × 26.5 | — | — |
-| (−222, −40) | 140 | residential | 30.0 × 26.0 | — | — |
-| (−174, −184) | 102 | park | 26.0 × 26.0 | — | — |
-| (−174, −136) | 76 | park | 26.0 × 26.5 | — | — |
-| (−174, −88) | 76 | **commercial** | 26.0 × 26.5 | ‖ z | **9.25** |
-| (−174, −40) | 102 | residential | 26.0 × 26.0 | — | — |
-| (−126, −184) | 76 | **commercial** | 22.5 × 26.0 | ‖ z | **9.00** |
-| (−126, −136) | 34 | civic | 22.5 × 26.5 | — | — |
-| (−126, −88) | 34 | civic | 22.5 × 26.5 | — | — |
-| (−126, −40) | 76 | **commercial** | 22.5 × 26.0 | ‖ z | **9.00** |
-| (−78, −184) | 76 | **commercial** | 22.5 × 26.0 | ‖ z | **9.00** |
-| (−78, −136) | 34 | civic | 22.5 × 26.5 | — | — |
-| (−78, −88) | 34 | civic | 22.5 × 26.5 | — | — |
-| (−78, −40) | 76 | **commercial** | 22.5 × 26.0 | ‖ z | **9.00** |
-| (−30, −184) | 102 | residential | 26.0 × 26.0 | — | — |
-| (−30, −136) | 76 | **commercial** | 26.0 × 26.5 | ‖ z | **9.25** |
-| (−30, −88) | 76 | **commercial** | 26.0 × 26.5 | ‖ z | **9.25** |
-| (−30, −40) | 102 | residential | 26.0 × 26.0 | — | — |
-| (18, −184) | 140 | residential | 30.0 × 26.0 | — | — |
-| (18, −136) | 122 | residential | 30.0 × 26.5 | — | — |
-| (18, −88) | 122 | residential | 30.0 × 26.5 | — | — |
-| (18, −40) | 140 | residential | 30.0 × 26.0 | — | — |
+1. **§B.4's curve bows have not landed.** Interiors here are per-class setbacks (§A.3) on the
+   straight lattice, so they come out **26.50 / 30.00**, not the predicted 22.5 / 26.0. Every
+   downstream figure — strip depth, frontage, the §D.5 margins — is larger than predicted, so
+   the rule passes with more room, not less. Re-derive them when §B lands.
+2. **The Meadow Highway is routed through the town square.** Its authored polyline starts at
+   `(−126, −112)` — dead centre, on the arterial — and climbs to `(−126, −4)`, bisecting the
+   `x ≈ −126` lattice column. The §D.1 highway veto therefore fires on **civic** blocks, not
+   just commercial ones, and it ate two of the four. See the civic-promotion rule below.
 
-**4 park + 4 civic + 7 commercial + 9 residential = 24.** Minimum commercial strip depth 9.00.
-Every commercial block's larger interior is ≥ 26.00 ≥ the 24.60 threshold. No block fails.
+| Block centre | d | Zone | Interior X × Z | Alley bisects | Strip depth | Plots | Blocked |
+|---|---:|---|---|---|---:|---:|---:|
+| (−222, −184) | 140.0 | park | 30.00 × 30.00 | — | — | 0 | 0 |
+| (−174, −184) | 101.8 | park | 30.00 × 30.00 | — | — | 0 | 0 |
+| (−127.75, −184) | 76.5 | civic *(promoted)* | 26.50 × 30.00 | — | — | 1 | 0 |
+| (−76.25, −184) | 76.5 | **commercial** | 26.50 × 30.00 | z | **11.00** | 4 | 0 |
+| (−30, −184) | 101.8 | residential | 30.00 × 30.00 | — | — | 4 | 0 |
+| (18, −184) | 140.0 | residential | 30.00 × 30.00 | — | — | 4 | 0 |
+| (−222, −137.75) | 122.7 | park | 30.00 × 26.50 | — | — | 0 | 0 |
+| (−174, −137.75) | 76.5 | park | 30.00 × 26.50 | — | — | 0 | 0 |
+| (−127.75, −137.75) | 36.4 | civic | 26.50 × 26.50 | — | — | 1 | 0 |
+| (−76.25, −137.75) | 36.4 | civic | 26.50 × 26.50 | — | — | 1 | 0 |
+| (−30, −137.75) | 76.5 | **commercial** | 30.00 × 26.50 | x | **11.00** | 4 | 0 |
+| (18, −137.75) | 122.7 | residential | 30.00 × 26.50 | — | — | 4 | 0 |
+| (−222, −86.25) | 122.7 | residential | 30.00 × 26.50 | — | — | 4 | 0 |
+| (−174, −86.25) | 76.5 | **commercial** | 30.00 × 26.50 | x | **11.00** | 4 | 0 |
+| (−127.75, −86.25) | 36.4 | residential *(VETO)* | 26.50 × 26.50 | — | — | 4 | 4 |
+| (−76.25, −86.25) | 36.4 | civic | 26.50 × 26.50 | — | — | 1 | 0 |
+| (−30, −86.25) | 76.5 | **commercial** | 30.00 × 26.50 | x | **11.00** | 4 | 0 |
+| (18, −86.25) | 122.7 | residential | 30.00 × 26.50 | — | — | 4 | 0 |
+| (−222, −40) | 140.0 | residential | 30.00 × 30.00 | — | — | 4 | 0 |
+| (−174, −40) | 101.8 | residential | 30.00 × 30.00 | — | — | 4 | 0 |
+| (−127.75, −40) | 76.5 | residential *(VETO)* | 26.50 × 30.00 | — | — | 4 | 4 |
+| (−76.25, −40) | 76.5 | **commercial** | 26.50 × 30.00 | z | **11.00** | 4 | 0 |
+| (−30, −40) | 101.8 | residential | 30.00 × 30.00 | — | — | 4 | 0 |
+| (18, −40) | 140.0 | residential | 30.00 × 30.00 | — | — | 4 | 0 |
+
+**4 park + 4 civic + 5 commercial + 11 residential = 24.** 68 plots, 20 of them commercial,
+`downgraded 0`, `violations 0`. Strip depth is 11.00 everywhere — above the predicted 9.00
+because the interiors are larger, not because the rule loosened. "Alley bisects" names the
+interior dimension the alley cuts in half; the alley itself **runs along the other axis**.
+
+**The civic-promotion rule.** The veto is not a per-block decision, so `buildBlocks` runs two
+passes. Pass 1 nominates a zone from the block centre and lets the highway overrule
+`commercial` **or** `civic` down to `residential`. Pass 2 counts how many civic nominations the
+veto destroyed and promotes that many of the nearest un-intruded **commercial** blocks into the
+civic ring — nearest first, index as the tie-break, so it is deterministic. Without it the town
+hall and the school had nowhere legal to stand while commercial frontage sat empty two blocks
+out. `zoningTotals().civicPromoted` counts the repairs (currently **1**; `highwayVetoed` is 2,
+of which one was commercial and needed no replacement).
+
+**This is a workaround, not a fix.** A highway climbing out of the town square is a real
+world-design defect and stays on the §C backlog. The promotion rule keeps the civic core at
+four blocks while that routing exists; it does not make the routing correct.
+
+**Plot-level blocking uses the plot RECTANGLE.** The first draft tested the circumscribed
+circle — `authoredHighwayDistanceAt < halfDiagonal + clearance` — and condemned the civic plot
+at (−127.75, −137.75): the plot is 26.50 square so its half-diagonal is 18.74, the highway ends
+25.80 away at the square, and 18.74 + 8.40 > 25.80 declared a plot the highway never approaches
+unbuildable. It also disagreed with `highwayIntrudes`, which samples the block rectangle, so the
+block table said "buildable" and the plot table said "yard" about the same ground.
+`highwayBlocks()` now delegates to `highwayIntrudes`: **one test, one rectangle, one answer.**
+8 plots are blocked, all of them in the two vetoed blocks.
 
 ### D.3 How an alley is generated
 
@@ -736,10 +771,14 @@ For each commercial block:
                       no curb, NO_MARKINGS, speed 3.5 m/s)
 ```
 
-All seven alleys come out parallel to z (east–west), length 48.00 m each, 336 m of lane ribbon
-total. Mouths: 10 T-junctions (3 legs → `'stop'`) and 2 four-way junctions on the boulevard at
-(−102, −184) and (−102, −40), where two opposite alleys meet the same crossing — one deck
-instead of two, and a legible mid-block place to cross into the opposite alley.
+**Landed: 5 alleys, not 7, and they are not all parallel.** The commercial count fell to 5
+(§D.2), and because the bisect rule picks the larger interior, three blocks bisect x and two
+bisect z — so three alleys run north–south and two run east–west. `world.roads.field.profiles`
+reads `lane: 5`; that count is the gate, and it is the same number as `zoning.alleys`.
+
+There is no four-way alley crossing on the boulevard any more: no two alleys share a mouth, so
+every mouth is a T-junction. The signal set is unchanged at **42** — the pre-alley baseline —
+which is the regression gate §D.3 exists to hold.
 
 Deck cost check: a `lane` leg's trim is `3.20 + CORNER_RADIUS 3.00` = 6.20; the street legs at
 a mid-block T trim at 8.40. Remaining street span per half-face = 24.00 − 8.40 − 8.40 = 7.20 m,
@@ -774,8 +813,9 @@ above `MIN_SPAN` 1.2 — no span is lost, though street furniture cadence thins 
 **Legality test.** A plot zoned `commercial` is legal iff all four hold:
 
 1. **Rear alley access** — its rear boundary is coincident with an alley ROW edge for at least
-   **8.00 m** (a 6.00 m loading bay plus 1.00 m clearance either side). Commercial plots are
-   11.25–13.00 m wide by §D.2, so this passes with 3.25–5.00 m to spare; do **not** raise this
+   **8.00 m** (a 6.00 m loading bay plus 1.00 m clearance either side). Commercial plots landed
+   at **13.25 m** frontage × **11.00 m** depth (§D.2), so this passes with 5.25 m to spare —
+   the predicted 11.25–13.00 assumed §B.4's bows. Do **not** raise this
    threshold to 12.00 without re-deriving the frontage target, or every plot in the
    22.5 m-interior blocks downgrades.
 2. **Frontage** — its street frontage is at least **8.00 m** and its depth at least **8.00 m**.
@@ -792,10 +832,15 @@ of clear passing width — wider than a §2.2 travel lane, at a 3.5 m/s speed li
 the alley does not need to be widened and why the building strips stay 9.00–9.25 deep.
 
 **Bay layout.** Bays are laid from the plot's low-coordinate corner at 6.00 m pitch, alternating
-sides of the alley block-to-block so opposing shops never face each other's bay. Marking per
-§2.3 (parking-bay tick, 0.30 × 0.90). **Occupancy 60 % via the existing seeded parked-car
-stream, and at least one bay in every alley stays empty** — an alley that reads as blocked is
-an alley a five-year-old will not enter.
+sides of the alley block-to-block so opposing shops never face each other's bay. **Occupancy is
+a seeded 60 %, and at least one bay in every alley is forced empty** — an alley that reads as
+blocked is an alley a five-year-old will not enter, and that is the whole feature lost to a bad
+dice roll. Landed: `kerbBays 20`, `alleyBays 20` — every commercial plot has both.
+
+**Deferred to a later PR:** the §2.3 bay paint (parking-bay tick, 0.30 × 0.90) and the parked
+cars themselves. `PlotBay.occupied` is computed and published now, so the geometry and the
+vehicle stream can consume it without re-deriving anything; nothing yet reads it. A bay is
+currently a zoning fact, not a visible one.
 
 **Failure path — downgrade, never silently reject.** Rejecting punches a hole in the street
 wall, which §3's frontage-continuity rule forbids. So:
@@ -918,9 +963,37 @@ exist. All names must be registered in `VANTAGES`/`VENUE_STATES` in
 | `district:curve` | on `x = −150` at `z = −136`, looking north | the 22.4°-per-block bend, mitred joints, no faceting |
 | `district:hill` | park east entrance (−150, −160), looking west | Bellflower Hill from the street; landmark sightline |
 | `district:hilltop` | the crest (−198, −160), looking east | camera does not clip on a 25 % lawn; town legible below |
-| `district:alley` | mid-alley at (−126, −184), looking east | both mouths visible, lit, no overhead, props under 1.20 |
-| `district:alley-parking` | rear of a shop plot, loading bay in frame | the enforced bay exists and one bay is free |
-| `district:civic-square` | the four civic venues around the crossing | zoning actually moved the big buildings |
+| `district:alley` | a quarter down the first alley, looking along it | the 6.40 shared surface is paved and open end to end |
+| `district:alley-parking` | standing IN a shop's kerbside bay, looking at the shop | the enforced kerb bay exists and fronts its own plot |
+| `district:civic-square` | on the pavement outside a civic plot, facing it | zoning actually moved the big buildings |
+
+**Landed, with three corrections to the table above.**
+
+- The alley vantage is **derived, not authored**: `(−126, −184)` is not a commercial block any
+  more (§D.2), so a hard-coded point would frame someone's front lawn. All three states resolve
+  their subject from `cityBlocks()` / `cityPlots()` **at `setState` time** — late, because
+  touching `Zoning` at module scope walks into the circular-import trap documented at the top of
+  `RoadNetwork.ts` — and each one **throws** when zoning produced nothing to look at, rather
+  than leaving the pair at spawn. A state that does not visibly change the frame is the no-op
+  hook CLAUDE.md bans, and it bakes a wrong screenshot into a baseline.
+- **They aim the camera.** The default chase offset is `(0, 9.5, 9.5)`: 45° of pitch, looking
+  down −Z. Every subject here is ground-level — a 6.40 alley, a 2.20 kerb bay — and sits on
+  whichever side of the player the lattice put it. At the default offset the alley capture was
+  two roofs and the parking capture was the top of a blue box. Each state now carries a `look`
+  point and a `{distance, height}`, and `applyAimedVantage` puts the camera on the far side of
+  the player from the subject. `alley-parking` uses height **8**, not 5: at 5 the frame looked
+  straight down the street to the downtown towers and drew 848 k triangles, over the 750 k
+  desktop budget.
+- `district:alley-parking` originally stood at the **midpoint of plot centre and bay**, which is
+  inside the building. It stands in the bay now.
+- `district:hill` and `district:hilltop` remain unregistered — both frame Bellflower Hill, which
+  lands with the park super-block.
+
+**Capture note (harness bug fixed here).** State names are namespaced with `:`, and on NTFS a
+colon in a path opens an **alternate data stream**: `desktop-district:alley.png` wrote the PNG
+into a hidden stream on a zero-byte file called `desktop-district`, so the capture reported
+success and left nothing openable behind. `inspect-threejs-canvas.mjs` now sanitises the state
+name into the basename.
 
 ### F.2 New hooks on `window.__THREE_GAME_TEST_HOOKS__`
 
@@ -948,12 +1021,27 @@ produce the table in §C.6 (8.00 m central difference, 1 m spacing on centre lin
 | Namespace | Fields |
 |---|---|
 | `world.roads` (extend) | `profiles: {highway, arterial, street, lane, path}`, `alleys`, `curvedEdges`, `maxTurnDeg`, `maxTrim`, `bucketMax`, `distanceQueries` |
-| `world.zoning` (new) | `blocks`, `civic`, `commercial`, `residential`, `park`, `plots`, `commercialPlots`, `downgraded`, `violations`, `kerbBays`, `alleyBays` |
+| `world.zoning` (new) | `blocks`, `civic`, `commercial`, `residential`, `park`, `plots`, `commercialPlots`, `downgraded`, `violations`, `kerbBays`, `alleyBays`, `alleys`, `highwayVetoed`, `civicPromoted`, `highwayBlocked` |
 | `world.terrain` (new) | `districtRelief`, `maxStreetGrade`, `maxSidewalkGrade`, `gradeSamplesOverCap` |
 
 Gate values for CI: `world.zoning.violations === 0`, `world.terrain.gradeSamplesOverCap === 0`,
 `world.roads.maxTurnDeg < 31.79`, `world.roads.signals` unchanged from today,
 `scaleClamped === 0`.
+
+**`world.zoning` is published unconditionally, beside `city` rather than inside it**, because
+zoning is a pure function of the lattice and answers whether or not the kit models have
+streamed in. That separation is what lets a capture tell "the town hall has no plot" apart from
+"the town hall's GLB has not landed yet".
+
+Landed values, from a warmed build: `blocks 24 · civic 4 · commercial 5 · residential 11 ·
+park 4 · plots 68 · commercialPlots 20 · downgraded 0 · violations 0 · kerbBays 20 ·
+alleyBays 20 · alleys 5 · highwayVetoed 2 · civicPromoted 1 · highwayBlocked 8`, and from
+`world.city`: `scaleClamped 0 · plotsUnfit 0 · plotsSkipped 14 · catalogMismatch 0 · plots 60 ·
+venuesPlaced 20 · venuesUnplaced [] · kitBuildings 54 · minFrontage 12.455 · tallest 41.02`.
+
+**`world.roads.props` has no honest baseline for this change.** The road prop count grows as
+spans stream in, so a mid-build reading is meaningless; at full build it reads **332**. No
+warmed pre-alley reading was taken, so this PR makes no props-regression claim either way.
 
 ---
 
