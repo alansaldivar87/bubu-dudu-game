@@ -1045,6 +1045,8 @@ export class Game {
       'active-play',
       'complete',
       'traffic-demo',
+      'metro-demo',
+      'sky-demo',
       'bus-dwell',
       'taxi-hail',
       'menu',
@@ -1067,6 +1069,23 @@ export class Game {
   }
 
   /**
+   * Park the train mid-dwell at Berrybell station and stand the pair on the
+   * lawn past the stair foot, aimed at the platform. Staging runs BEFORE the
+   * teleport (same reasoning as the traffic demo). Throws before `world.ready`.
+   */
+  private applyMetroDemo(): void {
+    const staged = this.world.stageRailDemo();
+    this.applyAimedVantage({
+      x: staged.x,
+      z: staged.z,
+      look: staged.look,
+      // Close and low: the viaduct deck rides ~3.5 m over the lawn, so a short
+      // camera arm keeps train, platform and canopy inside the 52-degree fov.
+      camera: { distance: 16, height: 5.5 },
+    });
+  }
+
+  /**
    * Stage a microbus mid-dwell at the bus stop nearest the district centre and
    * stand the pair on the pavement a few steps from the shelter, so the capture
    * frames the open door, the boarding queue and the alighter in one shot.
@@ -1085,6 +1104,21 @@ export class Game {
       z: stop.z + stop.dirZ * 8 + stop.dirX * 2.2,
       look: { x: stop.x, z: stop.z },
       camera: { distance: 11, height: 6 },
+    });
+  }
+
+  /**
+   * Snap all three aircraft over the park and aim the frame up at the nearest
+   * (the helicopter). A long low camera arm raises the apparent horizon enough
+   * that the stacked altitude bands all land inside the frustum.
+   */
+  private applySkyDemo(): void {
+    const staged = this.world.stageSkyDemo();
+    this.applyAimedVantage({
+      x: staged.x,
+      z: staged.z,
+      look: staged.look,
+      camera: { distance: 26, height: 3.5 },
     });
   }
 
@@ -1164,6 +1198,8 @@ export class Game {
         if (name === 'active-play') this.resetRun();
         else if (name === 'complete') this.completeRun();
         else if (name === 'traffic-demo') this.applyTrafficDemo();
+        else if (name === 'metro-demo') this.applyMetroDemo();
+        else if (name === 'sky-demo') this.applySkyDemo();
         else if (name === 'bus-dwell') this.applyBusDwell();
         else if (name === 'taxi-hail') this.applyTaxiHail();
         // The settings overlay over a live world — the only way to photograph

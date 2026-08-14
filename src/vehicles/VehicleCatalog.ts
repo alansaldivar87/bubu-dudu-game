@@ -24,7 +24,7 @@ import * as THREE from 'three';
  */
 
 /** Pastel paint, sampled to sit beside the Kenney nature palette and the NPC wardrobe. */
-const PAINT = {
+export const PAINT = {
   tire: 0x3f3a45,
   hub: 0xf4ecdd,
   eyeWhite: 0xffffff,
@@ -82,31 +82,31 @@ const RIDER_FUR = {
   sky: 0x8fcbf0,
 } as const;
 
-type Part = { geometry: THREE.BufferGeometry; color: number };
+export type Part = { geometry: THREE.BufferGeometry; color: number };
 
-function box(w: number, h: number, d: number, color: number): Part {
+export function box(w: number, h: number, d: number, color: number): Part {
   return { geometry: new THREE.BoxGeometry(w, h, d), color };
 }
 
-function cyl(rt: number, rb: number, h: number, seg: number, color: number): Part {
+export function cyl(rt: number, rb: number, h: number, seg: number, color: number): Part {
   return { geometry: new THREE.CylinderGeometry(rt, rb, h, seg), color };
 }
 
-function sphere(r: number, color: number, wSeg = 8, hSeg = 6): Part {
+export function sphere(r: number, color: number, wSeg = 8, hSeg = 6): Part {
   return { geometry: new THREE.SphereGeometry(r, wSeg, hSeg), color };
 }
 
-function cone(r: number, h: number, seg: number, color: number): Part {
+export function cone(r: number, h: number, seg: number, color: number): Part {
   return { geometry: new THREE.ConeGeometry(r, h, seg), color };
 }
 
 /** An arc of tube in the XY plane, facing ±Z. Used for the smile. */
-function arc(radius: number, tube: number, sweep: number, color: number): Part {
+export function arc(radius: number, tube: number, sweep: number, color: number): Part {
   return { geometry: new THREE.TorusGeometry(radius, tube, 5, 12, sweep), color };
 }
 
 /** Positions a part in vehicle-local space (optionally rotated/scaled) and folds it in. */
-function at(
+export function at(
   parts: Part[],
   part: Part,
   x: number,
@@ -176,7 +176,7 @@ export interface VehicleFace {
   readonly eyeAnchor: THREE.Matrix4;
 }
 
-function face(
+export function face(
   parts: Part[],
   y: number,
   z: number,
@@ -237,7 +237,7 @@ function face(
 }
 
 /** Merges parts into one indexed BufferGeometry with baked vertex colours. */
-function merge(parts: Part[]): THREE.BufferGeometry {
+export function merge(parts: Part[]): THREE.BufferGeometry {
   const positions: number[] = [];
   const normals: number[] = [];
   const colors: number[] = [];
@@ -273,7 +273,7 @@ function merge(parts: Part[]): THREE.BufferGeometry {
 }
 
 /** A wheel: dark tire + light hub, axis along local X so spin is a rotation about X. */
-function wheelGeometry(radius: number, width: number, hubColor: number = PAINT.hub): THREE.BufferGeometry {
+export function wheelGeometry(radius: number, width: number, hubColor: number = PAINT.hub): THREE.BufferGeometry {
   const parts: Part[] = [];
   const spin = new THREE.Euler(0, 0, Math.PI / 2);
   at(parts, cyl(radius, radius, width, 10, PAINT.tire), 0, 0, 0, spin);
