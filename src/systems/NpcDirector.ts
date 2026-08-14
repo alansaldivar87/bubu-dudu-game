@@ -43,7 +43,25 @@ import * as THREE from 'three';
 import type { NpcAppearance, PaletteBook } from '../characters/NpcAppearance';
 import { createPaletteBook } from '../characters/NpcAppearance';
 import { archetypeKey } from '../characters/NpcAppearance';
-import { createPlushieGeometry } from '../characters/plushieGeometry';
+import {
+  ARM,
+  ARM_ANGLE,
+  ARM_AXIS_X,
+  ARM_AXIS_Y,
+  ARM_MID_X,
+  ARM_MID_Y,
+  ARM_PIVOT_X,
+  ARM_PIVOT_Y,
+  BODY_TOP,
+  CROWN_Y,
+  HIP_Y,
+  LEG,
+  LEG_HALF,
+  P,
+  createTownieBody,
+  createTownieHead,
+  faceDecal,
+} from '../characters/TownieGeometry';
 import type { NpcSpec, NpcTier } from '../entities/Npc';
 import { Npc, TIER_RADII, createNpcSpec } from '../entities/Npc';
 import type { SidewalkNav } from './Steering';
@@ -189,13 +207,12 @@ const NPC_STREAM_OFFSET = 13513;
 // ---------------------------------------------------------------------------
 // Proportions — ART_BIBLE §10.1, in world units, feet at y = 0, facing -Z
 //
-// Every number below is `ChibiRig`'s own derivation re-run with a townsperson's
-// spec, not a hand-tuned lookalike. The crowd used to be built from raw
-// low-poly spheres on a 1.05:1 head and a 2.03-head-height body; next to a
-// hero's 1.20:1 plushie blob at 1.64 head-heights that reads as a different
-// game. The ONLY intentional deviations from `BUBU_SPEC` are the ones §10.2
-// requires: a slightly less extreme head (1.18 vs 1.20) and `sizeScale`
-// 0.85-0.95, so a hero is always the biggest-headed, tallest thing on screen.
+// These now live in `characters/TownieGeometry.ts` and are imported above, not
+// declared here. They moved because a second townsperson had grown in
+// `VehicleCatalog` — a hand-rolled lookalike with its own head radius and its
+// own eyes — and a rider therefore never matched the townsperson standing next
+// to the car. One spec, two builders (this instanced one and the module's baked
+// one); do not restate a proportion locally.
 // ---------------------------------------------------------------------------
 
 /**
@@ -212,77 +229,6 @@ const HERO_LINE = 0.04;
  * in pixels instead of holding — deliberate, since the far tier is a silhouette.
  */
 const NPC_LINE_CEILING = 0.1;
-
-/** Head width : height. Bubu is 1.20, Dudu 1.25 — townsfolk stay just under. */
-const HEAD_ASPECT = 1.18;
-const HH = 1 / HEAD_ASPECT;
-
-const HEAD_RADIUS = 0.5;
-const HEAD_DEPTH = 0.91;
-const HEAD_LUMPS = 5;
-const HEAD_LUMP_AMPLITUDE = 0.03;
-/** Cheek line, verbatim from `ChibiRig`'s head params. */
-const HEAD_BULGE = { latitude: 0.62, amplitude: 0.05, sigma: 0.18 } as const;
-const CHIN_FLATTEN = { fromLatitude: 0.75, yScale: 0.8 } as const;
-
-const BODY_LUMPS = 4;
-const BODY_LUMP_AMPLITUDE = 0.035;
-const BODY = { width: 0.7, height: 0.78 * HH, depth: 0.63, widestLatitude: 0.66, bulge: 0.04 } as const;
-const BODY_RADIUS = BODY.width / 2;
-/** `ChibiRig`: semiY * (1 + bottomHemisphereYScale) = target height. */
-const BODY_SEMI_Y = BODY.height / 1.8;
-const BODY_CENTER_Y = BODY_SEMI_Y * 0.8;
-const BODY_TOP = BODY_CENTER_Y + BODY_SEMI_Y;
-
-const ARM = { length: 0.27, radius: 0.092, splayDegrees: 42 } as const;
-/** Local +Y of the arm ellipsoid rolled to this angle becomes the arm axis. */
-const ARM_ANGLE = THREE.MathUtils.degToRad(90 + ARM.splayDegrees);
-const ARM_AXIS_X = Math.sin(ARM_ANGLE);
-const ARM_AXIS_Y = Math.cos(ARM_ANGLE);
-/** Attach point on the body's widest latitude (§10.1), = the arm's midpoint. */
-const ARM_MID_X = BODY_RADIUS - ARM.radius * 0.15;
-const ARM_MID_Y = BODY_TOP - 0.28 * BODY.height;
-/** Shoulder joint: half an arm back up the arm axis from the midpoint. */
-const ARM_PIVOT_X = ARM_MID_X - ARM_AXIS_X * ARM.length * 0.5;
-const ARM_PIVOT_Y = ARM_MID_Y - ARM_AXIS_Y * ARM.length * 0.5;
-
-const LEG = { length: 0.21 * HH, radius: 0.072, x: 0.2, tiltDegrees: 10 } as const;
-const LEG_HALF = LEG.length * 0.5 + LEG.radius;
-const HIP_Y = LEG_HALF * 1.92;
-
-const HEAD_OVERLAP = 0.2;
-const HEAD_BASE_Y = BODY_TOP - HEAD_OVERLAP * HH + HH / 2;
-
-const P = {
-  headRx: HEAD_RADIUS,
-  headRy: HEAD_RADIUS * HH,
-  headRz: HEAD_RADIUS * HEAD_DEPTH,
-  headY: HEAD_BASE_Y,
-  bodyY: BODY_CENTER_Y,
-  bodyRx: BODY_RADIUS,
-  bodyRy: BODY_SEMI_Y,
-  bodyRz: BODY_RADIUS * (BODY.depth / BODY.width),
-  earPivotX: 0.36,
-  earPivotY: HEAD_BASE_Y + 0.44 * HH,
-  earD: 0.26,
-  tailY: BODY_CENTER_Y + BODY_SEMI_Y * 0.15,
-  tailZ: BODY_RADIUS * (BODY.depth / BODY.width) * 1.16,
-  tailD: 0.15,
-  /**
-   * Rotation centre for the head chain. `ChibiRig` rolls `this.head` about its
-   * own origin — the head centre — and the ears ride along as children, so the
-   * NPC pivot is the head centre too, not the fake neck it used to be.
-   */
-  headPivot: [0, HEAD_BASE_Y, 0] as const,
-  /** `ChibiRig` scales `bodyGroup` about the floor; legs are outside it. */
-  torsoPivot: [0, 0, 0] as const,
-} as const;
-
-/**
- * Skull crown at sizeScale 1: 1.339. Times §10.2's 0.85-0.95 that is
- * 1.138-1.272, against Bubu's 1.317 and Dudu's 1.436 — heroes stay tallest.
- */
-const CROWN_Y = P.headY + P.headRy;
 
 // Motion groups, read by the vertex shader.
 const MOTION_TORSO = 0;
@@ -371,8 +317,6 @@ const scratchMatrix = new THREE.Matrix4();
 const scratchQuaternion = new THREE.Quaternion();
 const scratchPosition = new THREE.Vector3();
 const scratchScale = new THREE.Vector3();
-const scratchNormal = new THREE.Vector3();
-const FORWARD_Z = new THREE.Vector3(0, 0, 1);
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 
@@ -401,66 +345,10 @@ function placeRot(
   );
 }
 
-interface Decal {
-  readonly matrix: THREE.Matrix4;
-  readonly pivot: readonly [number, number, number];
-}
-
-/**
- * Project a face decal onto the head and orient it along the surface normal, so
- * blush wraps onto the cheek in 3/4 view instead of floating as a billboard.
- * (`CharacterRig` learned this the hard way — see its blush comment.)
- *
- * `latitude` is measured crown (0) -> chin (1), the same axis `ChibiRig` places
- * eyes/mouth/blush on, so the two rigs can share literal spec numbers. The head
- * is a plushie BLOB, not the bare ellipsoid this used to solve against: the
- * cheek bulge is reproduced here (identical latitude/sigma) and `lift` clears
- * the lump amplitude, or a decal sinks into the cheek exactly where the blush
- * belongs.
- */
-function faceDecal(
-  dx: number,
-  latitude: number,
-  width: number,
-  height: number,
-  lift = 0.018,
-): Decal {
-  const u = dx / P.headRx;
-  const v = 1 - 2 * latitude;
-  const w = Math.sqrt(Math.max(0.05, 1 - u * u - v * v));
-  const offset = (latitude - HEAD_BULGE.latitude) / HEAD_BULGE.sigma;
-  const widen = 1 + HEAD_BULGE.amplitude * Math.exp(-0.5 * offset * offset);
-  const x = P.headRx * u * widen;
-  const y = P.headRy * v;
-  const z = -P.headRz * w * widen;
-  scratchNormal
-    .set(x / (P.headRx * P.headRx), y / (P.headRy * P.headRy), z / (P.headRz * P.headRz))
-    .normalize();
-  const pivot: [number, number, number] = [
-    x + scratchNormal.x * lift,
-    P.headY + y + scratchNormal.y * lift,
-    z + scratchNormal.z * lift,
-  ];
-  scratchQuaternion.setFromUnitVectors(FORWARD_Z, scratchNormal);
-  const matrix = scratchMatrix.compose(
-    scratchPosition.set(pivot[0], pivot[1], pivot[2]),
-    scratchQuaternion,
-    scratchScale.set(width, height, 1),
-  );
-  return { matrix, pivot };
-}
-
 interface ChibiGeometry {
   readonly geometry: THREE.BufferGeometry;
   readonly triangles: number;
 }
-
-/**
- * The blob seed. One geometry serves the whole crowd, so this is a constant
- * rather than per-NPC: the lumps are the plushie's *fabric*, and every
- * silhouette difference the cast has is a per-instance attribute instead.
- */
-const NPC_BLOB_SEED = 41;
 
 type LodLevel = 0 | 1 | 2;
 
@@ -541,20 +429,7 @@ function buildChibi(level: LodLevel): ChibiGeometry {
     own(new THREE.CircleGeometry(0.5, segments));
 
   // --- Body: pear beanbag, flat-bottomed, hips wider than shoulders ---
-  const bodyGeo = own(
-    createPlushieGeometry({
-      radius: BODY_RADIUS,
-      scale: { x: 1, y: BODY_SEMI_Y / BODY_RADIUS, z: BODY.depth / BODY.width },
-      lumps: BODY_LUMPS,
-      amplitude: BODY_LUMP_AMPLITUDE,
-      seed: NPC_BLOB_SEED,
-      bulge: { latitude: BODY.widestLatitude, amplitude: BODY.bulge, sigma: 0.22 },
-      bottomHemisphereYScale: 0.8,
-      flattenBottom: 0.12,
-      widthSegments: d.body[0],
-      heightSegments: d.body[1],
-    }),
-  );
+  const bodyGeo = own(createTownieBody(d.body[0], d.body[1]));
   acc.add(bodyGeo, place(0, P.bodyY, 0, 1, 1, 1), {
     motion: MOTION_TORSO,
     side: 0,
@@ -564,19 +439,7 @@ function buildChibi(level: LodLevel): ChibiGeometry {
   });
 
   // --- Head: the character IS the head. Sunk into the body, no neck. ---
-  const headGeo = own(
-    createPlushieGeometry({
-      radius: HEAD_RADIUS,
-      scale: { x: 1, y: HH, z: HEAD_DEPTH },
-      lumps: HEAD_LUMPS,
-      amplitude: HEAD_LUMP_AMPLITUDE,
-      seed: NPC_BLOB_SEED + 1,
-      bulge: HEAD_BULGE,
-      capFlatten: CHIN_FLATTEN,
-      widthSegments: d.head[0],
-      heightSegments: d.head[1],
-    }),
-  );
+  const headGeo = own(createTownieHead(d.head[0], d.head[1]));
   acc.add(headGeo, place(0, P.headY, 0, 1, 1, 1), {
     motion: MOTION_HEAD,
     side: 0,

@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import type { NpcRole } from '../characters/NpcAppearance';
+import { createPaletteBook, makeAppearance } from '../characters/NpcAppearance';
+import { CROWN_Y, buildTownieGeometry } from '../characters/TownieGeometry';
 
 /**
  * Procedural themed vehicles — the toy-town fleet.
@@ -63,24 +66,11 @@ export const PAINT = {
 } as const;
 
 /**
- * Rider fur swatches, mirroring `NpcAppearance.ts`'s TOWN_FUR. The hero-family
- * creams and tans are in the pool since the 2026-08-13 owner override — the cast
- * is supposed to read like the heroes' world (bears and pandas included), and
- * the old "never hero-adjacent" ΔE rule is revoked. Only hard rule left: the
- * repo stays private (CLAUDE.md).
+ * Riders draw from the town's own palette book, not a local swatch list — the
+ * fleet's passengers ARE townsfolk, so a fur colour added to the town shows up
+ * in traffic without a second edit.
  */
-const RIDER_FUR = {
-  cream: 0xfff8f0,
-  tan: 0xc89878,
-  cocoa: 0x8a6b4f,
-  espresso: 0x332621,
-  mint: 0xa6e3cb,
-  butter: 0xffd866,
-  lilac: 0xc6b6f0,
-  peach: 0xffbfa0,
-  strawberry: 0xf1738c,
-  sky: 0x8fcbf0,
-} as const;
+const RIDER_PALETTE = createPaletteBook();
 
 export type Part = { geometry: THREE.BufferGeometry; color: number };
 
@@ -324,73 +314,59 @@ export interface RiderVariant {
   readonly geometry: THREE.BufferGeometry;
 }
 
-type RiderEar = 'round' | 'tall' | 'droop' | 'tuft';
+/**
+ * A rider is exactly as tall as this, in vehicle-local units, before the seat's
+ * own `scale`. Every `SeatSlot.scale` in this file was authored against a
+ * 1.0-tall figure, so the townsperson — who is 1.34 at full size — is normalised
+ * to it here rather than by editing forty seat literals.
+ */
+const RIDER_HEIGHT = 1.0;
 
 /**
- * One seated plushie: pear body, stubby paws reaching for the wheel, big head
- * with a species-flavoured ear silhouette, and the same face treatment as the
- * vehicles so cast and fleet share a style. Origin is the seat contact point.
+ * One rider: a townsperson from `TownieGeometry`, seated.
+ *
+ * There is no rider MODEL any more, and that is the point. This used to be a
+ * hand-rolled figure that tried to look like the crowd and never did — its own
+ * head radius, its own ear table, and sphere eyeballs where the cast has flat
+ * discs, so the driver of a car never matched the townsperson on the pavement
+ * beside it. It is now the same builder the crowd uses, in a seated pose, which
+ * is a `pose` argument rather than a second character.
+ *
+ * The only local decision left is the normalisation to `RIDER_HEIGHT`.
  */
-function riderFigure(id: string, fur: number, ear: RiderEar, earColor = fur): RiderVariant {
-  const parts: Part[] = [];
-  // Seated pear body, slightly forward-leaning.
-  at(parts, sphere(0.26, fur, 10, 8), 0, 0.22, 0.02, undefined, new THREE.Vector3(1.05, 0.8, 0.95));
-  // Paw stubs, raised toward the (imaginary) wheel.
-  for (const side of [-1, 1]) at(parts, sphere(0.085, fur, 7, 6), side * 0.22, 0.3, -0.16);
-  // Head — wider than tall, like the whole cast.
-  at(parts, sphere(0.3, fur, 12, 9), 0, 0.62, 0, undefined, new THREE.Vector3(1.05, 0.95, 0.95));
-  // Ears: the one silhouette cue that keeps a bus full of riders from twinning.
-  if (ear === 'round') {
-    for (const side of [-1, 1]) {
-      at(parts, sphere(0.105, earColor, 8, 6), side * 0.18, 0.88, 0, undefined, new THREE.Vector3(1, 1, 0.6));
-    }
-  } else if (ear === 'tall') {
-    for (const side of [-1, 1]) {
-      at(parts, sphere(0.1, fur, 8, 6), side * 0.13, 0.98, 0, undefined, new THREE.Vector3(0.55, 2.0, 0.5));
-    }
-  } else if (ear === 'droop') {
-    for (const side of [-1, 1]) {
-      at(
-        parts,
-        sphere(0.1, fur, 8, 6),
-        side * 0.24, 0.78, 0,
-        new THREE.Euler(0, 0, side * 1.1),
-        new THREE.Vector3(0.6, 1.5, 0.5),
-      );
-    }
-  } else {
-    for (const side of [-1, 1]) {
-      at(parts, cone(0.07, 0.18, 6, fur), side * 0.16, 0.94, 0, new THREE.Euler(0, 0, -side * 0.35));
-    }
-  }
-  // Face on the -Z hemisphere.
-  for (const side of [-1, 1]) {
-    at(parts, sphere(0.055, PAINT.eyeWhite, 7, 5), side * 0.11, 0.66, -0.25);
-    at(parts, sphere(0.028, PAINT.pupil, 6, 4), side * 0.11, 0.66, -0.29);
-    at(parts, sphere(0.045, PAINT.cheek, 6, 4), side * 0.2, 0.57, -0.2);
-  }
-  at(parts, box(0.1, 0.03, 0.04, PAINT.smile), 0, 0.55, -0.28);
-  return { id, geometry: merge(parts) };
+function riderFigure(seed: number, role: NpcRole): RiderVariant {
+  const appearance = makeAppearance(seed, role, RIDER_PALETTE);
+  return {
+    id: `rider-${appearance.species}-${appearance.role}-${seed}`,
+    geometry: buildTownieGeometry(appearance, {
+      pose: 'seated',
+      scale: (RIDER_HEIGHT / CROWN_Y) * appearance.sizeScale,
+    }),
+  };
 }
 
 /**
- * The rider pool, in assignment-rotation order. Nine figures — bears and pandas
- * first (2026-08-13 owner override: the cast reads like the heroes' world), the
- * pastel townsfolk interleaved so a full bus still shows variety and never
- * seats two identical riders side by side.
+ * The rider pool, in assignment-rotation order.
+ *
+ * Seeds are fixed rather than drawn, so the fleet is deterministic and a given
+ * seat always holds the same townsperson; roles rotate so a full bus shows the
+ * spread of species and job cues the pavement crowd shows. Bears and pandas lead
+ * the order (2026-08-13 owner override: the cast reads like the heroes' world).
  */
+const RIDER_CASTING: readonly (readonly [number, NpcRole])[] = [
+  [10_301, 'commuter'],
+  [10_302, 'baker'],
+  [10_303, 'student'],
+  [10_304, 'conductor'],
+  [10_305, 'shopkeep'],
+  [10_306, 'postmaster'],
+  [10_307, 'elder'],
+  [10_308, 'gardener'],
+  [10_309, 'nurse'],
+];
+
 export function buildRiderVariants(): RiderVariant[] {
-  return [
-    riderFigure('rider-cream-bear', RIDER_FUR.cream, 'round'),
-    riderFigure('rider-butter-tall', RIDER_FUR.butter, 'tall'),
-    riderFigure('rider-tan-bear', RIDER_FUR.tan, 'round'),
-    riderFigure('rider-lilac-droop', RIDER_FUR.lilac, 'droop'),
-    riderFigure('rider-panda', RIDER_FUR.cream, 'round', RIDER_FUR.espresso),
-    riderFigure('rider-peach-tuft', RIDER_FUR.peach, 'tuft'),
-    riderFigure('rider-cocoa-bear', RIDER_FUR.cocoa, 'round'),
-    riderFigure('rider-sky-tall', RIDER_FUR.sky, 'tall'),
-    riderFigure('rider-strawberry-round', RIDER_FUR.strawberry, 'round'),
-  ];
+  return RIDER_CASTING.map(([seed, role]) => riderFigure(seed, role));
 }
 
 function carWheels(r: number, halfTrack: number, halfBase: number): { x: number; y: number; z: number }[] {
