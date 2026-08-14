@@ -1164,6 +1164,7 @@ no new geometry family is introduced. `geometries` and `textures` counts are unc
 | — ribbon **measured** (50 edges, 204.8 m, no pavilion yet) | C | **+2,128** | **+2,128** |
 | — hill planting **measured** (§C.8, +67 props) | C | — | **+6,129** |
 | — phantom-deck fix **measured** (§C.8, road row 67,156 → 65,752) | R | — | **−1,404** |
+| — mobile prop LOD **measured** (§E.4, prop row 464,212 → 343,540) | H | 0 | **−120,672** |
 | **C subtotal** | | **+2,360** | **+2,360** |
 | Terrain (resolution unchanged) | H | 0 | 0 |
 | **TOTAL** | | **+10,140** | **+8,490** |
@@ -1179,20 +1180,16 @@ row, per §6.3 rule 8) is: drop the alley ribbon's two 0.80 m verge bands on mob
 verges are flush with the running surface, so merging them into the travel quad is invisible
 and saves ~40 % of the alley ribbon.
 
-> **Open defect — `district:hilltop` is over the mobile triangle budget.** Measured on the
-> live world: **381,091 / 300,000**. This is not caused by the park planting and must not be
-> attributed to it: with the planting stashed out, the same capture reads **370,123**, so
-> Phase 5 adds 3.3 % to an overrun that was already 23 % over. It landed unmeasured with the
-> hill itself, because that phase verified only the spawn captures. The gating spawn states
-> are comfortable — desktop 449,431 / 750,000 and mobile 276,578 / 300,000 — so this is a
-> vantage-specific failure: standing on the crest puts the whole planted lawn plus the
-> downtown skyline in one frustum.
+> **~~Open defect~~ Fixed — `district:hilltop` was over the mobile triangle budget.** Recorded
+> here at **381,091 / 300,000** when Phase 5 landed. The remedy suggested below — a mobile
+> draw-distance cull, or `buildScatter(density < 1)`, "both worth measuring against each
+> other" — is exactly what happened, and the answer was *both*: see **§E.4**.
 >
-> **It is deliberately not fixed here.** The remedy is a renderer/LOD change — either a
-> mobile-only draw-distance cull on prop chunks (fog is 190 → 620, so a ~260 m cull would pop
-> only faintly) or passing `density < 1` to `buildScatter` on mobile, a parameter that already
-> exists and that `World.ts` currently never passes. Both are worth measuring against each
-> other, and neither belongs in a planting diff. Track as its own change.
+> Two things in the original entry were wrong and are worth keeping visible. First, the defect
+> was never `district:hilltop`-specific; a full sweep of all 28 `setState` names found
+> **10 of them over the mobile budget**, and hilltop was only the third worst. Naming one
+> vantage from one capture made a systemic overrun look local. Second, the two remedies are not
+> alternatives — neither one alone clears the worst state.
 
 ### E.3 CPU / world build
 
@@ -1205,6 +1202,91 @@ and saves ~40 % of the alley ribbon.
 The broadphase is a prerequisite (§B.5). With it, world build gets **faster than today** while
 carrying four times the road geometry. Publish `world.roads.distanceQueries` and
 `world.roads.bucketMax` so the next person who adds 40 segments sees the cost immediately.
+
+### E.4 Mobile prop LOD — the fix for the §E overrun
+
+Two levers, both in [World.ts](../../src/world/World.ts), both mobile-only:
+
+| Constant | Value | What it does |
+|---|---:|---|
+| `MOBILE_SCATTER_DENSITY` | `0.5` | passed to `buildScatter`, which divides each layer's grid pitch by `sqrt(density)` — so half the jittered-grid props |
+| `SCATTER_CULL_RADIUS` | `200` m | per-frame visibility toggle on the 54 baked nature chunks, from `updatePresentation` |
+
+#### Why both, and why these numbers
+
+The sweep is the reason. Measuring one vantage and generalising is what produced the wrong
+diagnosis in the first place, so every candidate was scored across all 28 states, with
+`prairie` — the worst case for a *distance* cull, because its vegetation is dense in the near
+field — as the deciding row:
+
+| Configuration | world prop triangles | `prairie` frame |
+|---|---:|---:|
+| as landed in #20 | 464,212 | 382,098 |
+| density 0.5, cull 240 m | 343,540 | 319,923 |
+| density 0.4, cull 240 m | 322,491 | 315,389 |
+| **density 0.5, cull 200 m** | **343,540** | **288,279** |
+
+Two readings fall out of that table. Pushing density from 0.5 to 0.4 buys only ~6 % more,
+because a growing share of what remains is the farm crop rows and fencing, which are not
+jittered-grid layers and do not thin at all — paying for that in extra bald ground is a bad
+trade. And the cull radius is worth far more than the last slice of density: 240 → 200 m saves
+31,644 triangles at `prairie` where density 0.5 → 0.4 saves 4,534.
+
+200 m was chosen against the fog, not against the budget. `fogNear` is 190, so 200 is the
+nearest radius at which a chunk has already begun to haze out; the budget alone would have
+accepted 240. The cull measures **horizontal distance to the chunk's nearest point**, not to
+its centre — a chunk is 64 m across, so a centre test would blink props out while they stood
+45 m nearer than the radius claims. Vertical distance is deliberately excluded: from
+Bellflower Hill's crest the camera is ~11 m up, and folding that in would pull the whole ring
+in by a metre for no visual reason.
+
+One consequence to be explicit about: `density = 0.5` produces a *different* grid, not a subset
+of the desktop one, so mobile and desktop no longer share prop positions. Both are seeded, so
+each platform is reproducible against itself, which is all a capture baseline requires.
+
+#### Measured result: 10 of 28 mobile states over → 0 of 28
+
+Every state that was over budget, before and after (mobile, limit 300,000):
+
+| state | before | after | Δ |
+|---|---:|---:|---:|
+| `district:alley-parking` | 412,506 | 291,527 | −120,979 |
+| `prairie` | 382,098 | 288,279 | −93,819 |
+| `district:hilltop` | 367,116 | 264,309 | −102,807 |
+| `clinic-interior` | 362,567 | 268,901 | −93,666 |
+| `school-interior` | 355,896 | 284,171 | −71,725 |
+| `bakery-interior` | 329,926 | 291,738 | −38,188 |
+| `plaza` | 325,001 | 255,453 | −69,548 |
+| `district:facades` | 315,196 | 288,074 | −27,122 |
+| `farm` | 314,990 | 282,935 | −32,055 |
+| `district:alley` | 301,408 | 246,708 | −54,700 |
+
+Worst remaining state is `bakery-interior` at 291,738 — **2.8 % of headroom**, which is thin;
+the next system that adds mobile geometry must re-run this sweep rather than trusting the
+spawn capture. Draw calls came down with it (worst state 101 → 93 of 150). Spawn capture:
+mobile 276,178 → 272,936 triangles, and the visual metrics barely move — colour entropy
+5.79 → 5.80 bits, edge density 0.351 → 0.352 — so the thinning does not read as a flattened
+image at the gating vantage.
+
+Desktop is untouched and was verified so: `props 4346`, `propTriangles 464212`,
+`chunksCulled 0`, spawn 449,431 triangles — identical to the figures in §C.8.
+
+#### The diagnostic
+
+`world.chunksCulled` (0 on desktop, 28 at the mobile spawn) is the only counter that moves if
+the cull silently stops being applied — a capture can assert the LOD *ran* instead of assuming
+it. It belongs to the same rule as §F.3: a system that cannot be observed cannot be regressed
+against.
+
+> **Open defect — two desktop vantages are over 750,000 triangles.** Found by the same sweep
+> and **not fixed here**: `prairie` **810,570 / 750,000** and `district:alley-parking`
+> **798,731 / 750,000**. This predates both this change and #20 — desktop geometry is
+> bit-identical before and after — and it has a different cause than the mobile overrun, so the
+> same remedy does not transfer. At `prairie` the near-field vegetation alone is 271,741
+> triangles and `outline:nature-chunk` adds 73,802; a 280 m cull recovers only 23,760 there.
+> Fixing it properly means either a real LOD (impostor or reduced-detail chunk beyond ~150 m)
+> or thinning desktop scatter, and the second changes the primary visual baseline for every
+> capture in this repo. Track as its own change; do not bolt it onto a feature diff.
 
 ---
 
@@ -1307,6 +1389,7 @@ produce the table in §C.6 (8.00 m central difference, 1 m spacing on centre lin
 | `world.roads` (extend) | `profiles: {highway, arterial, street, lane, path}`, `alleys`, `curvedEdges`, `maxTurnDeg`, `maxTrim`, `bucketMax`, `distanceQueries` |
 | `world.zoning` (new) | `blocks`, `civic`, `commercial`, `residential`, `park`, `plots`, `commercialPlots`, `downgraded`, `violations`, `kerbBays`, `alleyBays`, `alleys`, `highwayVetoed`, `civicPromoted`, `highwayBlocked` |
 | `world.terrain` (new) | `districtRelief`, `maxStreetGrade`, `maxSidewalkGrade`, `gradeSamplesOverCap` |
+| `world` (extend, §E.4) | `chunksCulled` — nature chunks the mobile draw-distance cull is hiding this frame; 0 on desktop |
 
 Gate values for CI: `world.zoning.violations === 0`, `world.terrain.gradeSamplesOverCap === 0`,
 `world.roads.curvature.maxStreetTurnDeg < 31.79`, `world.roads.signals === 41`,
