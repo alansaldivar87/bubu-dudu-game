@@ -23,3 +23,6 @@ src/assets/voice/**/*.mp3
 src/assets/voice/**/*.ogg
 src/assets/voice/**/*.wav
 src/assets/voice/**/*.m4a
+
+# Night-shift ledger (machine state for the autonomous pipeline).
+.claude/nightshift/
