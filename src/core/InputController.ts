@@ -9,6 +9,15 @@ import { ACTIONS, ACTION_BY_CODE, type ActionId, type ActionSpec } from './actio
 class VirtualStick {
   readonly value = new THREE.Vector2();
 
+  /**
+   * 0..1 deflection of THIS stick alone. Deliberately separate from
+   * `readMovement()`, which sums the keyboard in and normalises — see the
+   * warning in `updateRun()`.
+   */
+  get magnitude(): number {
+    return this.value.length();
+  }
+
   private pointerId: number | null = null;
   private centerX = 0;
   private centerY = 0;
@@ -67,7 +76,15 @@ class VirtualStick {
   }
 
   private updateKnob(): void {
-    const travel = 38;
+    // Proportional, not a hardcoded 38px: the stick is now 118–156px depending
+    // on breakpoint, and a fixed travel makes the knob under-shoot badly on a
+    // tablet — the stick looks broken because the knob never reaches the rim.
+    // 0.6 of the input radius keeps the knob (46% of the ring) inside the ring
+    // at full deflection.
+    //
+    // `radius` is only assigned on pointerdown; updateKnob also runs from onUp,
+    // where `value` is (0,0), so a stale radius cannot matter.
+    const travel = this.radius * 0.6;
     this.knob.style.transform = `translate(calc(-50% + ${this.value.x * travel}px), calc(-50% + ${this.value.y * travel}px))`;
   }
 }
@@ -85,6 +102,12 @@ export type InputElements = {
    * markup, so a button can never advertise a key it is not bound to.
    */
   actionCluster: HTMLElement;
+  /**
+   * Optional container for `slot: 'trigger'` buttons. When present the Run pill
+   * builds HERE — above the move stick, under the left thumb — instead of in
+   * the action cluster on the far side of the screen. Absent = old behaviour.
+   */
+  triggerDock?: HTMLElement;
   /** Desktop mouse-look surface (the canvas): drag to swing the camera. */
   lookSurface?: HTMLElement;
 };
@@ -176,7 +199,7 @@ export class InputController {
   constructor(private readonly elements: InputElements) {
     this.moveStick = new VirtualStick(elements.moveStick, elements.moveKnob);
     this.lookStick = new VirtualStick(elements.lookStick, elements.lookKnob);
-    this.buildButtons(elements.actionCluster);
+    this.buildButtons(elements.actionCluster, elements.triggerDock);
 
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
@@ -210,7 +233,7 @@ export class InputController {
    * face-button diamond, each circle carrying its icon, its name and its keycap.
    * The legend cannot drift from the binding because both are the same row.
    */
-  private buildButtons(container: HTMLElement): void {
+  private buildButtons(container: HTMLElement, dock?: HTMLElement): void {
     container.replaceChildren();
     const triggers = document.createElement('div');
     triggers.className = 'trigger-row';
@@ -218,9 +241,21 @@ export class InputController {
     diamond.className = 'face-diamond';
     container.append(triggers, diamond);
 
+    // When a dock is supplied, trigger-slot buttons build over there instead.
+    // The in-cluster row still exists and is collapsed by
+    // `#action-cluster .trigger-row:empty { display: none }`, so no gap is left.
+    let dockRow: HTMLElement | null = null;
+    if (dock) {
+      dock.replaceChildren();
+      dockRow = document.createElement('div');
+      dockRow.className = 'trigger-row';
+      dock.append(dockRow);
+    }
+
     for (const spec of ACTIONS) {
       const button = this.createButton(spec);
-      (spec.slot === 'trigger' ? triggers : diamond).append(button);
+      const parent = spec.slot === 'trigger' ? (dockRow ?? triggers) : diamond;
+      parent.append(button);
       const state = this.actions.get(spec.id);
       if (state) state.button = button;
     }
@@ -250,6 +285,22 @@ export class InputController {
 
     button.append(icon, label, key);
 
+    if (spec.latch) {
+      // Toggle, not press-and-hold. Deliberately does NOT go through
+      // press()/release(): keeping the latch out of ActionState means a stray
+      // Shift keyup cannot silently cancel a latch the player set by tapping,
+      // and a latched run survives the player lifting every finger.
+      const toggle = (event: PointerEvent) => {
+        event.preventDefault();
+        this.runLatched = !this.runLatched;
+        button.classList.toggle('is-pressed', this.runLatched);
+        this.syncRunVisual();
+      };
+      button.addEventListener('pointerdown', toggle);
+      this.buttonTeardown.push(() => button.removeEventListener('pointerdown', toggle));
+      return button;
+    }
+
     const down = (event: PointerEvent) => {
       event.preventDefault();
       this.press(spec.id, true);
@@ -270,6 +321,95 @@ export class InputController {
     });
 
     return button;
+  }
+
+  /* --- run ------------------------------------------------------------------
+     Three sources, one state:
+
+       stick   pushed to the rim and held there    (primary, touch)
+       latch   the Run pill, tapped on/tapped off  (fallback, touch + a11y)
+       key     Shift, momentary                    (keyboard, unchanged)
+
+     The stick path is the one that matters: it needs no second thumb, so
+     steering and running are a single motion. Holding a separate trigger while
+     steering with the other thumb is a two-hand differentiation task that a
+     five-year-old does not reliably have.
+
+     Force/pressure is deliberately NOT a source. Most hardware reports a
+     constant 0.5, so a pressure route would be a control that silently does not
+     exist on most devices. If it is ever added it may only ACCELERATE
+     engagement, never be the sole way in.
+  --------------------------------------------------------------------------- */
+
+  /** Deflection at which the stick starts a run. */
+  private static readonly RUN_ENGAGE = 0.82;
+  /**
+   * ...and the lower one at which it stops. The gap is the whole trick: with a
+   * single threshold, a thumb resting near the rim crosses it several times a
+   * second and the run state strobes — visibly in the animation state machine
+   * and audibly if it ever drives a voice line.
+   */
+  private static readonly RUN_RELEASE = 0.65;
+  /** A flick past the rim while turning is not a request to run. */
+  private static readonly RUN_DWELL_MS = 140;
+
+  private stickRunActive = false;
+  private stickPastEdgeSince = 0;
+  private runLatched = false;
+
+  /** Call once per frame from `Game.update`, BEFORE `readMovement()`. */
+  updateRun(nowMs: number = performance.now()): void {
+    // !!! moveStick.magnitude, NOT readMovement().length().
+    // readMovement() sums keyVector + stick and normalises, so a single WASD
+    // press is magnitude 1.0 by construction — reading it here would put the
+    // keyboard into a permanent run and make Shift meaningless.
+    const magnitude = this.moveStick.magnitude;
+
+    if (this.stickRunActive) {
+      if (magnitude < InputController.RUN_RELEASE) {
+        this.stickRunActive = false;
+        this.stickPastEdgeSince = 0;
+      }
+    } else if (magnitude >= InputController.RUN_ENGAGE) {
+      if (this.stickPastEdgeSince === 0) this.stickPastEdgeSince = nowMs;
+      else if (nowMs - this.stickPastEdgeSince >= InputController.RUN_DWELL_MS) {
+        this.stickRunActive = true;
+      }
+    } else {
+      this.stickPastEdgeSince = 0;
+    }
+
+    this.syncRunVisual();
+  }
+
+  /**
+   * Running is shown three ways — the stick ring appears, it spins, and the
+   * pill slides on — so the state survives colour-blindness AND reduced motion.
+   */
+  private syncRunVisual(): void {
+    const running = this.isRunning();
+    this.elements.moveStick.classList.toggle('is-running', running);
+    const button = this.actions.get('run')?.button;
+    button?.classList.toggle('is-running', running);
+    button?.classList.toggle('is-auto', this.stickRunActive && !this.runLatched);
+    button?.setAttribute('aria-pressed', String(running));
+  }
+
+  /** Latch OR stick OR key. */
+  isRunning(): boolean {
+    return this.runLatched || this.stickRunActive || this.isHeld('run');
+  }
+
+  /**
+   * Set the run latch directly. `simulatePress('run')` presses and releases, so
+   * it cannot express a SUSTAINED run — this is the honest hook for a test or a
+   * scripted demo that needs the player to keep running.
+   */
+  setRunLatched(on: boolean): void {
+    if (this.runLatched === on) return;
+    this.runLatched = on;
+    this.actions.get('run')?.button?.classList.toggle('is-pressed', on);
+    this.syncRunVisual();
   }
 
   /** Movement intent in screen axes (+y = away from the camera is -y). */
@@ -344,7 +484,7 @@ export class InputController {
   // --- `PlayerInput` structural adapters (entities/Player.ts) ---
 
   isDashHeld(): boolean {
-    return this.isHeld('run');
+    return this.isRunning();
   }
 
   isJumpHeld(): boolean {
@@ -364,6 +504,7 @@ export class InputController {
     for (const teardown of this.buttonTeardown) teardown();
     this.buttonTeardown.length = 0;
     this.elements.actionCluster.replaceChildren();
+    this.elements.triggerDock?.replaceChildren();
     this.elements.lookSurface?.removeEventListener('pointerdown', this.onLookDragDown);
     this.elements.lookSurface?.removeEventListener('pointermove', this.onLookDragMove);
     this.elements.lookSurface?.removeEventListener('pointerup', this.onLookDragUp);

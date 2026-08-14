@@ -95,6 +95,12 @@ export class Companion {
     return this.controller.ground.grounded;
   }
 
+  /** See the matching note on `Player.consumeFootstep` — same edge-triggered gate. */
+  consumeFootstep(): boolean {
+    const stepped = this.rig.consumeFootstep();
+    return stepped && this.grounded;
+  }
+
   /** Hand the motor the real baked world once `World` has populated and baked it. */
   attachPhysics(world: ColliderWorld): void {
     this.controller.setWorld(world);
