@@ -180,6 +180,11 @@ interface ThreeGameTestHooks {
    * frame. `surface` is the road band under their feet from
    * `surfaceAt`, so a probe can assert "no stationary NPC on a carriageway"
    * without re-deriving the road cross-section.
+   *
+   * `road` is the CLASS that band belongs to, and the band alone is not enough
+   * without it: a service alley (§D.3) is a shared surface whose whole width is
+   * a `travel` band, and standing on one is the intended behaviour, not the bug.
+   * `'offroad'` when the point is past every right of way.
    */
   npcCensus(): {
     x: number;
@@ -188,6 +193,7 @@ interface ThreeGameTestHooks {
     speed: number;
     crossing: boolean;
     surface: string;
+    road: string;
   }[];
   /** Freeze the simulation while continuing to render the current frame. */
   setPausedForScreenshot(paused: boolean): void;

@@ -27,7 +27,7 @@ import {
   walkwayOffset,
 } from '../world/RoadNetwork';
 import { cityBlocks, cityPlots, zoningReport } from '../world/Zoning';
-import { CITY, WORLD, gradeReport, surfaceAt } from '../world/worldMap';
+import { CITY, WORLD, gradeReport } from '../world/worldMap';
 
 /** The whole heightfield is walkable; only the terrain edge is out of bounds. */
 const ARENA: ArenaBounds = {
@@ -866,15 +866,24 @@ export class Game {
       },
       // Whole population, not the render budget: an NPC stranded in a traffic
       // lane is stranded whether or not it survived the LOD cull this frame.
+      //
+      // Band AND class, because the band alone cannot answer the question the
+      // census exists for. A service alley is a shared surface (§D.3) whose
+      // entire 6.40 width reads as `travel`, so a probe that gates on the band
+      // alone convicts the delivery-yard cast of standing in traffic.
       npcCensus: () =>
-        this.world.agents.map((npc) => ({
-          x: npc.x,
-          z: npc.z,
-          activity: npc.activity,
-          speed: npc.speed,
-          crossing: npc.crossing,
-          surface: surfaceAt(npc.x, npc.z) ?? 'offroad',
-        })),
+        this.world.agents.map((npc) => {
+          const profile = roadProfileAt(npc.x, npc.z);
+          return {
+            x: npc.x,
+            z: npc.z,
+            activity: npc.activity,
+            speed: npc.speed,
+            crossing: npc.crossing,
+            surface: profile.band ?? 'offroad',
+            road: profile.cls ?? 'offroad',
+          };
+        }),
       setPausedForScreenshot: (paused: boolean) => {
         this.pausedForScreenshot = paused;
       },
