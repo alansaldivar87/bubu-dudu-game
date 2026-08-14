@@ -25,6 +25,7 @@ import {
   roundedBox,
   type PaletteName,
 } from './interior/primitives';
+import { VENUE_ZONES, type Zone } from './Zoning';
 
 /**
  * Named places, and the exterior signature that makes each one legible.
@@ -840,8 +841,12 @@ export type VenueSlot = {
   readonly x: number;
   readonly z: number;
   readonly yaw: number;
-  /** Largest footprint the plot can take without spilling into the street. */
-  readonly allowance: number;
+  /** Widest footprint the plot can take along the street. */
+  readonly frontage: number;
+  /** Deepest footprint the plot can take street-to-rear. */
+  readonly depth: number;
+  /** Zoning verdict for this plot; a venue may only claim a zone it belongs in. */
+  readonly zone: Zone;
   /** Distance from the district centre; venues claim the nearest plots first. */
   readonly rank: number;
 };
@@ -901,6 +906,12 @@ class Registry implements VenueRegistry {
  * settle on the ring. A venue that cannot fit its nearest free plot keeps looking
  * outward rather than being shrunk — the same pick-to-fit discipline the kit
  * models get, for the same reason.
+ *
+ * Zoning (§D.6) narrows "fit" from a size test to a size-and-zone test. Without
+ * it, rank ordering alone put the town hall on whichever plot happened to be
+ * nearest the centre, which after §D.3 is a 13.25 x 11.00 shopfront strip — the
+ * civic core would have gone to a bakery and the town hall to a back lane. Each
+ * venue now declares the zones it belongs in and skips past everything else.
  */
 export function placeVenues(
   slots: readonly VenueSlot[],
@@ -914,10 +925,29 @@ export function placeVenues(
   let triangles = 0;
 
   for (const spec of VENUES) {
-    const need = Math.max(spec.footprint.width, spec.footprint.depth);
-    const index = ordered.findIndex((slot, i) => !taken.has(i) && slot.allowance >= need);
+    const zones = VENUE_ZONES[spec.kind];
+    // The zone list is a PREFERENCE ORDER, not a set. Read as a set, the police
+    // station (`commercial | civic`) took whichever plot was nearest, and since
+    // the civic ring is nearest the centre it ate one of the four civic plots —
+    // leaving the town hall and the school homeless with commercial frontage to
+    // spare. Walking the list in order means a venue only reaches its fallback
+    // zone once its home zone is genuinely full.
+    let index = -1;
+    for (const zone of zones) {
+      index = ordered.findIndex(
+        (slot, i) =>
+          !taken.has(i) &&
+          slot.zone === zone &&
+          slot.frontage >= spec.footprint.width &&
+          slot.depth >= spec.footprint.depth,
+      );
+      if (index >= 0) break;
+    }
     if (index < 0) {
-      unplaced.push(`${spec.id} (needs ${need.toFixed(2)})`);
+      unplaced.push(
+        `${spec.id} (needs ${spec.footprint.width.toFixed(2)} x ` +
+          `${spec.footprint.depth.toFixed(2)} in ${zones.join('|')})`,
+      );
       continue;
     }
     taken.add(index);

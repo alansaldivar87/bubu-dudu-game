@@ -15,6 +15,7 @@ import { createTrafficSystem, type TrafficSystem } from '../systems/TrafficSyste
 import { AssetLibrary } from './AssetLibrary';
 import { HittableProps, type HittableKind, type PunchResult } from './HittableProps';
 import { COMMERCIAL_MODELS, SUBURBAN_MODELS, buildCity, type CityDiagnostics } from './CityDistrict';
+import { zoningTotals, type ZoningTotals } from './Zoning';
 import { buildFarmsteads } from './FarmStructures';
 import { NATURE_MODELS, buildScatter } from './ScatterField';
 import { SkySystem } from './Sky';
@@ -101,6 +102,7 @@ export type WorldSubsystemStats = {
     outsideMaxGrade: number;
     outsideSamplesOverCap: number;
   } | null;
+  zoning: ZoningTotals;
   city: CityDiagnostics | null;
   interiors: InteriorSystem['diagnostics'] | null;
   grass: ReturnType<NonNullable<Terrain['grass']>['getStats']> | null;
@@ -318,6 +320,11 @@ export class World {
     return {
       roads,
       terrain: this.terrainDiagnostics,
+      // §C.10: zoning is a pure function of the lattice, so it answers whether
+      // or not the city has finished streaming its models in. Publishing it
+      // beside `city` is what lets a capture tell "the town hall has no plot"
+      // apart from "the town hall's GLB has not landed yet".
+      zoning: zoningTotals(),
       city: this.cityDiagnostics,
       interiors: this.interiors ? this.interiors.diagnostics : null,
       grass: this.terrain.grass ? this.terrain.grass.getStats() : null,

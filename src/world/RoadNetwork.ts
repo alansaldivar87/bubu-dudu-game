@@ -1,3 +1,4 @@
+import { alleySegments } from './Zoning';
 import { distanceToSegment, smoothstep } from './noise';
 import { CITY, cityMaskAt } from './worldMap';
 
@@ -21,6 +22,13 @@ import { CITY, cityMaskAt } from './worldMap';
  *    lazily memoised. Laziness also keeps world-build cost identical to the
  *    pre-extraction baseline: nothing beyond the distance field is computed unless a
  *    consumer asks for it.
+ * 3. **`buildGraph` may only call zoning functions that do not need the graph.**
+ *    `Zoning.ts` joined the cycle when the service alleys became `lane` edges
+ *    (§D.3): this module reads `alleySegments()`, and that module reads
+ *    `CITY_STREETS` / `roadProfile` / `authoredHighwayDistanceAt` back. All three
+ *    are graph-free by construction. A `highwayDistanceAt` inside zoning would
+ *    recurse through `buildGraph` forever, which is why the authored variant
+ *    exists.
  */
 
 // ---------------------------------------------------------------------------
@@ -630,6 +638,7 @@ interface Graph {
   readonly highwaySegments: SegmentIndex;
   readonly arterialSegments: SegmentIndex;
   readonly streetSegments: SegmentIndex;
+  readonly laneSegments: SegmentIndex;
 }
 
 const NODE_EPSILON = 1e-4;
@@ -722,6 +731,27 @@ function buildGraph(): Graph {
     });
   }
 
+  // §D.3: the service alleys behind the commercial strips are REAL roads of the
+  // `lane` class, not decorative strips. Pushing them into `raw` alongside the
+  // lattice is the whole implementation: they get nodes, legs, trims, a deck at
+  // each mouth, the distance field, terrain flattening, the asphalt splat, the
+  // ribbon and vehicle routing for free, and every one of those systems stays
+  // ignorant that an alley is a different kind of thing from a street.
+  //
+  // The alleys come from the zoning module, which is why this import is a cycle
+  // — see that module's header for the two rules that keep it safe. The relevant
+  // one here: `alleySegments()` must not need the graph, or this call recurses.
+  for (const alley of alleySegments()) {
+    raw.push({
+      ax: alley.ax,
+      az: alley.az,
+      bx: alley.bx,
+      bz: alley.bz,
+      profile: 'lane',
+      route: alley.route,
+    });
+  }
+
   // --- node set: every endpoint plus every proper crossing -------------------
   const nodeIndex = new Map<string, number>();
   const nodeX: number[] = [];
@@ -807,8 +837,21 @@ function buildGraph(): Graph {
     // signalised because it sat on a centre-line coordinate, and is now signalised
     // because a boulevard actually runs through it. The resulting signal set is
     // identical, which is the regression test.
+    //
+    // "arterial x street" means two MAJOR roads. Once the service alleys became
+    // real edges (§D.3), `legCount >= 3 && touches an arterial` started
+    // signalising every alley mouth on a boulevard — a full traffic signal for a
+    // 3.5 m/s back lane, which is both absurd and a §2.6 violation. An alley
+    // mouth is a stop, so the signal test counts only major leg-directions.
     const onBoulevard = approaches.some((edge) => edges[edge].profile === 'arterial');
-    const control: NodeControl = legCount < 3 ? 'none' : onBoulevard ? 'signal' : 'stop';
+    let majorLegs = 0;
+    for (const leg of legs[id]) {
+      if (edges[leg.edge].profile !== 'lane' && edges[leg.edge].profile !== 'path') {
+        majorLegs += leg.directions.length;
+      }
+    }
+    const control: NodeControl =
+      legCount < 3 ? 'none' : onBoulevard && majorLegs >= 3 ? 'signal' : 'stop';
     return {
       id,
       x,
@@ -854,6 +897,7 @@ function buildGraph(): Graph {
     highwaySegments: pack('highway'),
     arterialSegments: pack('arterial'),
     streetSegments: pack('street'),
+    laneSegments: pack('lane'),
   };
 }
 
@@ -1400,18 +1444,24 @@ function nearestDistance(x: number, z: number, index: SegmentIndex): number {
 /** Broadphase counters for `world.roads` (§F.3). */
 export function roadFieldStats(): {
   segments: number;
-  profiles: Record<'highway' | 'arterial' | 'street', number>;
+  profiles: Record<'highway' | 'arterial' | 'street' | 'lane', number>;
   bucketMax: number;
   distanceQueries: number;
 } {
   const roads = graph();
-  const packs = [roads.highwaySegments, roads.arterialSegments, roads.streetSegments];
+  const packs = [
+    roads.highwaySegments,
+    roads.arterialSegments,
+    roads.streetSegments,
+    roads.laneSegments,
+  ];
   return {
     segments: packs.reduce((total, pack) => total + pack.segments.length / 4, 0),
     profiles: {
       highway: roads.highwaySegments.segments.length / 4,
       arterial: roads.arterialSegments.segments.length / 4,
       street: roads.streetSegments.segments.length / 4,
+      lane: roads.laneSegments.segments.length / 4,
     },
     bucketMax: packs.reduce((most, pack) => Math.max(most, pack.maxPerCell), 0),
     distanceQueries,
@@ -1428,11 +1478,20 @@ export function roadFieldStats(): {
  * flattening, the asphalt splat, the surface lookup and the class lookup — grass
  * under the boulevard's pavement.
  */
-const CITY_CLASSES = ['arterial', 'street'] as const;
+const CITY_CLASSES = ['arterial', 'street', 'lane'] as const;
 type CityClass = (typeof CITY_CLASSES)[number];
 
+/**
+ * The subset that has a kerb. An alley is `curbHeight: 0` — it is a shared
+ * surface, flush verge to verge — so the ground splat's concrete band must not
+ * measure from it, or every alley grows a pavement it does not have.
+ */
+const CURBED_CITY_CLASSES = CITY_CLASSES.filter((cls) => PROFILES[cls].curbHeight > 0);
+
 function cityPack(roads: Graph, cls: CityClass): SegmentIndex {
-  return cls === 'arterial' ? roads.arterialSegments : roads.streetSegments;
+  if (cls === 'arterial') return roads.arterialSegments;
+  if (cls === 'lane') return roads.laneSegments;
+  return roads.streetSegments;
 }
 
 function cityDistance(x: number, z: number): number {
@@ -1508,6 +1567,38 @@ export function highwayDistanceAt(x: number, z: number): number {
 }
 
 /**
+ * The same measurement taken straight off the authored `HIGHWAYS` polylines,
+ * **without building the graph**.
+ *
+ * `Zoning.cityBlocks()` needs it and cannot use `highwayDistanceAt`: zoning
+ * decides where the alleys go, `buildGraph()` reads the alleys, and a
+ * `graph()` call from inside zoning would therefore recurse forever. Measuring
+ * against the raw waypoints breaks the cycle — and is the honest measurement
+ * anyway, since the highway's route is authored, not derived.
+ *
+ * It differs from the graph version only at corner mitres, where the graph's
+ * trimmed legs pull a metre or so off the authored vertex. Zoning tests against
+ * an 8.4 clearance, so that is far inside the noise.
+ */
+export function authoredHighwayDistanceAt(x: number, z: number): number {
+  let nearest = Infinity;
+  for (const line of HIGHWAYS) {
+    for (let i = 1; i < line.length; i += 1) {
+      const distance = distanceToSegment(
+        x,
+        z,
+        line[i - 1][0],
+        line[i - 1][1],
+        line[i][0],
+        line[i][1],
+      );
+      if (distance < nearest) nearest = distance;
+    }
+  }
+  return nearest;
+}
+
+/**
  * Distance to the nearest paved centre-line *ignoring* the district clip — the
  * plaza/courtyard term in `groundWeightsAt` is measured from this, because a
  * courtyard should keep clear of the highway as well as of the streets.
@@ -1531,7 +1622,7 @@ export function curbedEdgeDistanceAt(x: number, z: number): number {
   if (cityMaskAt(x, z) < 0.02) return Infinity;
   const roads = graph();
   let nearest = Infinity;
-  for (const cls of CITY_CLASSES) {
+  for (const cls of CURBED_CITY_CLASSES) {
     const edge =
       nearestDistance(x, z, cityPack(roads, cls)) - PROFILES[cls].rightOfWay / 2;
     if (edge < nearest) nearest = edge;
@@ -1649,10 +1740,18 @@ export function roadProfileAt(
  * A CROSSING is not exempt and is not meant to be: a crossing is a place to walk
  * across, never a place to stop, so the carriageway reads as off-limits here even
  * where it is painted with zebra stripes.
+ *
+ * A `lane` is the one exception, and it is the point of the class rather than a
+ * loophole: a service alley (§D.3) is a SHARED SURFACE — no kerb, no markings,
+ * 3.5 m/s — where the pedestrian has priority and a delivery van creeps. Its
+ * travel band is somewhere a townsperson may legitimately stand, so refusing it
+ * would leave the delivery-yard cast permanently trying to leave their own alley.
  */
 export function pedestrianSafeAt(x: number, z: number): boolean {
-  const kind = surfaceAt(x, z);
-  return kind === null || kind === 'sidewalk' || kind === 'verge';
+  const { cls, lateral } = nearestRoad(x, z);
+  const kind = bandAt(PROFILES[cls], lateral)?.kind ?? null;
+  if (kind === null || kind === 'sidewalk' || kind === 'verge') return true;
+  return cls === 'lane';
 }
 
 /**
@@ -1974,13 +2073,48 @@ function buildSidewalkGraph(): SidewalkGraph {
     }
   }
 
+  // A `lane` has no kerb, so the loop above skips it and an alley would be a
+  // hole in the walk network — every shop back door unreachable on foot. On a
+  // shared surface the walkable line IS the centre line, so a lane gets ONE run
+  // at lateral 0, registered under side `0`.
+  //
+  // Both ends are trimmed back by the crossing road's half right-of-way, which
+  // is not cosmetic: an untrimmed run would put its terminal node in the middle
+  // of the street's carriageway, and the corner loop below would then measure
+  // the mouth link as cutting a road it never crosses — labelling the walk into
+  // one's own alley a stop-controlled crossing.
+  const majorHalfWidthAt = (nodeId: number): number => {
+    let widest = 0;
+    for (const leg of roads.legs[nodeId]) {
+      const other = PROFILES[roads.edges[leg.edge].profile];
+      if (other.curbHeight <= 0) continue;
+      widest = Math.max(widest, other.rightOfWay / 2);
+    }
+    return widest;
+  };
+  for (const edge of roads.edges) {
+    if (edge.profile !== 'lane') continue;
+    const t0 = majorHalfWidthAt(edge.a) / edge.length;
+    const t1 = 1 - majorHalfWidthAt(edge.b) / edge.length;
+    if (t1 - t0 < 1e-3) continue;
+    const steps = Math.max(1, Math.round((edge.length * (t1 - t0)) / SIDEWALK_SAMPLE_SPACING));
+    const run: number[] = [];
+    for (let i = 0; i <= steps; i += 1) {
+      offsetPoint(edge.id, t0 + ((t1 - t0) * i) / steps, 0, point);
+      run.push(addNode(point.x, point.z));
+    }
+    for (let i = 1; i < run.length; i += 1) link(run[i - 1], run[i], CROSS_NONE);
+    runs.set(`${edge.id}|0`, run);
+  }
+
   // Crossings: at every stop-controlled node, tie together the nearest sample on
   // each incident sidewalk run. That is what makes a corner traversable (§2.5.5).
   for (const node of roads.nodes) {
     if (node.control === 'none') continue;
     const corner: number[] = [];
     for (const leg of roads.legs[node.id]) {
-      for (const side of [-1, 1] as const) {
+      // Side 0 is the alley centre-line run; a kerbed road never registers one.
+      for (const side of [-1, 0, 1] as const) {
         const run = runs.get(`${leg.edge}|${side}`);
         if (!run) continue;
         let best = -1;

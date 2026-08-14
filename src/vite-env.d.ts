@@ -131,6 +131,44 @@ interface ThreeGameTestHooks {
     maxTerrainGrade: number;
     atTerrain: readonly [number, number];
   };
+  /**
+   * The zoning decision, block by block: which zone each block drew, which
+   * interior its alley bisects, how deep the shopfront strips came out, and the
+   * totals — including the two that are hard invariants, `downgraded` and
+   * `violations` (both must be 0 for a build to be legal under §D.5).
+   */
+  zoningReport(): {
+    blocks: {
+      cx: number;
+      cz: number;
+      zone: 'civic' | 'commercial' | 'residential' | 'park';
+      interiorX: number;
+      interiorZ: number;
+      alleyAxis: 'x' | 'z' | null;
+      stripDepth: number;
+      highwayVetoed: boolean;
+      civicPromoted: boolean;
+      plots: number;
+      blocked: number;
+    }[];
+    totals: {
+      blocks: number;
+      civic: number;
+      commercial: number;
+      residential: number;
+      park: number;
+      plots: number;
+      commercialPlots: number;
+      downgraded: number;
+      violations: number;
+      kerbBays: number;
+      alleyBays: number;
+      alleys: number;
+      highwayVetoed: number;
+      civicPromoted: number;
+      highwayBlocked: number;
+    };
+  };
   /** Cap the townsfolk instanced batch. Simulation is unaffected. */
   setNpcCount(count: number): void;
   /**
