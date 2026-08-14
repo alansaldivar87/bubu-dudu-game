@@ -1,10 +1,13 @@
 import * as THREE from 'three';
 import {
   curbedEdgeDistanceAt,
+  footwayCentre,
   highwayDistanceAt,
   pavedDistanceAt,
+  roadCentreLines,
   roadDistanceAt,
   roadMaskAt,
+  roadProfile,
 } from './RoadNetwork';
 import { clamp01, createFbm, smoothstep } from './noise';
 
@@ -129,6 +132,19 @@ export { plantableAt, pedestrianSafeAt, surfaceAt } from './RoadNetwork';
 // --- Noise fields -----------------------------------------------------------
 
 const macroNoise = createFbm(WORLD.seed, 4);
+/**
+ * The same macro field with octaves 3 and 4 removed — same seed, so octaves 1
+ * and 2 are numerically identical, not merely similar.
+ *
+ * In an fBm with lacunarity 2 and gain 0.5 every octave contributes the SAME
+ * peak slope: octave n has amplitude A/2ⁿ and wavelength λ/2ⁿ, so A/λ is
+ * constant. Macro's four octaves are 9.52 m @ 294 m, 4.76 @ 147, 2.38 @ 73.5
+ * and 1.19 @ 36.8 — each worth roughly 6.5 % of grade, but the top two carry
+ * only 20 % of the amplitude. The short wavelengths are where the grade budget
+ * goes and are not where readable relief comes from, so inside the district
+ * they are dropped and the amplitude is bought back as authored landforms.
+ */
+const macroSmoothNoise = createFbm(WORLD.seed, 2);
 const mesoNoise = createFbm(WORLD.seed + 17, 4);
 const microNoise = createFbm(WORLD.seed + 91, 3);
 const moistureNoise = createFbm(WORLD.seed + 233, 3);
@@ -154,6 +170,34 @@ function rectMask(
 
 export function cityMaskAt(x: number, z: number): number {
   return rectMask(x, z, CITY.centerX, CITY.centerZ, CITY.halfX, CITY.halfZ, 26);
+}
+
+/**
+ * The city mask again, on a 64 m feather instead of 26 — used ONLY to damp the
+ * macro field. The splat and the detail damping keep the 26.
+ *
+ * The district's worst grade was never a hill: it was this feather. The damping
+ * term shears the macro field across the ramp, so a 26 m band was carrying the
+ * whole 0→0.5 transition and produced 10.74 % at (−240, −208), on the outermost
+ * lattice line, which sits dead centre of the old feather. Proof that this is
+ * the cause and not the amplitude: raising the damping makes the peak WORSE
+ * (0.50 → 10.74 %, 0.65 → 12.01 %, 0.80 → 13.63 %) while lowering the relief.
+ * Hence a wider ramp and a damping constant that stays at 0.5.
+ */
+const CITY_DAMP_FEATHER = 64;
+/** Do not raise: see `cityDampMaskAt`. Higher damping means steeper streets. */
+const CITY_MACRO_DAMP = 0.5;
+
+export function cityDampMaskAt(x: number, z: number): number {
+  return rectMask(
+    x,
+    z,
+    CITY.centerX,
+    CITY.centerZ,
+    CITY.halfX,
+    CITY.halfZ,
+    CITY_DAMP_FEATHER,
+  );
 }
 
 export function fieldMaskAt(x: number, z: number): number {
@@ -191,20 +235,256 @@ export function drynessAt(x: number, z: number): number {
  * the fields and the roads so buildings sit level and crop rows stay readable.
  */
 export function heightAt(x: number, z: number): number {
-  const macro = macroNoise(x * 0.0034, z * 0.0034) * 12.5;
-  const meso = mesoNoise(x * 0.0115, z * 0.0115) * 3.1;
-  const micro = microNoise(x * 0.052, z * 0.052) * 0.55;
-
+  const damp = cityDampMaskAt(x, z);
   const city = cityMaskAt(x, z);
   const field = fieldMaskAt(x, z);
-  const roadDistance = roadDistanceAt(x, z);
-  const roadFlat = smoothstep(16, 4, roadDistance);
 
+  // Long-wavelength macro. Inside the district it cross-fades to the 2-octave
+  // version. 0.8 = scale4 / scale2 = (1/(1.875·0.7)) / (1/(1.5·0.7)): `createFbm`
+  // normalises by the octave-amplitude sum, so without this the two-octave field
+  // would come back 25 % hotter and the cross-fade would be a step, not a fade.
+  // With it, octaves 1–2 hold the exact absolute amplitude they already had.
+  const rough = macroNoise(x * 0.0034, z * 0.0034) * 12.5;
+  const smooth = macroSmoothNoise(x * 0.0034, z * 0.0034) * 12.5 * 0.8;
+  const macro = (rough + (smooth - rough) * damp) * (1 - CITY_MACRO_DAMP * damp - 0.25 * field);
+
+  const meso = mesoNoise(x * 0.0115, z * 0.0115) * 3.1;
+  const micro = microNoise(x * 0.052, z * 0.052) * 0.55;
+  const roadFlat = smoothstep(16, 4, roadDistanceAt(x, z));
   // Detail damping: paved and worked ground loses the small-scale bumps first.
   const flatten = clamp01(Math.max(city, field * 0.9, roadFlat * 0.85));
   const detail = (meso + micro) * (1 - flatten);
-  // The city also sits on a shallower version of the macro relief.
-  return macro * (1 - 0.5 * city - 0.25 * field) + detail;
+
+  // Landforms are added AFTER the city damping, on purpose: they are the relief
+  // the town is meant to keep. Damping them would defeat the whole exchange —
+  // short noise wavelengths out, authored shape in.
+  return macro + detail + landformsAt(x, z);
+}
+
+/**
+ * Raised-cosine dome, squared so it is C¹: both the value and the slope are
+ * exactly zero at `d = R`.
+ *
+ * That is the design lever. Max slope is analytic — `2.0396 · H / R`, attained
+ * at `d/R = 1/3` — so a dome can be placed with `R` no greater than its distance
+ * to the nearest street and it leaks *precisely nothing* onto that street. No
+ * clamping, no corridor levelling, no seams.
+ */
+function dome(x: number, z: number, cx: number, cz: number, R: number, H: number): number {
+  const d = Math.hypot(x - cx, z - cz) / R;
+  if (d >= 1) return 0;
+  const t = 0.5 + 0.5 * Math.cos(Math.PI * d);
+  return H * t * t;
+}
+
+/**
+ * The authored relief. Two broad landforms the boulevards climb and descend.
+ *
+ * Bellflower Hill — a 5.0 m dome at (−198, −160) with R = 48 — is NOT here yet.
+ * Its radius is exactly the block size, so it is flat and level at all four of
+ * its bounding streets, but only if the two lattice lines through its centre are
+ * truncated into a park super-block. That truncation changes node degrees and
+ * therefore the signal set, and removes four blocks from the plot enumerator, so
+ * it lands with the park zone rather than ahead of it. Until then the hill would
+ * be a 21.2 % grade laid across two live streets.
+ */
+function landformsAt(x: number, z: number): number {
+  return (
+    // Sunrise Rise — max slope 2.0396 · 4.5 / 200 = 4.59 %.
+    dome(x, z, -210, -150, 200, 4.5) -
+    // Willow Dip — max slope 2.0396 · 3.5 / 170 = 4.20 %.
+    dome(x, z, -30, -56, 170, 3.5)
+  );
+}
+
+// --- Grade audit ------------------------------------------------------------
+
+/**
+ * §C.5 grade cap. 8 % is `path`'s limit in WORLD_STANDARDS §2.1, applied to
+ * every surface a player walks or drives on.
+ */
+const GRADE_CAP = 0.08;
+/** Central-difference span. Matches the spec's probe so the numbers compare. */
+const GRADE_SPAN = 8.0;
+/** Spacing along a centre line. */
+const GRADE_STEP = 1.0;
+
+export interface GradeReport {
+  readonly cap: number;
+  /**
+   * Everything below is scoped to the CITY RECTANGLE, because that is what §C
+   * budgets: its baseline table measures "max grade on a street line", its
+   * predicted table probes the district, and its cap table is about the town a
+   * child walks around in. Highways crossing open country were never in that
+   * budget and cannot be brought into it without corridor levelling, which §C.5
+   * rules out. They are measured anyway, under `outsideDistrict`, so scoping the
+   * gate is a stated choice rather than a quiet one.
+   */
+  readonly maxCarriageway: number;
+  readonly atCarriageway: readonly [number, number];
+  readonly carriagewaySamples: number;
+  readonly maxSidewalk: number;
+  readonly atSidewalk: readonly [number, number];
+  readonly sidewalkSamples: number;
+  /** MUST be 0. The CI gate. */
+  readonly samplesOverCap: number;
+  /** The same audit beyond the city rectangle — reported, not gated. */
+  readonly outsideDistrict: {
+    readonly maxGrade: number;
+    readonly at: readonly [number, number];
+    readonly samples: number;
+    readonly samplesOverCap: number;
+  };
+  readonly districtRelief: number;
+  readonly reliefMin: number;
+  readonly reliefMax: number;
+  readonly maxTerrainGrade: number;
+  readonly atTerrain: readonly [number, number];
+}
+
+/** Grade along a heading, by central difference over `GRADE_SPAN`. */
+function gradeAlong(x: number, z: number, dirX: number, dirZ: number): number {
+  const h = GRADE_SPAN * 0.5;
+  const ahead = heightAt(x + dirX * h, z + dirZ * h);
+  const behind = heightAt(x - dirX * h, z - dirZ * h);
+  return Math.abs(ahead - behind) / GRADE_SPAN;
+}
+
+/**
+ * Walks every road centre line and both of its footway centre lines, and rakes
+ * the district on a 2 m grid, reproducing §C.6's probe exactly.
+ *
+ * Deliberately a probe and not a constraint: §C.5 concluded that explicit
+ * corridor levelling is the wrong fix, because the grades that broke the budget
+ * were a mask artefact rather than terrain. Levelling would be a second
+ * mechanism for a problem the feather width already solves, and it would put
+ * Voronoi seams at every junction. So this measures and reports; if it ever
+ * returns a non-zero `samplesOverCap`, the landform placement is wrong, not the
+ * roads.
+ */
+export function gradeReport(): GradeReport {
+  let maxCarriageway = 0;
+  let atCarriageway: [number, number] = [0, 0];
+  let maxSidewalk = 0;
+  let atSidewalk: [number, number] = [0, 0];
+  let carriagewaySamples = 0;
+  let sidewalkSamples = 0;
+  let samplesOverCap = 0;
+  let outsideMax = 0;
+  let outsideAt: [number, number] = [0, 0];
+  let outsideSamples = 0;
+  let outsideOverCap = 0;
+
+  const inDistrict = (x: number, z: number): boolean =>
+    Math.abs(x - CITY.centerX) <= CITY.halfX && Math.abs(z - CITY.centerZ) <= CITY.halfZ;
+
+  for (const line of roadCentreLines()) {
+    // Highways have no footway (`sidewalk` width 0), so only their carriageway
+    // is audited; `footwayCentre` would otherwise invent a walk in the verge.
+    const profile = roadProfile(line.cls);
+    let walk = 0;
+    for (const band of profile.bands) if (band.kind === 'sidewalk') walk = footwayCentre(line.cls);
+
+    const pts = line.points;
+    for (let i = 2; i < pts.length; i += 2) {
+      const ax = pts[i - 2];
+      const az = pts[i - 1];
+      const bx = pts[i];
+      const bz = pts[i + 1];
+      const length = Math.hypot(bx - ax, bz - az);
+      if (length < 1e-6) continue;
+      const dirX = (bx - ax) / length;
+      const dirZ = (bz - az) / length;
+      // Left normal, so ±`walk` are the two footways.
+      const nX = -dirZ;
+      const nZ = dirX;
+
+      for (let s = 0; s <= length; s += GRADE_STEP) {
+        const x = ax + dirX * s;
+        const z = az + dirZ * s;
+        const g = gradeAlong(x, z, dirX, dirZ);
+        if (!inDistrict(x, z)) {
+          outsideSamples += 1;
+          if (g > GRADE_CAP) outsideOverCap += 1;
+          if (g > outsideMax) {
+            outsideMax = g;
+            outsideAt = [x, z];
+          }
+        } else {
+          carriagewaySamples += 1;
+          if (g > GRADE_CAP) samplesOverCap += 1;
+          if (g > maxCarriageway) {
+            maxCarriageway = g;
+            atCarriageway = [x, z];
+          }
+        }
+        if (walk === 0) continue;
+        for (const side of [-1, 1] as const) {
+          const wx = x + nX * walk * side;
+          const wz = z + nZ * walk * side;
+          const wg = gradeAlong(wx, wz, dirX, dirZ);
+          if (!inDistrict(wx, wz)) {
+            outsideSamples += 1;
+            if (wg > GRADE_CAP) outsideOverCap += 1;
+            if (wg > outsideMax) {
+              outsideMax = wg;
+              outsideAt = [wx, wz];
+            }
+            continue;
+          }
+          sidewalkSamples += 1;
+          if (wg > GRADE_CAP) samplesOverCap += 1;
+          if (wg > maxSidewalk) {
+            maxSidewalk = wg;
+            atSidewalk = [wx, wz];
+          }
+        }
+      }
+    }
+  }
+
+  let reliefMin = Infinity;
+  let reliefMax = -Infinity;
+  let maxTerrainGrade = 0;
+  let atTerrain: [number, number] = [0, 0];
+  const x0 = CITY.centerX - CITY.halfX;
+  const x1 = CITY.centerX + CITY.halfX;
+  const z0 = CITY.centerZ - CITY.halfZ;
+  const z1 = CITY.centerZ + CITY.halfZ;
+  for (let z = z0; z <= z1; z += 2) {
+    for (let x = x0; x <= x1; x += 2) {
+      const h = heightAt(x, z);
+      if (h < reliefMin) reliefMin = h;
+      if (h > reliefMax) reliefMax = h;
+      const g = slopeAt(x, z);
+      if (g > maxTerrainGrade) {
+        maxTerrainGrade = g;
+        atTerrain = [x, z];
+      }
+    }
+  }
+
+  return {
+    cap: GRADE_CAP,
+    maxCarriageway,
+    atCarriageway,
+    carriagewaySamples,
+    maxSidewalk,
+    atSidewalk,
+    sidewalkSamples,
+    samplesOverCap,
+    outsideDistrict: {
+      maxGrade: outsideMax,
+      at: outsideAt,
+      samples: outsideSamples,
+      samplesOverCap: outsideOverCap,
+    },
+    districtRelief: reliefMax - reliefMin,
+    reliefMin,
+    reliefMax,
+    maxTerrainGrade,
+    atTerrain,
+  };
 }
 
 /** Approximate surface normal, used to keep props upright-ish on slopes. */

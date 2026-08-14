@@ -553,6 +553,25 @@ to 64 and removing macro octaves 3–4 inside the city fixes the cause; explicit
 levelling would be a second mechanism for a problem that no longer exists, and it would
 introduce Voronoi seams at junctions. Do not build it.
 
+> **Correction (landed in Phase 2).** The sentence above is wrong on one point of fact, and
+> the error mattered: **(−6, 8) was inside the built lattice.** The cross *streets* only
+> reached z = −16, but `buildGraph` emitted each north–south line spanning the full
+> `CITY.halfZ`, so `x = −6` ran 24.00 past its last cross street and terminated at
+> (−6, 8) in open ground. Fourteen such stubs existed, 336 m in total.
+>
+> Applying only this section's prescription therefore made the peak **worse** — 11.39 %,
+> up from the 10.74 % baseline — because a wider feather is a longer ramp for a stub that
+> sits inside it. The fix is the one §2.5 already implied and §2.8 now states: **trim every
+> lattice line to the outermost cross lines.** Street violations went 18 → 0 with it; the
+> feather widening and the octave removal are still both required, but they are not
+> sufficient alone.
+>
+> Cost of the trim, all verified benign: spans 98 → 84, crosswalks 136 → 114, stop signs
+> 92 → 72, signals 44 → 42 (all 12 signalised nodes survive; two arterial crossings became
+> 3-leg T-terminations and each shed one mast). Street dead ends 14 → 0, leaving only the
+> three pre-existing highway termini at the world edge. City structure is untouched —
+> plots 57, `plotsUnfit` 0, `venuesUnplaced` [].
+
 ### C.6 Predicted result — verify against exactly these numbers
 
 Measured on the full proposed world (curved lattice, alleys, boulevards, all three landforms,
@@ -580,6 +599,30 @@ tower stays in sight the whole way.
 Bellflower Hill only → relief **7.97 m**, max carriageway grade **6.84 %**, 0 samples over cap.
 Still 1.4× today's relief with a 36 % *reduction* in worst grade.
 
+**What Phase 2 actually landed**, via `gradeReport()` on the live world — the two grade rows
+hit the predicted numbers to four decimal places, and the relief row deliberately did not:
+
+| Metric | baseline | predicted | **Phase 2 measured** |
+|---|---:|---:|---:|
+| District relief | 5.64 m | 15.02 m | **10.57 m** — Bellflower Hill deferred |
+| Max carriageway grade | 10.74 % | 7.51 % | **7.5069 %** |
+| Carriageway + sidewalk samples over 8 % | 21 | 0 | **0** |
+| Max sidewalk grade | 10.43 % | 7.29 % | **7.2854 %** |
+| Max terrain grade | 10.79 % | 25.29 % | **12.83 %** (= 7.3°) |
+| Max highway grade (outside the district) | 9.85 % | — | **9.08 %**, 32 samples over cap |
+
+Relief lands at 10.57 rather than 15.02 because **Bellflower Hill is not in this phase**. Its
+R = 48 equals the block pitch, which is what makes it flat at all four bounding streets — but
+only if the two lattice lines through its centre are truncated into a park super-block first
+(§C.4). That truncation changes node degrees, and therefore the signal set, and removes four
+blocks from the plot enumerator, so it belongs with the park zone in Phase 3, not ahead of it.
+Sunrise Rise (R 200, H 4.5 → 4.59 % max) and Willow Dip (R 170, H −3.5 → 4.20 %) carry the
+relief until then.
+
+The 32 remaining over-cap samples are all **outside the city rectangle** — 26 on open-country
+highway carriageway, 6 on boundary-street footway hanging 7.2 m past the district edge — and
+are reported under `outsideDistrict`, not gated. §2.8 of WORLD_STANDARDS records why.
+
 ### C.7 What hills actually break (it is not walking)
 
 The motor has `slopeLimitDeg` 46° (= 103 % grade) and applies **no speed penalty for grade** —
@@ -597,7 +640,11 @@ The real costs are elsewhere, and each needs a fix landed with the terrain:
    7.5 % grade buries its nose 0.45 m. **Fix: sample ground at front and rear axle, pitch the
    body by `atan2(Δy, wheelbase)`.** Two extra height samples per vehicle per frame.
 3. **Camera.** Verify the follow rig does not clip terrain on the hill — the two new states
-   `district:hill` and `district:hilltop` exist precisely so this is testable.
+   `district:hill` and `district:hilltop` exist precisely so this is testable. Both frame
+   Bellflower Hill, so both land in Phase 3 with it; registering them earlier would have
+   given two states that show nothing they claim to show, which CLAUDE.md bans as no-op
+   hooks. Phase 2 registers `district:relief` instead — the E–W boulevard where it rides
+   3.76 m up over Sunrise Rise, which is relief this phase can actually prove.
 4. **Road cross-slope.** `buildRoadMesh` samples ground at *each* cross-section point, so a
    ribbon inherits the terrain's lateral roll. At ≤ 8 % that is ≤ 0.72 m across an 18.00 m ROW
    and reads as a road following the land, which is correct and desirable. It only becomes a

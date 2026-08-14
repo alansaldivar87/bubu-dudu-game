@@ -687,21 +687,35 @@ function buildGraph(): Graph {
   }
 
   const { x: linesX, z: linesZ } = lattice();
+  // Each line runs between the OUTERMOST CROSS LINES, not to the district
+  // half-extent. The east-west lines already did — their ends coincide with the
+  // outermost north-south lines — but the north-south lines used to overshoot
+  // the last cross street by 24.00 and stop in open ground.
+  //
+  // Those stubs were dead ends, which §2.5 forbids, and they were also the whole
+  // street-grade budget: every sample above the 8 % cap on the district's streets
+  // sat on one of them, peaking at 11.39 % on `x = −6`. They overshot into the
+  // district mask's feather, where the damping term shears the macro field, so
+  // they measured the edge of the mask rather than any landform.
+  const spanZ0 = linesZ[0];
+  const spanZ1 = linesZ[linesZ.length - 1];
+  const spanX0 = linesX[0];
+  const spanX1 = linesX[linesX.length - 1];
   for (const x of linesX) {
     raw.push({
       ax: x,
-      az: CITY.centerZ - CITY.halfZ,
+      az: spanZ0,
       bx: x,
-      bz: CITY.centerZ + CITY.halfZ,
+      bz: spanZ1,
       profile: cityLineClass('x', x),
       route: `st:x:${x}`,
     });
   }
   for (const z of linesZ) {
     raw.push({
-      ax: CITY.centerX - CITY.halfX,
+      ax: spanX0,
       az: z,
-      bx: CITY.centerX + CITY.halfX,
+      bx: spanX1,
       bz: z,
       profile: cityLineClass('z', z),
       route: `st:z:${z}`,
@@ -1159,6 +1173,25 @@ export function roadSpans(): readonly RoadSpan[] {
 
 export function roadJoints(): readonly RoadJoint[] {
   return topology().joints;
+}
+
+/** One road's centre line: the polyline the ribbon was lofted along. */
+export interface RoadCentreLine {
+  readonly cls: RoadClass;
+  /** x,z pairs, same buffer the distance field is derived from. */
+  readonly points: Float32Array;
+}
+
+/**
+ * Every centre line in the network, for probes that walk the roads rather than
+ * the terrain — the grade audit in `worldMap.ts` is the only consumer.
+ *
+ * Exposed as raw geometry rather than a sampler because the audit needs to walk
+ * arc length at its own spacing and to offset laterally by the class's
+ * `footwayCentre`, neither of which the topology layer knows about.
+ */
+export function roadCentreLines(): readonly RoadCentreLine[] {
+  return graph().edges.map((edge) => ({ cls: edge.profile, points: edge.points }));
 }
 
 // ---------------------------------------------------------------------------

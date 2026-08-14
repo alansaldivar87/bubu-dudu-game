@@ -438,6 +438,42 @@ other intersections are stop-controlled.
 underside below **2.03** (the door-head datum), and anything a chibi walks under on the
 sidewalk MUST be at or above **2.40**.
 
+### 2.8 Grade standard (landed with the hills)
+
+| Rule | Value | Where measured |
+|---|---|---|
+| Max carriageway grade, district streets | **8%** | every centre line inside the city rect |
+| Max footway grade, district sidewalks | **8%** | both `footwayCentre` offsets of every centre line |
+| Probe | central difference over **8.00**, sampled every **1.00** of arc length | `gradeReport()` |
+| Terrain grade off-road | unbounded by this rule | gated only by `slopeLimitDeg` 46° (§4.2) |
+
+8% is the ADA/PROWAG ceiling for a walkway without landings, and it is the same number
+§2.2 already imposed on `path`. It is a **street** standard, not a terrain standard: the
+open country is allowed to be as steep as it likes, and `gradeReport()` reports those
+samples separately under `outsideDistrict` rather than gating on them. Scoping the gate
+to the city rectangle is a stated choice — the numbers outside it are published so the
+choice stays visible instead of hiding in a narrowed probe.
+
+**No stubs (the lattice-trim rule).** Every lattice line runs between the **outermost cross
+lines**, never to the district half-extent. A line that overshoots its last cross street
+ends in open ground, which §2.5 already forbids as a dead end — but it is also a grade
+problem, and that is the reason this rule is normative rather than cosmetic: the overshoot
+lands in the city mask's feather, where the damping term shears the macro field. Before the
+trim, **every** sample above 8% on the district's streets sat on one of those stubs, peaking
+at **11.39%** on `x = −6`. They measured the edge of the mask, not any landform.
+
+**Damping is not the lever.** Raising `CITY_MACRO_DAMP` makes streets *steeper*, not
+flatter (0.50 → 10.74%, 0.65 → 12.01%, 0.80 → 13.63%), because a stronger damp means a
+steeper transition across the same feather. Flatten a district by widening the feather or
+by removing what sits in it — never by damping harder.
+
+**Authored relief is added after the damping**, so a landform survives inside the district
+on purpose. Domes use the raised cosine `H·((1+cos(π·d/R))/2)²`, which is C¹: value *and*
+slope are exactly zero at `d = R`, so a dome never creases the ground at its own rim. Its
+worst grade is analytic — `2.0396·H/R`, at `d/R = 1/3` — so a dome's legality is a
+calculation, not a measurement. A dome whose `R` equals the block pitch is flat and level
+at all four of its bounding streets.
+
 ---
 
 ## 3. Street Furniture Cadence

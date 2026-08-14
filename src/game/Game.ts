@@ -25,7 +25,7 @@ import {
   roadProfileAt,
   walkwayOffset,
 } from '../world/RoadNetwork';
-import { CITY, WORLD, surfaceAt } from '../world/worldMap';
+import { CITY, WORLD, gradeReport, surfaceAt } from '../world/worldMap';
 
 /** The whole heightfield is walkable; only the terrain edge is out of bounds. */
 const ARENA: ArenaBounds = {
@@ -102,6 +102,12 @@ const VANTAGES: Record<string, { x: number; z: number }> = {
   // §F.1. The boulevard crossing at kerb height — the signalised arterial x
   // arterial junction, and the 15.00 crossing split into two 7.50 halves.
   'district:boulevard-cross': { x: CITY.centerX + FOOTWAY_CENTRE, z: CITY.centerZ + ROW_HALF + 2 },
+  // §C. On the east-west boulevard where it rides over Sunrise Rise, 3.76 m up
+  // from the dome alone — the authored relief seen from the road that climbs it.
+  // §F.1's `district:hill` and `district:hilltop` are NOT registered yet: both
+  // frame Bellflower Hill, which lands with the park super-block, and a state
+  // that shows nothing it claims to show is the no-op hook CLAUDE.md bans.
+  'district:relief': { x: CITY.centerX - 108, z: CITY.centerZ },
   // The footway beside the main street, where the sidewalk graph is busiest.
   'npc-crowd': { x: CITY.centerX - 16, z: CITY.centerZ + FOOTWAY_CENTRE },
   // Open meadow away from every road, so grass fills the near field.
@@ -669,6 +675,10 @@ export class Game {
       // profile tables — the same source the ribbon is lofted from — so a test
       // can assert "there is a planted median here" without a screenshot.
       roadProfileAt: (x: number, z: number) => roadProfileAt(x, z),
+      // §F.2: the audit that makes §C falsifiable. Reproduces the spec's probe —
+      // 8.00 m central difference, 1 m spacing, every carriageway and both
+      // footway centre lines — so the 8 % cap is a measured claim, not a hope.
+      gradeReport: () => gradeReport(),
       setNpcCount: (count: number) => {
         this.world.setNpcRenderBudget(count);
       },
