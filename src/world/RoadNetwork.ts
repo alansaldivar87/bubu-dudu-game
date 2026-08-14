@@ -593,9 +593,9 @@ interface Graph {
   readonly edges: readonly RoadEdge[];
   readonly legs: readonly (readonly NodeLeg[])[];
   readonly bounds: Bounds2;
-  /** Flat [ax,az,bx,bz]* caches derived from `edges[].points`, partitioned by class. */
-  readonly highwaySegments: Float64Array;
-  readonly streetSegments: Float64Array;
+  /** Indexed [ax,az,bx,bz]* caches derived from `edges[].points`, partitioned by class. */
+  readonly highwaySegments: SegmentIndex;
+  readonly streetSegments: SegmentIndex;
 }
 
 const NODE_EPSILON = 1e-4;
@@ -775,7 +775,7 @@ function buildGraph(): Graph {
   });
 
   // --- distance caches, derived from the edges -------------------------------
-  const pack = (cls: RoadClass): Float64Array => {
+  const pack = (cls: RoadClass): SegmentIndex => {
     const members = edges.filter((edge) => edge.profile === cls);
     const out = new Float64Array(members.length * 4);
     for (let i = 0; i < members.length; i += 1) {
@@ -784,7 +784,7 @@ function buildGraph(): Graph {
       out[i * 4 + 2] = members[i].points[2];
       out[i * 4 + 3] = members[i].points[3];
     }
-    return out;
+    return buildSegmentIndex(out);
   };
 
   let minX = Infinity;
@@ -1132,20 +1132,217 @@ export function roadJoints(): readonly RoadJoint[] {
 // Analytic field — derived from the graph, evaluated per query
 // ---------------------------------------------------------------------------
 
-function nearestDistance(x: number, z: number, segments: Float64Array): number {
-  let nearest = Infinity;
-  for (let i = 0; i < segments.length; i += 4) {
-    const distance = distanceToSegment(
-      x,
-      z,
-      segments[i],
-      segments[i + 1],
-      segments[i + 2],
-      segments[i + 3],
-    );
-    if (distance < nearest) nearest = distance;
+// `nearestDistance` is the hot path of the entire world build. `heightAt` calls
+// `roadDistanceAt` once per terrain vertex (129²) and once per ground-splat texel
+// (512²) — around 280,000 queries — and a linear scan costs
+// `segments × queries` calls to `distanceToSegment`. That is affordable at 33
+// segments and stops being affordable the moment the lattice carries boulevards,
+// alleys and curve polylines.
+//
+// So each class pack is wrapped in a CSR uniform grid over segment AABBs and
+// queried by expanding rings. The query is **exact, not cutoff-clamped**: a ring
+// stops expanding only once the best distance found is provably nearer than
+// anything the unscanned cells could hold, so the result is `Math.min` over the
+// same `distanceToSegment` values the linear scan produced — bit for bit, which
+// is what keeps the terrain, the splat and every scatter threshold unchanged.
+//
+// A clamped query would have been faster still, and was rejected on evidence:
+// `CityDistrict` tests `highwayDistanceAt` against `halfDiagonal + 8.4`, which
+// reaches 29.6 on a 30 m plot cell, so any clamp under ~30 would silently start
+// rejecting plots. Exactness costs a couple of extra rings and removes the audit.
+// Cell size is chosen per pack rather than fixed. A ring query costs
+// `cells scanned × per-cell overhead + candidates × distanceToSegment`, so a
+// grid that is too fine spends its life walking empty cells (the 21 highway
+// segments are spread over the whole 512 m world) and one that is too coarse
+// degenerates to the linear scan. `sqrt(area / segments)` puts roughly one
+// segment in each cell, which balances the two terms; the clamp keeps the grid
+// between 4x4 and 64x64 so neither the allocation nor the ring count runs away.
+const INDEX_CELL_MIN = 12.0;
+const INDEX_CELL_MAX = 128.0;
+
+interface SegmentIndex {
+  /** Flat [ax,az,bx,bz]* — the segment cache itself. */
+  readonly segments: Float64Array;
+  readonly cell: number;
+  readonly originX: number;
+  readonly originZ: number;
+  readonly cols: number;
+  readonly rows: number;
+  /** CSR row starts, length `cols * rows + 1`. */
+  readonly start: Int32Array;
+  /** Segment ordinals; segment `s` occupies `segments[s * 4 .. s * 4 + 3]`. */
+  readonly items: Int32Array;
+  /** Per-segment query stamp, so a segment straddling four cells is measured once. */
+  readonly stamp: Int32Array;
+  /** Fullest cell — published as `world.roads.bucketMax`. */
+  readonly maxPerCell: number;
+}
+
+const EMPTY_INDEX_START = new Int32Array(1);
+
+function buildSegmentIndex(segments: Float64Array): SegmentIndex {
+  const count = segments.length / 4;
+  if (count === 0) {
+    return {
+      segments,
+      cell: INDEX_CELL_MIN,
+      originX: 0,
+      originZ: 0,
+      cols: 0,
+      rows: 0,
+      start: EMPTY_INDEX_START,
+      items: new Int32Array(0),
+      stamp: new Int32Array(0),
+      maxPerCell: 0,
+    };
   }
-  return nearest;
+
+  let minX = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i < segments.length; i += 2) {
+    const x = segments[i];
+    const z = segments[i + 1];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  const spread = Math.sqrt(Math.max(1, (maxX - minX) * (maxZ - minZ)) / count);
+  const cell = Math.min(INDEX_CELL_MAX, Math.max(INDEX_CELL_MIN, spread));
+  const cols = Math.max(1, Math.ceil((maxX - minX) / cell));
+  const rows = Math.max(1, Math.ceil((maxZ - minZ) / cell));
+
+  const cellOf = (value: number, origin: number, extent: number): number => {
+    const index = Math.floor((value - origin) / cell);
+    return index < 0 ? 0 : index >= extent ? extent - 1 : index;
+  };
+
+  // Two passes, counting then filling — CSR, so the whole index is two typed
+  // arrays and no per-cell array allocation.
+  const counts = new Int32Array(cols * rows);
+  const spanOf = (s: number): [number, number, number, number] => {
+    const ax = segments[s * 4];
+    const az = segments[s * 4 + 1];
+    const bx = segments[s * 4 + 2];
+    const bz = segments[s * 4 + 3];
+    return [
+      cellOf(Math.min(ax, bx), minX, cols),
+      cellOf(Math.max(ax, bx), minX, cols),
+      cellOf(Math.min(az, bz), minZ, rows),
+      cellOf(Math.max(az, bz), minZ, rows),
+    ];
+  };
+  for (let s = 0; s < count; s += 1) {
+    const [c0, c1, r0, r1] = spanOf(s);
+    for (let r = r0; r <= r1; r += 1) for (let c = c0; c <= c1; c += 1) counts[r * cols + c] += 1;
+  }
+  const start = new Int32Array(cols * rows + 1);
+  let maxPerCell = 0;
+  for (let i = 0; i < counts.length; i += 1) {
+    start[i + 1] = start[i] + counts[i];
+    if (counts[i] > maxPerCell) maxPerCell = counts[i];
+  }
+  const items = new Int32Array(start[counts.length]);
+  const cursor = start.slice(0, counts.length);
+  for (let s = 0; s < count; s += 1) {
+    const [c0, c1, r0, r1] = spanOf(s);
+    for (let r = r0; r <= r1; r += 1) {
+      for (let c = c0; c <= c1; c += 1) {
+        const cell = r * cols + c;
+        items[cursor[cell]] = s;
+        cursor[cell] += 1;
+      }
+    }
+  }
+
+  return {
+    segments,
+    cell,
+    originX: minX,
+    originZ: minZ,
+    cols,
+    rows,
+    start,
+    items,
+    stamp: new Int32Array(count),
+    maxPerCell,
+  };
+}
+
+/** Query count since load, published as `world.roads.distanceQueries`. */
+let distanceQueries = 0;
+
+function nearestDistance(x: number, z: number, index: SegmentIndex): number {
+  const { segments, start, items, stamp, cell, cols, rows, originX, originZ } = index;
+  if (cols === 0) return Infinity;
+  distanceQueries += 1;
+  // Stamps start at 1 so a freshly zeroed `stamp` never matches.
+  const mark = distanceQueries;
+
+  const qc = Math.floor((x - originX) / cell);
+  const qr = Math.floor((z - originZ) / cell);
+  let nearest = Infinity;
+
+  for (let ring = 0; ; ring += 1) {
+    const c0 = qc - ring;
+    const c1 = qc + ring;
+    const r0 = qr - ring;
+    const r1 = qr + ring;
+    for (let r = r0; r <= r1; r += 1) {
+      if (r < 0 || r >= rows) continue;
+      const wholeRow = r === r0 || r === r1;
+      for (let c = c0; c <= c1; c += 1) {
+        if (c < 0 || c >= cols) continue;
+        // Rings 1+ only need their perimeter; the interior was scanned already.
+        if (!wholeRow && c !== c0 && c !== c1) continue;
+        const bucket = r * cols + c;
+        for (let k = start[bucket]; k < start[bucket + 1]; k += 1) {
+          const id = items[k];
+          // A long lattice line lives in a dozen cells; measure it once per query.
+          if (stamp[id] === mark) continue;
+          stamp[id] = mark;
+          const s = id * 4;
+          const distance = distanceToSegment(
+            x,
+            z,
+            segments[s],
+            segments[s + 1],
+            segments[s + 2],
+            segments[s + 3],
+          );
+          if (distance < nearest) nearest = distance;
+        }
+      }
+    }
+    // Everything still unscanned lies outside the ring's world rectangle, so it
+    // is at least `bound` away. Negative bound = the query point is outside that
+    // rectangle (it started outside the grid), so no proof is available yet.
+    const bound = Math.min(
+      x - (originX + c0 * cell),
+      originX + (c1 + 1) * cell - x,
+      z - (originZ + r0 * cell),
+      originZ + (r1 + 1) * cell - z,
+    );
+    if (nearest <= bound) return nearest;
+    // The ring now encloses the whole grid: every segment has been scanned.
+    if (c0 <= 0 && r0 <= 0 && c1 >= cols - 1 && r1 >= rows - 1) return nearest;
+  }
+}
+
+/** Broadphase counters for `world.roads` (§F.3). */
+export function roadFieldStats(): {
+  segments: number;
+  bucketMax: number;
+  distanceQueries: number;
+} {
+  const roads = graph();
+  return {
+    segments: (roads.highwaySegments.segments.length + roads.streetSegments.segments.length) / 4,
+    bucketMax: Math.max(roads.highwaySegments.maxPerCell, roads.streetSegments.maxPerCell),
+    distanceQueries,
+  };
 }
 
 /** Distance in world units to the nearest paved surface. */
