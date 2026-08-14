@@ -564,6 +564,170 @@ function lattice(): { x: number[]; z: number[] } {
 }
 
 /**
+ * Bellflower Park's super-block: the north-west 2x2 of the lattice (§C.4).
+ *
+ * It lives here rather than in `Zoning` because both modules need it and only
+ * one of them can own it: the road graph has to know which interior lines to
+ * truncate, and zoning has to know which blocks are lawn. Deriving it from the
+ * lattice rather than writing the rectangle out keeps it following the grid if
+ * the district rectangle ever moves.
+ */
+export function cityParkRect(): { x0: number; x1: number; z0: number; z1: number } | null {
+  const { x, z } = lattice();
+  if (x.length < 3 || z.length < 3) return null;
+  return { x0: x[0], x1: x[2], z0: z[0], z1: z[2] };
+}
+
+// ---------------------------------------------------------------------------
+// Curved streets (§B)
+//
+// A curved street is a POLYLINE of straight sub-segments, exactly like a
+// highway. `RoadEdge.points` is 4 floats and `sampleEdge` / `offsetPoint` /
+// `nearestEdge` / the ribbon loft / `TrafficSystem`'s constant lane vectors all
+// depend on that; the edge representation does not change here and must not.
+// ---------------------------------------------------------------------------
+
+/** Two block pitches. The bow's sign flips every period, so the line snakes. */
+const CURVE_PERIOD = 96.0;
+/** Waypoint spacing along the nominal line. Sagitta at R 123 is 0.146 m. */
+const CURVE_STEP = 12.0;
+/** Where each axis's law starts relative to the district's low edge (§B.2). */
+const CURVE_PHASE = { x: 24.0, z: 0.0 } as const;
+
+/**
+ * Lateral bow amplitude per line, in metres. Absent = dead straight.
+ *
+ * Four lines curve and the rest may not (§B.3). Permanently banned:
+ *
+ * - **`x = -102`, `z = -112`** — the boulevards. They are the two corridors down
+ *   which a five-year-old can always see the town square, and `signalAxisOf`
+ *   derives a signal's axis from its edge direction, so a curved signalised
+ *   corridor could classify neighbouring junctions onto different axes and hand
+ *   them conflicting greens. That is a real bug, not a taste call.
+ * - **`x = -198`, `z = -160`** — the lines Bellflower Park truncates. Combining
+ *   truncation with curvature is implementer burden for zero visual gain.
+ * - **`z = -64`** — curving it would leave two blocks 22.50 on BOTH axes, which
+ *   is too shallow for a shopfront strip either side of an 8.00 alley ROW, and
+ *   those blocks would lose their commercial zoning outright (§B.4).
+ */
+const CURVE_AMPLITUDE: { readonly x: Readonly<Record<number, number>>; readonly z: Readonly<Record<number, number>> } = {
+  x: { [-150]: 4.0, [-54]: -4.0 },
+  z: { [-208]: 4.0, [-16]: -4.0 },
+};
+
+/**
+ * The lateral offset of a curved lattice line at station `s` along it.
+ *
+ * `axis` is the line's OWN axis — an `'x'` line has a constant nominal x and
+ * runs along z, so `s` is a z coordinate and the returned offset moves x.
+ *
+ * The law is a raised cosine whose **stationary points** land on the lattice
+ * crossings. Note stationary, not zero: at successive crossings the line sits at
+ * lateral 0, +A, 0, -A, 0 — it snakes through them — but its heading at every
+ * one of them is exactly along the axis, so every crossing stays orthogonal, the
+ * trim stays 8.40, and none of the intersection topology changes. That is the
+ * entire trick, and it is why the amplitude can be visible without costing a
+ * single deck.
+ */
+export function cityStreetOffsetAt(axis: 'x' | 'z', value: number, s: number): number {
+  const amplitude = CURVE_AMPLITUDE[axis][value];
+  if (!amplitude) return 0;
+  const start = axis === 'x' ? CITY.centerZ - CITY.halfZ : CITY.centerX - CITY.halfX;
+  const v = s - start - CURVE_PHASE[axis];
+  const k = Math.floor(v / CURVE_PERIOD);
+  const t = (v - k * CURVE_PERIOD) / CURVE_PERIOD;
+  const sign = k % 2 === 0 ? 1 : -1;
+  return amplitude * sign * (1 - Math.cos(2 * Math.PI * t)) * 0.5;
+}
+
+/** True when this lattice line bows. Exported for the diagnostics row. */
+export function cityStreetCurved(axis: 'x' | 'z', value: number): boolean {
+  return Boolean(CURVE_AMPLITUDE[axis][value]);
+}
+
+/**
+ * The station intervals a lattice line actually occupies (§C.4).
+ *
+ * Every line runs between the OUTERMOST CROSS LINES — never to the district
+ * half-extent, because those overshoots were dead ends and carried the whole
+ * street-grade budget. On top of that, the park's two interior lines are cut out
+ * of the super-block: `x = -198` keeps only its run north of the park and
+ * `z = -160` only its run east of it. Both T-terminate on a public junction,
+ * which §2.5 permits, so no dead end is created. A run shorter than one waypoint
+ * step is dropped rather than emitted as a stub.
+ */
+function cityStreetRuns(axis: 'x' | 'z', value: number): [number, number][] {
+  const { x: linesX, z: linesZ } = lattice();
+  const along = axis === 'x' ? linesZ : linesX;
+  const s0 = along[0];
+  const s1 = along[along.length - 1];
+  const park = cityParkRect();
+  if (park) {
+    const inside =
+      axis === 'x' ? value > park.x0 && value < park.x1 : value > park.z0 && value < park.z1;
+    if (inside) {
+      const cut0 = axis === 'x' ? park.z0 : park.x0;
+      const cut1 = axis === 'x' ? park.z1 : park.x1;
+      const runs: [number, number][] = [];
+      if (cut0 - s0 >= CURVE_STEP) runs.push([s0, cut0]);
+      if (s1 - cut1 >= CURVE_STEP) runs.push([cut1, s1]);
+      return runs;
+    }
+  }
+  return [[s0, s1]];
+}
+
+/**
+ * Where a line's END actually lands, once the cross line it stops on has bowed.
+ *
+ * `cityStreetRuns` names a run's ends by the cross line's NOMINAL value, because
+ * that is the cross line's identity. A bowed cross line is not at its nominal
+ * value: `z = -208` passes x = -102 at z = -212, so the boulevard stopped 4.00
+ * short of it. The junction was never built, `x = -102` grew a dead-end stub in
+ * open ground (§2.5 forbids exactly that), and the district quietly lost two
+ * signalised T-junctions — six of its forty-two signal heads.
+ *
+ * One correction step is exact enough to be exact. Both bows are stationary at
+ * a lattice crossing (§B), so moving the sample by the cross line's offset
+ * changes this line's own offset by under 0.07 — a correction to the correction
+ * two orders of magnitude below the 0.15 kerb it would be measured against.
+ */
+function cityStreetEnd(axis: 'x' | 'z', value: number, s: number): number {
+  const cross: 'x' | 'z' = axis === 'x' ? 'z' : 'x';
+  return s + cityStreetOffsetAt(cross, s, value + cityStreetOffsetAt(axis, value, s));
+}
+
+/**
+ * A lattice line as world-space waypoints, bowed and truncated.
+ *
+ * Straight lines emit exactly two points, so the segment count — and with it
+ * `buildGraph`'s O(n^2) pairwise pass and the distance field's bucket occupancy —
+ * only grows for the four lines that actually curve. They still get their ends
+ * corrected: a straight line has to meet a bowed cross line just as much as a
+ * bowed one does.
+ *
+ * Interior waypoints stay on the nominal grid so one lands on every lattice
+ * crossing, which keeps the chord error where the spec put it. Only the two end
+ * waypoints move, and |offset| <= 4.00 against a 12.00 step, so they can never
+ * overrun their neighbour and fold the polyline back on itself.
+ */
+function cityStreetPolyline(axis: 'x' | 'z', value: number, from: number, to: number): Vec2[] {
+  const point = (s: number): Vec2 => {
+    const offset = cityStreetOffsetAt(axis, value, s);
+    return axis === 'x' ? { x: value + offset, z: s } : { x: s, z: value + offset };
+  };
+  const head = cityStreetEnd(axis, value, from);
+  const tail = cityStreetEnd(axis, value, to);
+  if (!cityStreetCurved(axis, value)) return [point(head), point(tail)];
+  const points: Vec2[] = [];
+  const steps = Math.max(1, Math.round((to - from) / CURVE_STEP));
+  for (let i = 0; i <= steps; i += 1) points.push(point(from + ((to - from) * i) / steps));
+  points[0] = point(head);
+  points[points.length - 1] = point(tail);
+  return points;
+}
+
+/**
  * Which profile a lattice line carries.
  *
  * The two lines through the district centre are the town's boulevards and run
@@ -706,30 +870,29 @@ function buildGraph(): Graph {
   // sat on one of them, peaking at 11.39 % on `x = −6`. They overshot into the
   // district mask's feather, where the damping term shears the macro field, so
   // they measured the edge of the mask rather than any landform.
-  const spanZ0 = linesZ[0];
-  const spanZ1 = linesZ[linesZ.length - 1];
-  const spanX0 = linesX[0];
-  const spanX1 = linesX[linesX.length - 1];
-  for (const x of linesX) {
-    raw.push({
-      ax: x,
-      az: spanZ0,
-      bx: x,
-      bz: spanZ1,
-      profile: cityLineClass('x', x),
-      route: `st:x:${x}`,
-    });
-  }
-  for (const z of linesZ) {
-    raw.push({
-      ax: spanX0,
-      az: z,
-      bx: spanX1,
-      bz: z,
-      profile: cityLineClass('z', z),
-      route: `st:z:${z}`,
-    });
-  }
+  //
+  // Each line is a POLYLINE now, not a single segment: `cityStreetRuns` cuts the
+  // two park lines out of the super-block (§C.4) and `cityStreetPolyline` bows
+  // the four curved ones (§B). A straight, untruncated line still yields exactly
+  // one segment, so this costs nothing on the ten lines that do neither.
+  const emitLine = (axis: 'x' | 'z', value: number): void => {
+    const profile = cityLineClass(axis, value);
+    for (const [from, to] of cityStreetRuns(axis, value)) {
+      const points = cityStreetPolyline(axis, value, from, to);
+      for (let i = 1; i < points.length; i += 1) {
+        raw.push({
+          ax: points[i - 1].x,
+          az: points[i - 1].z,
+          bx: points[i].x,
+          bz: points[i].z,
+          profile,
+          route: `st:${axis}:${value}`,
+        });
+      }
+    }
+  };
+  for (const x of linesX) emitLine('x', x);
+  for (const z of linesZ) emitLine('z', z);
 
   // §D.3: the service alleys behind the commercial strips are REAL roads of the
   // `lane` class, not decorative strips. Pushing them into `raw` alongside the
@@ -1217,6 +1380,97 @@ export function roadSpans(): readonly RoadSpan[] {
 
 export function roadJoints(): readonly RoadJoint[] {
   return topology().joints;
+}
+
+/** §F.3 gate row: what bowing the lattice actually cost the graph. */
+export interface RoadCurvatureReport {
+  /** Edges belonging to a bowed lattice line. 0 before §B, and a straight-line regression detector after it. */
+  readonly curvedEdges: number;
+  /**
+   * Worst heading change between two consecutive waypoints of one route, in
+   * degrees. Hard gate: at 31.79 the joint stops being a mitre and becomes a
+   * two-leg intersection with a deck, which on a street reads as a junction
+   * that leads nowhere.
+   */
+  readonly maxTurnDeg: number;
+  /** Which route holds `maxTurnDeg` — an authored `hwy:` corner is not a §B bow. */
+  readonly maxTurnRoute: string;
+  /** `maxTurnDeg` restricted to the lattice. This is the number §B controls. */
+  readonly maxStreetTurnDeg: number;
+  /**
+   * Worst §2.5 leg trim in the network. Grows as `1 / sin(angle)` off square,
+   * so it is the direct read-out of how much a bow skewed a crossing: 8.40 is
+   * a perfectly orthogonal street x street.
+   */
+  readonly maxTrim: number;
+}
+
+/**
+ * Measured, never predicted.
+ *
+ * The §B arithmetic says a bow's waypoints turn at most 5.59 degrees and a
+ * crossing stays square because the cosine is stationary where the lattice
+ * lines meet — but that derivation assumed only ONE of the two lines bows.
+ * Where two do, the crossing angle moves, and the only honest way to know by
+ * how much is to walk the graph that was actually built.
+ */
+export function roadCurvatureReport(): RoadCurvatureReport {
+  const { edges } = graph();
+  const { x: linesX, z: linesZ } = lattice();
+  const curved = new Set<string>();
+  for (const x of linesX) if (cityStreetCurved('x', x)) curved.add(`st:x:${x}`);
+  for (const z of linesZ) if (cityStreetCurved('z', z)) curved.add(`st:z:${z}`);
+
+  let curvedEdges = 0;
+  // Consecutive waypoints of one route share a node, so the turn is measured
+  // between the two edges that meet there — grouping by route keeps a crossing
+  // (two different routes) out of a statistic about a single road's bend.
+  const byRoute = new Map<string, RoadEdge[]>();
+  for (const edge of edges) {
+    if (curved.has(edge.route)) curvedEdges += 1;
+    const list = byRoute.get(edge.route);
+    if (list) list.push(edge);
+    else byRoute.set(edge.route, [edge]);
+  }
+
+  let maxTurn = 0;
+  let maxTurnRoute = '';
+  let maxStreetTurn = 0;
+  for (const [route, list] of byRoute) {
+    const heading = new Map<number, { x: number; z: number }>();
+    for (const edge of list) {
+      const dx = edge.points[2] - edge.points[0];
+      const dz = edge.points[3] - edge.points[1];
+      const length = Math.hypot(dx, dz) || 1;
+      const unit = { x: dx / length, z: dz / length };
+      const previous = heading.get(edge.a);
+      // `a` is where this edge starts, so a heading already recorded against it
+      // is the heading the previous edge ARRIVED on: the turn is between them.
+      if (previous) {
+        const dot = Math.min(1, Math.max(-1, previous.x * unit.x + previous.z * unit.z));
+        const turn = (Math.acos(dot) * 180) / Math.PI;
+        if (turn > maxTurn) {
+          maxTurn = turn;
+          maxTurnRoute = route;
+        }
+        if (route.startsWith('st:') && turn > maxStreetTurn) maxStreetTurn = turn;
+      }
+      heading.set(edge.b, unit);
+    }
+  }
+
+  let maxTrim = 0;
+  for (const intersection of topology().intersections) {
+    for (const leg of intersection.legs) maxTrim = Math.max(maxTrim, leg.trim);
+  }
+
+  return {
+    curvedEdges,
+    maxTurnDeg: Math.round(maxTurn * 1000) / 1000,
+    maxTurnRoute,
+    maxStreetTurnDeg: Math.round(maxStreetTurn * 1000) / 1000,
+    maxTrim: Math.round(maxTrim * 1000) / 1000,
+  };
 }
 
 /** One road's centre line: the polyline the ribbon was lofted along. */
@@ -1952,11 +2206,20 @@ function furnitureSlots(): readonly FurnitureSlot[] {
     const tangentZ = (edge.points[3] - edge.points[1]) / (edge.length || 1);
     // Distributed, not marched: marching from one end leaves a ragged tail at the
     // other, which reads as props huddling near one corner of every block.
-    const usable = span.s1 - span.s0 - 2 * FURNITURE_END_MARGIN;
+    //
+    // The end margin is paid at DECK ends only. A curved line is a chain of
+    // 12.00 edges, so most span ends are now tessellation vertices in the middle
+    // of open kerb — no corner return, no crosswalk landing, nothing to keep
+    // clear. Charging them 2.00 each took a 12.00 piece down to 8.00 usable,
+    // which rounds to a single slot, and the two pieces either side of every
+    // junction fell under zero and emitted nothing at all: a quarter of the
+    // district's street furniture vanished the moment four lines bowed.
+    const startMargin = span.startDeck ? FURNITURE_END_MARGIN : 0;
+    const usable = span.s1 - span.s0 - startMargin - (span.endDeck ? FURNITURE_END_MARGIN : 0);
     if (usable <= 0) continue;
     const count = Math.max(1, Math.round(usable / FURNITURE_SPACING));
     for (let k = 0; k < count; k += 1) {
-      const s = span.s0 + FURNITURE_END_MARGIN + (usable * (k + 0.5)) / count;
+      const s = span.s0 + startMargin + (usable * (k + 0.5)) / count;
       const t = s / edge.length;
       for (const side of [-1, 1] as const) {
         offsetPoint(edge.id, t, lateral * side, point);

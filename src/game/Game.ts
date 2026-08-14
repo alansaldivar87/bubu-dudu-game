@@ -20,6 +20,7 @@ import { World } from '../world/World';
 import { streetAt } from '../world/streetNames';
 import {
   cityLineClass,
+  cityParkRect,
   footwayCentre,
   roadProfile,
   roadProfileAt,
@@ -202,6 +203,34 @@ const ZONING_STATES: Record<string, () => AimedVantage> = {
       z: plot.z + Math.cos(plot.yaw) * step,
       look: { x: plot.x, z: plot.z },
       camera: { distance: 15, height: 8 },
+    };
+  },
+  // §C.9. Standing at the park's east entrance, looking west down the line
+  // `z = -160` would have taken if the super-block had not swallowed it.
+  //
+  // This is the state that proves the truncation is a DECISION and not a hole:
+  // the frame has to read street → kerb → lawn, with the carriageway stopping
+  // at the boundary and the two truncated lines (`x = -198`, `z = -160`)
+  // nowhere to be seen inside it. A dead-end stub poking into the grass is the
+  // §2.5 failure this state exists to catch.
+  //
+  // 6.00 in from the east edge rather than on it: the boundary line `x = -150`
+  // bows by up to 4.00 (§B), so standing ON the nominal edge can put the pair
+  // in the gutter of a street that moved.
+  'district:park': () => {
+    const rect = cityParkRect();
+    if (!rect) {
+      throw new Error("Test state 'district:park': the lattice produced no park super-block");
+    }
+    const centreZ = (rect.z0 + rect.z1) / 2;
+    return {
+      x: rect.x1 - 6,
+      z: centreZ,
+      look: { x: (rect.x0 + rect.x1) / 2, z: centreZ },
+      // Low and close (25° of pitch): the subject is ground — where paving
+      // stops and grass starts — and the default 45° photographs the roofs of
+      // the street wall behind instead.
+      camera: { distance: 14, height: 6.5 },
     };
   },
 };
