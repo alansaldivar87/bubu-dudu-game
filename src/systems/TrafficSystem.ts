@@ -255,7 +255,13 @@ export function createTrafficSystem(options: TrafficSystemOptions): TrafficSyste
 
   for (const [edgeId, list] of nodesOnEdge) {
     const edge = roads.edges[edgeId];
-    if (edge.profile !== 'street' && edge.profile !== 'highway') continue;
+    // Driveable classes only — `lane` and `path` are service and pedestrian.
+    // `arterial` belongs here: `laneOffset` already picks the innermost travel
+    // band on the +lateral side, which on a divided road is the lane hard against
+    // the median (2.70), so boulevard traffic runs one lane in from the kerb.
+    if (edge.profile !== 'street' && edge.profile !== 'highway' && edge.profile !== 'arterial') {
+      continue;
+    }
     const profile = roads.profile(edge.profile);
     const offset = laneOffset(profile);
     list.sort((a, b) => a.t - b.t);

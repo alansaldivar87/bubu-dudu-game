@@ -30,6 +30,7 @@ import {
   highwayDistanceAt,
   roadDistanceAt,
 } from './worldMap';
+import { cityLineClass, roadProfile } from './RoadNetwork';
 
 /**
  * The city district.
@@ -104,8 +105,25 @@ export const COMMERCIAL_MODELS: readonly string[] = [
   'detail-parasol-b',
 ];
 
-/** Street half-width plus pavement: the setback from a street centre-line. */
-const SETBACK = CITY.streetHalfWidth + CITY.sidewalkWidth;
+/**
+ * Setback from a lattice line's centre — half its right-of-way, so a plot edge
+ * lands exactly on the façade line the ribbon was lofted to.
+ *
+ * This is a FUNCTION, not the old `CITY.streetHalfWidth + CITY.sidewalkWidth`
+ * constant: with the boulevard landed, the two lines through the city centre are
+ * `arterial` (ROW 25.00, setback 12.50) and the rest are `street` (18.00 / 9.00).
+ * A single 9.00 would have driven plots 3.50 into the boulevard's pavement.
+ */
+function setbackFor(axis: 'x' | 'z', value: number): number {
+  return roadProfile(cityLineClass(axis, value)).rightOfWay / 2;
+}
+
+/** Half the pavement on a lattice line — the centre of the walkable strip. */
+function sidewalkHalfFor(axis: 'x' | 'z', value: number): number {
+  const profile = roadProfile(cityLineClass(axis, value));
+  for (const b of profile.bands) if (b.kind === 'sidewalk') return b.width / 2;
+  return CITY.sidewalkWidth / 2;
+}
 
 /**
  * Half the highway right-of-way (§1.6: 16.8), measured from its centre-line —
@@ -280,10 +298,10 @@ export function buildCity(library: AssetLibrary): CityOutput {
 
   for (let bz = 0; bz < streetsZ.length - 1; bz += 1) {
     for (let bx = 0; bx < streetsX.length - 1; bx += 1) {
-      const x0 = streetsX[bx] + SETBACK;
-      const x1 = streetsX[bx + 1] - SETBACK;
-      const z0 = streetsZ[bz] + SETBACK;
-      const z1 = streetsZ[bz + 1] - SETBACK;
+      const x0 = streetsX[bx] + setbackFor('x', streetsX[bx]);
+      const x1 = streetsX[bx + 1] - setbackFor('x', streetsX[bx + 1]);
+      const z0 = streetsZ[bz] + setbackFor('z', streetsZ[bz]);
+      const z1 = streetsZ[bz + 1] - setbackFor('z', streetsZ[bz + 1]);
       const interiorX = x1 - x0;
       const interiorZ = z1 - z0;
       if (interiorX < 6 || interiorZ < 6) continue;
@@ -594,22 +612,26 @@ function addStreetFurniture(
   const euler = new THREE.Euler();
   const position = new THREE.Vector3();
   const scaleVector = new THREE.Vector3(KIT_SCALE, KIT_SCALE, KIT_SCALE);
-  // Centre of the pavement: the block edge minus half the sidewalk.
-  const inset = CITY.sidewalkWidth / 2;
-
   for (let bz = 0; bz < streetsZ.length - 1; bz += 1) {
     for (let bx = 0; bx < streetsX.length - 1; bx += 1) {
-      const x0 = streetsX[bx] + SETBACK;
-      const x1 = streetsX[bx + 1] - SETBACK;
-      const z0 = streetsZ[bz] + SETBACK;
-      const z1 = streetsZ[bz + 1] - SETBACK;
+      const x0 = streetsX[bx] + setbackFor('x', streetsX[bx]);
+      const x1 = streetsX[bx + 1] - setbackFor('x', streetsX[bx + 1]);
+      const z0 = streetsZ[bz] + setbackFor('z', streetsZ[bz]);
+      const z1 = streetsZ[bz + 1] - setbackFor('z', streetsZ[bz + 1]);
       if (x1 - x0 < 6 || z1 - z0 < 6) continue;
 
+      // Centre of the pavement: the block edge minus half THAT line's sidewalk.
+      // The boulevard's is 5.00 against a street's 3.60, so one shared inset put
+      // every planter on a boulevard 0.70 short of the middle of the walk.
+      const ix0 = sidewalkHalfFor('x', streetsX[bx]);
+      const ix1 = sidewalkHalfFor('x', streetsX[bx + 1]);
+      const iz0 = sidewalkHalfFor('z', streetsZ[bz]);
+      const iz1 = sidewalkHalfFor('z', streetsZ[bz + 1]);
       const edges: readonly [number, number, number, number][] = [
-        [x0, z0 - inset, x1, z0 - inset],
-        [x0, z1 + inset, x1, z1 + inset],
-        [x0 - inset, z0, x0 - inset, z1],
-        [x1 + inset, z0, x1 + inset, z1],
+        [x0, z0 - iz0, x1, z0 - iz0],
+        [x0, z1 + iz1, x1, z1 + iz1],
+        [x0 - ix0, z0, x0 - ix0, z1],
+        [x1 + ix1, z0, x1 + ix1, z1],
       ];
 
       for (const [ax, az, bxEnd, bzEnd] of edges) {

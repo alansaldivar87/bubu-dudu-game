@@ -1,10 +1,10 @@
 import * as THREE from 'three';
 import {
+  curbedEdgeDistanceAt,
   highwayDistanceAt,
   pavedDistanceAt,
   roadDistanceAt,
   roadMaskAt,
-  streetDistanceAt,
 } from './RoadNetwork';
 import { clamp01, createFbm, smoothstep } from './noise';
 
@@ -242,16 +242,15 @@ export function groundWeightsAt(x: number, z: number, out: GroundWeights): Groun
     // past ~9.35 is concrete the sidewalk does not cover, and it showed up in the
     // eye-level city capture as a band of gravel running along the kerb line.
     //
-    // `streetDistanceAt`, NOT `pavedDistanceAt`: only the `street` profile has a
-    // sidewalk, so measuring from the combined paved distance laid this band down
-    // both highway shoulders, where no ribbon ever covers it. That unclad band ran
-    // straight through the city vantage at (-118, -112) — a highway merge — and
-    // was the grey aggregate apron filling the near field of the city capture.
-    const sidewalk = smoothstep(
-      CITY.streetHalfWidth + CITY.sidewalkWidth + 0.8,
-      CITY.streetHalfWidth + CITY.sidewalkWidth - 0.5,
-      streetDistanceAt(x, z),
-    );
+    // `curbedEdgeDistanceAt`, NOT `pavedDistanceAt`: only the kerbed classes have
+    // a sidewalk, so measuring from the combined paved distance laid this band
+    // down both highway shoulders, where no ribbon ever covers it. That unclad
+    // band ran straight through the city vantage at (-118, -112) — a highway
+    // merge — and was the grey aggregate apron filling the near field of the city
+    // capture. It returns distance past the ROW EDGE rather than the centre line,
+    // which is what lets one threshold serve both the 9.00 street and the 12.50
+    // boulevard instead of hardcoding the street's half-width here.
+    const sidewalk = smoothstep(0.8, -0.5, curbedEdgeDistanceAt(x, z));
     // The old `lots` term paved >50% of every block and was the grey apron that
     // made the district read as an airfield. What is left is an occasional
     // courtyard, deep inside a block and only on the top decile of the patch

@@ -99,6 +99,9 @@ const CURB_TOP = 0xf6ecda;
 /** Cloud Cream and Butter Yellow, taken down ~15% because paint renders unlit. */
 const PAINT_WHITE = 0xe9e1d3;
 const PAINT_YELLOW = 0xefc95c;
+/** Cute Grass and Deep Leaf: the boulevard median is planted, not paved (§2.2). */
+const MEDIAN_TOP = 0x8cd264;
+const MEDIAN_EDGE = 0x4f9e44;
 
 // ---------------------------------------------------------------------------
 // Cross-sections (§2.1 / §2.2)
@@ -136,7 +139,18 @@ const CURB_CHAMFER = 0.04;
 const APRON_WIDTH = 0.35;
 const APRON_DROP = -0.09;
 
-function curbedSection(halfWidth: number, sidewalk: number): Section {
+/**
+ * Kerbed cross-section, built outer-in so a `median` band can be spliced into
+ * the middle without a second copy of the sidewalk half.
+ *
+ * With `median = 0` this emits exactly the 15 points and 14 strips it always
+ * did. With `median > 0` the flat `u = 0` centre is replaced by a raised
+ * planted island — its own kerb face and chamfer either side, grass on top —
+ * and the carriageway becomes two one-way halves of `(halfWidth - median/2)`.
+ * That is the whole geometric difference between an arterial and a wide street,
+ * and it is what makes the boulevard legible from the ground.
+ */
+function curbedSection(halfWidth: number, sidewalk: number, median = 0): Section {
   const w = halfWidth;
   const chamferTop = w + CURB_CHAMFER;
   const lot = w + sidewalk;
@@ -148,15 +162,6 @@ function curbedSection(halfWidth: number, sidewalk: number): Section {
     { u: -chamferTop, y: CURB_HEIGHT },
     { u: -w, y: CURB_HEIGHT - CURB_CHAMFER },
     { u: -w, y: 0 },
-    { u: -w * 0.5, y: 0 },
-    { u: 0, y: 0 },
-    { u: w * 0.5, y: 0 },
-    { u: w, y: 0 },
-    { u: w, y: CURB_HEIGHT - CURB_CHAMFER },
-    { u: chamferTop, y: CURB_HEIGHT },
-    { u: mid, y: CURB_HEIGHT },
-    { u: lot, y: CURB_HEIGHT },
-    { u: lot + APRON_WIDTH, y: APRON_DROP },
   ];
   const strips: ProfileStrip[] = [
     { a: 0, b: 1, layer: 'sidewalk', color: SIDEWALK_JOINT, refU: -1, refY: 0.5 },
@@ -164,16 +169,45 @@ function curbedSection(halfWidth: number, sidewalk: number): Section {
     { a: 2, b: 3, layer: 'sidewalk', color: SIDEWALK, refU: 0, refY: 1 },
     { a: 3, b: 4, layer: 'curb', color: CURB_TOP, refU: -0.6, refY: 1 },
     { a: 4, b: 5, layer: 'curb', color: CURB_FACE, refU: -1, refY: 0.08 },
-    { a: 5, b: 6, layer: 'asphalt', color: ASPHALT_EDGE, refU: 0, refY: 1 },
-    { a: 6, b: 7, layer: 'asphalt', color: ASPHALT, refU: 0, refY: 1 },
-    { a: 7, b: 8, layer: 'asphalt', color: ASPHALT, refU: 0, refY: 1 },
-    { a: 8, b: 9, layer: 'asphalt', color: ASPHALT_EDGE, refU: 0, refY: 1 },
-    { a: 9, b: 10, layer: 'curb', color: CURB_FACE, refU: 1, refY: 0.08 },
-    { a: 10, b: 11, layer: 'curb', color: CURB_TOP, refU: 0.6, refY: 1 },
-    { a: 11, b: 12, layer: 'sidewalk', color: SIDEWALK, refU: 0, refY: 1 },
-    { a: 12, b: 13, layer: 'sidewalk', color: SIDEWALK_JOINT, refU: 0, refY: 1 },
-    { a: 13, b: 14, layer: 'sidewalk', color: SIDEWALK_JOINT, refU: 1, refY: 0.5 },
   ];
+
+  /** Appends a point and returns its index, so the strip list stays declarative. */
+  const at = (u: number, y: number): number => points.push({ u, y }) - 1;
+  const strip = (a: number, b: number, layer: Layer, color: number, refU: number, refY: number) => {
+    strips.push({ a, b, layer, color, refU, refY });
+  };
+
+  let last = 5;
+  if (median > 0) {
+    const hm = median * 0.5;
+    const crown = hm - CURB_CHAMFER;
+    const lane = (w + hm) * 0.5;
+    strip(last, (last = at(-lane, 0)), 'asphalt', ASPHALT_EDGE, 0, 1);
+    strip(last, (last = at(-hm, 0)), 'asphalt', ASPHALT, 0, 1);
+    // Outward for an ISLAND is away from u = 0 — the reverse of the outer kerbs,
+    // whose solid side is the sidewalk. Both faces here look at moving traffic.
+    strip(last, (last = at(-hm, CURB_HEIGHT - CURB_CHAMFER)), 'curb', CURB_FACE, -1, 0.08);
+    strip(last, (last = at(-crown, CURB_HEIGHT)), 'curb', CURB_TOP, -0.6, 1);
+    strip(last, (last = at(-crown * 0.4, CURB_HEIGHT)), 'sidewalk', MEDIAN_EDGE, 0, 1);
+    strip(last, (last = at(crown * 0.4, CURB_HEIGHT)), 'sidewalk', MEDIAN_TOP, 0, 1);
+    strip(last, (last = at(crown, CURB_HEIGHT)), 'sidewalk', MEDIAN_EDGE, 0, 1);
+    strip(last, (last = at(hm, CURB_HEIGHT - CURB_CHAMFER)), 'curb', CURB_TOP, 0.6, 1);
+    strip(last, (last = at(hm, 0)), 'curb', CURB_FACE, 1, 0.08);
+    strip(last, (last = at(lane, 0)), 'asphalt', ASPHALT, 0, 1);
+    strip(last, (last = at(w, 0)), 'asphalt', ASPHALT_EDGE, 0, 1);
+  } else {
+    strip(last, (last = at(-w * 0.5, 0)), 'asphalt', ASPHALT_EDGE, 0, 1);
+    strip(last, (last = at(0, 0)), 'asphalt', ASPHALT, 0, 1);
+    strip(last, (last = at(w * 0.5, 0)), 'asphalt', ASPHALT, 0, 1);
+    strip(last, (last = at(w, 0)), 'asphalt', ASPHALT_EDGE, 0, 1);
+  }
+
+  strip(last, (last = at(w, CURB_HEIGHT - CURB_CHAMFER)), 'curb', CURB_FACE, 1, 0.08);
+  strip(last, (last = at(chamferTop, CURB_HEIGHT)), 'curb', CURB_TOP, 0.6, 1);
+  strip(last, (last = at(mid, CURB_HEIGHT)), 'sidewalk', SIDEWALK, 0, 1);
+  strip(last, (last = at(lot, CURB_HEIGHT)), 'sidewalk', SIDEWALK_JOINT, 0, 1);
+  strip(last, at(lot + APRON_WIDTH, APRON_DROP), 'sidewalk', SIDEWALK_JOINT, 1, 0.5);
+
   return { points, strips, halfWidth: w };
 }
 
@@ -208,11 +242,19 @@ function sectionFor(cls: RoadClass): Section {
   if (cached) return cached;
   const profile = roadProfile(cls);
   let sidewalk = 0;
-  for (const b of profile.bands) if (b.kind === 'sidewalk') sidewalk = b.width;
+  let median = 0;
+  for (const b of profile.bands) {
+    if (b.kind === 'sidewalk') sidewalk = b.width;
+    // The median is the one band that is inside the carriageway rather than
+    // beside it, so it has to be lofted, not just measured. Before this it was
+    // silently dropped and a boulevard rendered as one 15.00 sheet of asphalt.
+    if (b.kind === 'median') median = b.width;
+  }
   // `path` has no carriageway at all (§2.2 leaves the column blank): loft the
   // walking surface as a kerbless ribbon of sidewalk width instead.
   const half = profile.carriageway > 0 ? profile.carriageway / 2 : sidewalk / 2;
-  const built = profile.curbHeight > 0 ? curbedSection(half, sidewalk) : openSection(half);
+  const built =
+    profile.curbHeight > 0 ? curbedSection(half, sidewalk, median) : openSection(half);
   sectionCache.set(cls, built);
   return built;
 }
@@ -225,6 +267,8 @@ interface Longitudinal {
   readonly u0: number;
   readonly u1: number;
   readonly color: number;
+  /** `[on, off]` in metres, or absent for a solid line. §2.3: lane dash 3.00/6.00. */
+  readonly dash?: readonly [number, number];
 }
 
 /** §2.3: normal line 0.30; double-yellow is two of them 0.30 apart. */
@@ -239,6 +283,8 @@ const ZEBRA_BAR = 0.6;
 const ZEBRA_GAP = 0.6;
 /** §3: a parking tick every 6.00, 0.30 x 0.90. */
 const TICK_SPACING = 6.0;
+/** §2.3: lane dash 3.00 on / 6.00 off, period 9.00. */
+const LANE_DASH: readonly [number, number] = [3.0, 6.0];
 
 function longitudinalsFor(cls: RoadClass): Longitudinal[] {
   const profile = roadProfile(cls);
@@ -247,6 +293,21 @@ function longitudinalsFor(cls: RoadClass): Longitudinal[] {
   if (profile.markings.centreLine === 'double-yellow-solid') {
     out.push({ u0: -LINE * 1.5, u1: -LINE * 0.5, color: PAINT_YELLOW });
     out.push({ u0: LINE * 0.5, u1: LINE * 1.5, color: PAINT_YELLOW });
+  }
+  if (profile.markings.laneLine === 'white-dashed') {
+    // Same-direction lanes, so the line goes between the two travel bands on
+    // each side of the median: 0.30 white dashed, never yellow (§2.3).
+    let median = 0;
+    let travel = 0;
+    for (const b of profile.bands) {
+      if (b.kind === 'median') median = b.width;
+      if (b.kind === 'travel') travel = b.width;
+    }
+    const u = median * 0.5 + travel;
+    if (travel > 0 && u + LINE * 0.5 < w) {
+      out.push({ u0: -(u + LINE * 0.5), u1: -(u - LINE * 0.5), color: PAINT_WHITE, dash: LANE_DASH });
+      out.push({ u0: u - LINE * 0.5, u1: u + LINE * 0.5, color: PAINT_WHITE, dash: LANE_DASH });
+    }
   }
   if (profile.markings.edgeLine) {
     out.push({ u0: -(w - EDGE_INSET), u1: -(w - EDGE_INSET - LINE), color: PAINT_WHITE });
@@ -442,7 +503,21 @@ export function buildRoadMesh(network: RoadNetwork, options: RoadMeshOptions = {
           const sA = p0 + ((p1 - p0) * k) / steps;
           const sB = p0 + ((p1 - p0) * (k + 1)) / steps;
           for (const mark of marks) {
+            if (mark.dash) continue;
             paintQuad(paint, ax, az, ux, uz, sA, sB, mark.u0, mark.u1, mark.color, onPaint);
+          }
+        }
+        // Dashes run on their own period, not the terrain sample spacing, and
+        // are centred in the span so a boulevard never ends on half a stripe.
+        for (const mark of marks) {
+          if (!mark.dash) continue;
+          const [on, off] = mark.dash;
+          const period = on + off;
+          const cycles = Math.max(1, Math.floor((p1 - p0 + off) / period));
+          const lead = (p1 - p0 - (cycles * period - off)) * 0.5;
+          for (let k = 0; k < cycles; k += 1) {
+            const sA = p0 + lead + k * period;
+            paintQuad(paint, ax, az, ux, uz, sA, sA + on, mark.u0, mark.u1, mark.color, onPaint);
           }
         }
         // §3: parking bay ticks, street class only.
