@@ -421,6 +421,7 @@ export function bakeParts(id: string, parts: readonly ShellPart[]): ModelAsset |
     color,
     uv: null,
     index,
+    surface: null,
     triangles: indexCount / 3,
     size: max.clone().sub(min),
     min: min.clone(),

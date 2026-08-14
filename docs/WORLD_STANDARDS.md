@@ -683,6 +683,11 @@ way by the zoning vantages:
   subject is a surface — a lane, a kerb bay, a frontage — must set the rig offset so the camera
   sits on the far side of the player from what it claims to show.
 
+- **Aim off what got built, not off what got zoned.** `district:facades` stands off a *placed*
+  kit building picked for having the most kit neighbours within 20 gu, because one residential
+  plot in five is deliberately left as a yard — aiming off `cityPlots()` photographs grass one
+  time in five, and the capture still "passes".
+
 Namespaced state names use `:`, which on NTFS opens an **alternate data stream** when it reaches
 a path. Any harness that builds a filename from a state name MUST sanitise it.
 
@@ -705,6 +710,9 @@ Every new system MUST publish:
 | `world.grass` | `instances`, `visibleTiles`, `drawCalls`, `triangles`, `density` |
 | `world.sky` | `pmremRebuilds`, `sunElevation`, `hour` |
 | `world.zoning` | `blocks`, `civic`, `commercial`, `residential`, `park`, `plots`, `commercialPlots`, `downgraded`, `violations`, `kerbBays`, `alleyBays`, `alleys`, `highwayVetoed`, `civicPromoted`, `highwayBlocked` — a pure function of the lattice, so it is published **beside** `world.city`, not inside it, and answers whether or not the kit models have streamed in |
+| `world.city` | `scaleClamped`, `plotsUnfit`, `plotsSkipped`, `catalogMismatch`, `plots`, `venuesPlaced`, `venuesUnplaced`, `kitBuildings`, `minFrontage`, `tallest`, `roofClashes`, `wallClashes`, `surfaces`, `interiorTriangles`, `drawCalls` — what actually got **built**, as opposed to what the lattice zoned |
+| `world.city.roofClashes` / `.wallClashes` | ART_BIBLE §7.4's two "0" rows, made machine-checkable. `roofClashes` counts kit buildings within 20 gu sharing a roof colour; `wallClashes` counts lattice-adjacent blocks sharing a wall colour. **Both gate at 0.** A screenshot cannot audit this — the offending pair is usually two streets apart in frame or off-camera entirely |
+| `world.city.surfaces` | Per kit (`suburban`, `commercial`): `{roof, wall, plain}` vertex counts from the bake-time atlas-cell classifier in `KitSurfaces.ts`. `roof` and `wall` MUST both be **well over zero on both kits**. A kit whose wall under-classifies still renders — in the flat atlas colour — so it fails as a *tuning* bug rather than a crash, and only this counter tells the two apart. The commercial kit bands its elevations across two atlas cells, which is why the classifier keeps up to two wall cells above a 20 % area share |
 | `physics` | `stepIndex`, `substepsLastFrame`, `grounded`, `verticalVelocity`, `stepUps`, `colliders`, `queries` |
 | `world.ready` | unchanged — but see 5.4 |
 

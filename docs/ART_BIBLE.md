@@ -457,6 +457,37 @@ needs to recede, it goes to one of those two — never to grey.
 | Identity prop | every venue gets **one oversized object** on the roof or over the door (giant croissant, mint cross, clock, cup, cone, envelope). This is how a building is named without text |
 | Chimneys | chunky, ≥ 0.8 gu square, with a cap |
 | Doors | always a contrasting saturated colour against the wall field |
+| Roof construction | scalloped shingle, pantile, slate or standing seam — never a flat coloured plane. Course size is measured **along the slope**, so a 30° and a 40° roof wear the same size tile |
+| Wall construction | stucco, brick, board-and-batten or ashlar. Stucco is the quiet option for a block whose identity is carried by colour alone |
+
+**Construction by zone.** Materials are a legibility device before they are a
+decoration: they are how a six-year-old can tell she has walked out of downtown
+without being able to read a zoning map.
+
+| Zone | Roofs | Walls |
+|---|---|---|
+| Civic | slate, standing seam | ashlar, brick |
+| Commercial | standing seam, slate, pantile | brick, ashlar, stucco |
+| Residential | scalloped shingle, pantile, slate | stucco, board-and-batten, brick |
+
+Landed in [`src/world/KitSurfaces.ts`](../src/world/KitSurfaces.ts) as a shader on
+the two Kenney kit materials, not as textures: the kits share one 16×4 atlas of
+flat swatches per kit, so there is no second swatch to move a neighbour to and
+repainting the atlas would move every wall in town together. The rule that keeps
+windows and doors out of it is that they are painted into **different atlas cells**
+than the wall field, and the classifier works per cell.
+
+Two consequences worth knowing before tuning any of it:
+
+- **Patterns are world-space, not UV-space.** The kit's UVs point at a 32-pixel
+  swatch, so there is no surface parameterisation to tile against. A side effect
+  is that a course of brick lines up across two adjacent buildings the way
+  masonry on a real terrace does.
+- **Contrast is bounded by legibility at distance, not by taste.** Materials fade
+  back to flat colour as their period approaches a pixel (`kitFade`), which is
+  what allows them to be bold enough to read at 3 gu without shimmering at 30.
+  The first pass had no fade, kept every multiplier inside ±10%, and rendered a
+  measurably flat roof at the `district:facades` vantage.
 
 ### 7.4 Colour distribution across a block
 
@@ -472,7 +503,21 @@ This is the rule that prevents both "drab" and "clown vomit".
 | Setback variation | 0 / 1.5 / 3.0 gu, never uniform down a street |
 
 Variant budget: **4 façade variants × 6 colours × 3 sign types = 72 apparent buildings** from a
-small kit. Never place two identical block layouts adjacent.
+small kit. Never place two identical block layouts adjacent. With §7.3's four roof
+and four wall constructions on top, the kit's 40 building models cover the
+district without a repeat reading as one.
+
+**The two zero rows are measured, not judged.** `world.city.roofClashes` counts
+kit buildings within 20 gu of each other wearing the same roof colour, and
+`world.city.wallClashes` counts lattice-adjacent blocks wearing the same wall
+colour. Both are published every frame and **both must read 0** — see
+`docs/WORLD_STANDARDS.md` §5.3. They were a matter of opinion in a screenshot
+until [`CityDistrict.FacadeScheme`](../src/world/CityDistrict.ts) started
+assigning colours with the adjacency exclusion that makes them satisfiable.
+
+The scheme also excludes a block's wall colour from its own buildings' roof
+options, which the table above does not say and should: a Mint roof on a Mint
+wall is one blob, and the "roof is the identity carrier" rule cannot survive it.
 
 ### 7.5 Venue exterior signatures
 

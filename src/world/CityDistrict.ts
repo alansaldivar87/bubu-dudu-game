@@ -1,6 +1,19 @@
 import * as THREE from 'three';
 import { createSeededRandom } from '../utils/random';
-import { AssetLibrary, GeometryBatch, KitId, ModelAsset } from './AssetLibrary';
+import { AssetLibrary, GeometryBatch, KitId, KitTrait, ModelAsset } from './AssetLibrary';
+import {
+  ROOF_PANTILE,
+  ROOF_SEAM,
+  ROOF_SHINGLE,
+  ROOF_SLATE,
+  ROOF_TINTS,
+  WALL_ASHLAR,
+  WALL_BRICK,
+  WALL_STUCCO,
+  WALL_TIMBER,
+  WALL_TINTS,
+  kitCode,
+} from './KitSurfaces';
 import {
   BACKDROP_CATALOG,
   COMMERCIAL_BUILDING_IDS,
@@ -25,7 +38,7 @@ import {
 import { CITY, CITY_STREETS, WORLD, heightAt, roadDistanceAt } from './worldMap';
 import { cityLineClass, roadProfile } from './RoadNetwork';
 import { SEED_OFFSET } from './seeds';
-import { cityPlots, downtownRadius, type ZonedPlot } from './Zoning';
+import { cityBlocks, cityPlots, downtownRadius, type Zone, type ZonedPlot } from './Zoning';
 
 /**
  * The city district.
@@ -157,6 +170,20 @@ export type CityDiagnostics = {
   minFrontage: number;
   /** Tallest thing standing in the district, world units. */
   tallest: number;
+  /**
+   * ART_BIBLE §9 check 14, made measurable. Kit buildings within 20 units that
+   * share a roof colour, and lattice-adjacent blocks that share a wall colour.
+   * Both MUST be 0 — the check used to be a matter of opinion in a screenshot.
+   */
+  roofClashes: number;
+  wallClashes: number;
+  /**
+   * Building vertices the bake-time classifier put in each bucket. `roof` and
+   * `wall` must both be well over zero on both kits — a kit whose wall never
+   * classifies renders the atlas colour and looks like an untuned material
+   * rather than a broken one.
+   */
+  surfaces: Record<KitBatchName, { roof: number; wall: number; plain: number }>;
   interiorTriangles: number;
   drawCalls: number;
 };
@@ -224,6 +251,149 @@ function boxChain(
   }
 }
 
+// --- The façade scheme (ART_BIBLE §7.3, §7.4) --------------------------------
+
+/**
+ * How close two kit buildings have to be before sharing a roof colour counts as
+ * a clash.
+ *
+ * Plots on one block face sit about 15 units apart, so 20 catches next door and
+ * across the corner without reaching the far side of the block. Wider than that
+ * and the eight-colour roof list cannot satisfy a dense downtown face; narrower
+ * and two identical roofs end up touching, which is exactly the §7.4 failure the
+ * gate exists to catch.
+ */
+const ROOF_CLASH_RADIUS = 20;
+
+/**
+ * Which constructions each zone may wear.
+ *
+ * Not decoration — this is the district legibility rule from §7.3. Downtown is
+ * seamed metal and slate over brick and ashlar; the residential ring is shingle
+ * and pantile over stucco and board. A child cannot read a zoning map, but she
+ * can tell she has walked out of downtown when the roofs stop being metal.
+ */
+const WALL_CONSTRUCTIONS: Readonly<Record<Zone, readonly number[]>> = {
+  civic: [WALL_ASHLAR, WALL_BRICK],
+  commercial: [WALL_BRICK, WALL_ASHLAR, WALL_STUCCO],
+  residential: [WALL_STUCCO, WALL_TIMBER, WALL_BRICK],
+  park: [WALL_STUCCO, WALL_TIMBER],
+};
+
+const ROOF_CONSTRUCTIONS: Readonly<Record<Zone, readonly number[]>> = {
+  civic: [ROOF_SLATE, ROOF_SEAM],
+  commercial: [ROOF_SEAM, ROOF_SLATE, ROOF_PANTILE],
+  residential: [ROOF_SHINGLE, ROOF_PANTILE, ROOF_SLATE],
+  park: [ROOF_SHINGLE, ROOF_PANTILE],
+};
+
+/**
+ * Choose from `options`, preferring ones not in `exclude`.
+ *
+ * Falls back to the full list rather than failing when everything is excluded:
+ * a dense corner can legitimately run out of colours, and a missing building is
+ * a far worse outcome than a repeated one. The clash counters below record it
+ * either way, so a fallback that actually fired shows up in diagnostics instead
+ * of hiding here.
+ */
+function pickExcluding(
+  options: readonly number[],
+  exclude: ReadonlySet<number>,
+  roll: number,
+): number {
+  const free = options.filter((option) => !exclude.has(option));
+  const pool = free.length > 0 ? free : options;
+  return pool[Math.min(pool.length - 1, Math.floor(roll * pool.length))];
+}
+
+/**
+ * Assigns every kit building its roof and wall.
+ *
+ * §7.3 is explicit about the split and it is not arbitrary: **roof colour is the
+ * identity carrier and changes per building; wall colour changes per block.** A
+ * street where the walls also change per building reads as a colour swatch chart
+ * — nothing groups, so nothing is a neighbourhood. Keeping the wall constant
+ * along a block and letting the roofs vary is what makes a block read as one
+ * place made of individual houses.
+ *
+ * Venues are not scheduled here. They are procedural shells on the vertex-colour
+ * material with their own palette, so they are already unique by construction,
+ * and the clash counters below cover the kit buildings only.
+ */
+class FacadeScheme {
+  private readonly wallTint = new Map<number, number>();
+  private readonly wallCode = new Map<number, number>();
+  private readonly roofs: { x: number; z: number; tint: number }[] = [];
+  private readonly blocks = cityBlocks();
+
+  constructor(private readonly rng: () => number) {
+    // Blocks first, in index order, so the wall scheme does not depend on which
+    // plots happened to get buildings.
+    const byCell = new Map<string, number>();
+    for (const block of this.blocks) byCell.set(`${block.bx}:${block.bz}`, block.index);
+
+    for (const block of this.blocks) {
+      const taken = new Set<number>();
+      for (const [dx, dz] of [
+        [-1, 0],
+        [1, 0],
+        [0, -1],
+        [0, 1],
+      ] as const) {
+        const neighbour = byCell.get(`${block.bx + dx}:${block.bz + dz}`);
+        if (neighbour === undefined) continue;
+        const tint = this.wallTint.get(neighbour);
+        if (tint !== undefined) taken.add(tint);
+      }
+      this.wallTint.set(block.index, pickExcluding(WALL_TINTS, taken, this.rng()));
+      const construction = pickExcluding(WALL_CONSTRUCTIONS[block.zone], new Set(), this.rng());
+      this.wallCode.set(block.index, construction);
+    }
+  }
+
+  /** The trait for one building. Order-dependent: call it as buildings are placed. */
+  assign(plot: Plot, x: number, z: number): KitTrait {
+    const wallTint = this.wallTint.get(plot.block) ?? WALL_TINTS[0];
+    const wallCode = this.wallCode.get(plot.block) ?? WALL_STUCCO;
+
+    const taken = new Set<number>([wallTint]);
+    for (const roof of this.roofs) {
+      if (Math.hypot(roof.x - x, roof.z - z) <= ROOF_CLASH_RADIUS) taken.add(roof.tint);
+    }
+    const roofTint = pickExcluding(ROOF_TINTS, taken, this.rng());
+    const roofCode = pickExcluding(ROOF_CONSTRUCTIONS[plot.zone], new Set(), this.rng());
+    this.roofs.push({ x, z, tint: roofTint });
+
+    return { roof: kitCode(roofCode, roofTint), wall: kitCode(wallCode, wallTint) };
+  }
+
+  /** Buildings within `ROOF_CLASH_RADIUS` that ended up sharing a roof colour. */
+  get roofClashes(): number {
+    let clashes = 0;
+    for (let i = 0; i < this.roofs.length; i += 1) {
+      for (let j = i + 1; j < this.roofs.length; j += 1) {
+        if (this.roofs[i].tint !== this.roofs[j].tint) continue;
+        const d = Math.hypot(this.roofs[i].x - this.roofs[j].x, this.roofs[i].z - this.roofs[j].z);
+        if (d <= ROOF_CLASH_RADIUS) clashes += 1;
+      }
+    }
+    return clashes;
+  }
+
+  /** Lattice-adjacent blocks that ended up sharing a wall colour. */
+  get wallClashes(): number {
+    let clashes = 0;
+    for (const block of this.blocks) {
+      for (const other of this.blocks) {
+        if (other.index <= block.index) continue;
+        if (Math.abs(other.bx - block.bx) + Math.abs(other.bz - block.bz) !== 1) continue;
+        if (this.wallTint.get(block.index) === this.wallTint.get(other.index)) clashes += 1;
+      }
+    }
+    return clashes;
+  }
+}
+
 export function buildCity(library: AssetLibrary): CityOutput {
   const group = new THREE.Group();
   group.name = 'city-district';
@@ -248,6 +418,12 @@ export function buildCity(library: AssetLibrary): CityOutput {
     kitBuildings: 0,
     minFrontage: Infinity,
     tallest: 0,
+    roofClashes: 0,
+    wallClashes: 0,
+    surfaces: {
+      suburban: { roof: 0, wall: 0, plain: 0 },
+      commercial: { roof: 0, wall: 0, plain: 0 },
+    },
     interiorTriangles: 0,
     drawCalls: 0,
   };
@@ -342,6 +518,8 @@ export function buildCity(library: AssetLibrary): CityOutput {
 
   // --- 3. Kit models fill everything else ------------------------------------
 
+  const facades = new FacadeScheme(createSeededRandom(WORLD.seed + SEED_OFFSET.facades));
+
   for (const plot of plots) {
     if (claimed.has(plot)) continue;
     const rng = createSeededRandom(WORLD.seed + SEED_OFFSET.interiors + plot.seed);
@@ -393,7 +571,19 @@ export function buildCity(library: AssetLibrary): CityOutput {
 
     const px = plot.x + jitterX;
     const pz = plot.z + jitterZ;
-    placeModel(sectors[plot.sector][kit], asset, px, pz, KIT_SCALE, plot.yaw, matrix, quaternion, euler, position);
+    placeModel(
+      sectors[plot.sector][kit],
+      asset,
+      px,
+      pz,
+      KIT_SCALE,
+      plot.yaw,
+      matrix,
+      quaternion,
+      euler,
+      position,
+      facades.assign(plot, px, pz),
+    );
     boxChain(colliders, px, pz, plot.yaw, entry.width, entry.depth);
     diagnostics.kitBuildings += 1;
     diagnostics.tallest = Math.max(diagnostics.tallest, entry.height);
@@ -412,6 +602,17 @@ export function buildCity(library: AssetLibrary): CityOutput {
       venue: null,
       storeys: entry.storeys,
     });
+  }
+
+  diagnostics.roofClashes = facades.roofClashes;
+  diagnostics.wallClashes = facades.wallClashes;
+  for (const batches of sectors) {
+    for (const name of ['suburban', 'commercial'] as const) {
+      const counts = batches[name].traitedVertices;
+      diagnostics.surfaces[name].roof += counts.roof;
+      diagnostics.surfaces[name].wall += counts.wall;
+      diagnostics.surfaces[name].plain += counts.plain;
+    }
   }
 
   // --- 4. Pavement dressing ---------------------------------------------------
@@ -498,6 +699,7 @@ function placeModel(
   quaternion: THREE.Quaternion,
   euler: THREE.Euler,
   position: THREE.Vector3,
+  trait?: KitTrait,
 ): void {
   euler.set(0, yaw, 0);
   quaternion.setFromEuler(euler);
@@ -513,7 +715,7 @@ function placeModel(
       -(asset.min.z + asset.size.z / 2),
     ),
   );
-  batch.add(asset, matrix);
+  batch.add(asset, matrix, trait);
 }
 
 /**

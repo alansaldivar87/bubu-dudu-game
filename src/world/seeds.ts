@@ -28,6 +28,15 @@ export const SEED_OFFSET = {
    * least one free bay per alley" rule is a safety property, not a cosmetic one.
    */
   alleys: 7307,
+  /**
+   * Roof and wall colour + construction (`KitSurfaces`, ART_BIBLE §7.3/§7.4).
+   *
+   * Its own stream on purpose: the façade scheme has to be re-rollable — it is
+   * the most visible thing in the district and the one most likely to be tuned —
+   * without moving a single building, and sharing `interiors` would have meant
+   * every colour tweak reshuffled the whole town's model choice with it.
+   */
+  facades: 8419,
 } as const;
 
 export type SeedStream = keyof typeof SEED_OFFSET;
