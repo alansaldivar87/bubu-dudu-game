@@ -216,19 +216,27 @@ test('the paw button opens settings, and settings pauses the world', async ({ pa
   expect(consoleErrors).toEqual([]);
 });
 
-test('the map button opens the map', async ({ page }) => {
-  // Was "stays hidden until there is a map". There is a map now (MapOverlay,
-  // landed with the zoning overlay), so the button is real and this asserts what
-  // it does instead of that it is absent.
+/**
+ * Both tool buttons now have a screen behind them (systems/MapOverlay.ts and
+ * systems/WardrobeUi.ts), so the old "stays hidden until it exists" assertion
+ * has been inverted rather than deleted: the thing worth policing is that a
+ * visible button really opens something, not that it is absent.
+ */
+test('every tool button opens the screen it promises', async ({ page }) => {
   const consoleErrors = await bootstrap(page);
 
   await expect(page.locator('#btn-map')).toBeVisible();
-  await expect(page.locator('#map-root .set-scrim')).not.toHaveClass(/is-open/);
   await page.locator('#btn-map').click();
-  await expect(page.locator('#map-root .set-scrim')).toHaveClass(/is-open/);
-
+  expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isMapOpen())).toBe(true);
   await page.keyboard.press('Escape');
-  await expect(page.locator('#map-root .set-scrim')).not.toHaveClass(/is-open/);
+
+  await expect(page.locator('#btn-wardrobe')).toBeVisible();
+  await page.locator('#btn-wardrobe').click();
+  expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isWardrobeOpen())).toBe(true);
+  // The three full-screen overlays are mutually exclusive — they must never stack.
+  expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isMapOpen())).toBe(false);
+  await page.keyboard.press('Escape');
+  expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isWardrobeOpen())).toBe(false);
 
   expect(consoleErrors).toEqual([]);
 });

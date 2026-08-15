@@ -24,6 +24,8 @@ import { Hud } from '../systems/Hud';
 import { IntroSequence } from '../systems/IntroSequence';
 import { MapOverlay } from '../systems/MapOverlay';
 import { PlaceTitles, type PlaceContext } from '../systems/PlaceTitles';
+import { WARDROBE_OPEN_CHANGE, WardrobeUi } from '../systems/WardrobeUi';
+import { WardrobeSystem } from '../systems/economy/WardrobeSystem';
 import { SettingsPanel, type GameSettings } from '../systems/SettingsPanel';
 import { createSeededRandom } from '../utils/random';
 import { TOWN_NAME, regionAt, type Place } from '../world/places';
@@ -459,8 +461,11 @@ export class Game {
     onChange: (next) => this.applySettings(next),
     onOpenChange: (open) => {
       this.menuOpen = open;
-      // The two full-screen overlays must never stack.
-      if (open) this.mapOverlay.close();
+      // The full-screen overlays must never stack.
+      if (open) {
+        this.mapOverlay.close();
+        this.wardrobeUi.close();
+      }
     },
     // Not a no-op: the only save-shaped state that exists today is the run
     // itself, so "start over" starts the run over. When real save data lands,
@@ -474,6 +479,19 @@ export class Game {
    * overlay does; the two are mutually exclusive so they never stack.
    */
   private readonly mapOverlay = new MapOverlay(this.getElement('#map-root'));
+  /**
+   * Costumes. Owns the Petals wallet, what she owns and what she is wearing,
+   * and drives the rig through the additive `wear()` seam — never through
+   * character identity ([WARDROBE.md](../../docs/WARDROBE.md) §1).
+   */
+  private readonly wardrobe = new WardrobeSystem({ rig: this.player.costumeRig });
+  /**
+   * The rack panel. Full-screen like the other two overlays, so it pauses and
+   * is mutually exclusive with them.
+   */
+  private readonly wardrobeUi = new WardrobeUi(this.getElement('#wardrobe-root'), this.wardrobe);
+  /** Drops the HUD's wallet subscription; see where it is set, in the constructor. */
+  private wardrobeUnsubscribe: (() => void) | null = null;
   // Pulled back and flattened from the arena framing: a steeper angle frames the
   // ground at the player's feet, which hides the horizon an open world is for.
   private readonly cameraRig = new CameraRig(this.camera, new THREE.Vector3(0, 8.5, 17));
@@ -609,6 +627,25 @@ export class Game {
       if (this.settings.isOpen) this.settings.close();
     });
     this.mapOverlay.bindTrigger(this.getElement('#btn-map'));
+    this.getElement('#btn-wardrobe').addEventListener('click', () => {
+      if (this.settings.isOpen) this.settings.close();
+      this.mapOverlay.close();
+    });
+    this.wardrobeUi.bindTrigger(this.getElement('#btn-wardrobe'));
+    // Walking away from the rack takes off everything she was only trying on
+    // (WARDROBE.md §6.1). Wired here rather than inside `close()` so it holds
+    // however the panel was dismissed — Done, Escape, or tapping the scrim.
+    this.wardrobeUi.addEventListener(WARDROBE_OPEN_CHANGE, (event) => {
+      if ((event as CustomEvent<boolean>).detail) return;
+      this.wardrobe.revertPreviews();
+      this.syncHud();
+    });
+    // The rack pauses the loop, and `syncHud` only runs unpaused — so a purchase
+    // made at the rack left the HUD chip showing the pre-purchase balance while
+    // the rack's own purse showed the new one. Two numbers, same currency, both
+    // on screen. Harmless when the chip counted flowers; a contradiction now
+    // that it reads the wallet.
+    this.wardrobeUnsubscribe = this.wardrobe.onChange(() => this.syncHud());
 
     this.createScene();
     this.syncHud();
@@ -654,6 +691,9 @@ export class Game {
     this.input.dispose();
     this.settings.dispose();
     this.mapOverlay.dispose();
+    this.wardrobeUi.dispose();
+    this.wardrobeUnsubscribe?.();
+    this.wardrobe.dispose();
     // Intro first: it owns window listeners that would otherwise outlive the
     // DOM the titles are about to remove.
     this.intro.dispose();
@@ -697,7 +737,11 @@ export class Game {
   private update(delta: number, elapsed: number): void {
     this.frame += 1;
     resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
-    const paused = this.pausedForScreenshot || this.menuOpen || this.mapOverlay.isOpen;
+    const paused =
+      this.pausedForScreenshot ||
+      this.menuOpen ||
+      this.mapOverlay.isOpen ||
+      this.wardrobeUi.isOpen;
     // Reduced motion freezes ambient animation time so screenshots are stable.
     const animElapsed = this.reducedMotion ? 0 : elapsed;
     const animDelta = this.reducedMotion ? 0 : delta;
@@ -750,6 +794,12 @@ export class Game {
       );
       for (const pickup of collected) {
         this.score += 1;
+        // Picking a flower is the game's first and (today) only earn source.
+        // Without this the rack priced 24 of its 29 pieces in a currency the
+        // game had no way to hand out: the HUD coin counted flowers and bought
+        // nothing, the rack's balance sat at 0 forever, and a child saw a wall
+        // of "not yet" with no path through it. One balance, one icon, one name.
+        this.wardrobe.earn(1, 'collectible');
         this.audio.pickup(pickup.index);
         this.hud.flashPickup();
       }
@@ -1205,6 +1255,30 @@ export class Game {
   }
 
   /** Every state name the `setState` hook accepts. */
+  /**
+   * Put the wardrobe in a known state and stand the pair where the camera can
+   * see the outfit. Deterministic by construction: a fixed balance and a fixed
+   * list of piece ids, colourway 0 throughout, no RNG anywhere.
+   */
+  /**
+   * `rack` opens the panel; `dressed` deliberately does not. The rack states
+   * exist to photograph the UI, and `wardrobe-dressed` exists to photograph the
+   * COSTUMES — a full-screen panel over the canvas would bury the very thing
+   * that state is the baseline for, and on a phone it covers almost all of it.
+   * Leaving it closed also keeps the previewed pieces on the bear, since
+   * `revertPreviews` only fires when the panel closes.
+   */
+  private applyWardrobe(petals: number, outfit: readonly string[], rack = true): void {
+    this.resetRun();
+    this.wardrobe.reset(petals);
+    this.wardrobe.setOutfit(outfit);
+    if (rack) this.wardrobeUi.openPanel();
+    this.syncHud();
+    // `resetRun` published diagnostics BEFORE the outfit changed, so without
+    // this a test reading straight after the jump sees the previous state.
+    this.publishDiagnostics();
+  }
+
   private stateNames(): string[] {
     return [
       'active-play',
@@ -1217,6 +1291,10 @@ export class Game {
       'menu',
       'map',
       'no-hearts',
+      'wardrobe-rack',
+      'wardrobe-dressed',
+      'wardrobe-rich',
+      'wardrobe-empty',
       'intro',
       'title:region',
       'title:venue',
@@ -1394,6 +1472,9 @@ export class Game {
     window.__THREE_GAME_TEST_HOOKS__ = {
       seed: (value: number) => {
         this.rng = createSeededRandom(value);
+        // "Surprise me" rolls off its own seeded stream; without this a reseed
+        // would leave the wardrobe shuffle on the previous seed's outfits.
+        this.wardrobe.setSeed(value);
       },
       setState: (name: string) => {
         // Every biome, street feature and interior is reachable by name so captures
@@ -1431,6 +1512,30 @@ export class Game {
           this.resetRun();
           this.setHearts(0);
         }
+        // --- Wardrobe (WARDROBE.md §8.3). None of these uses randomness. ---
+        else if (name === 'wardrobe-rack') this.applyWardrobe(60, []);
+        // The visual baseline AND the maximum-cost render: seven sockets filled,
+        // colourway 0 throughout. Measured delta against `wardrobe-rack` is
+        // +13 draw calls, desktop and mobile alike. Panel deliberately closed.
+        else if (name === 'wardrobe-dressed') {
+          this.applyWardrobe(
+            60,
+            [
+              'sun-hat',
+              'round-specs',
+              'petal-scarf',
+              'fiesta-sash',
+              'cloud-wings',
+              'star-wand',
+              'jelly-boots',
+            ],
+            false,
+          );
+        }
+        // Every price chip affordable.
+        else if (name === 'wardrobe-rich') this.applyWardrobe(500, []);
+        // Balance 0, nothing owned but the free set — exercises the "not yet" chip.
+        else if (name === 'wardrobe-empty') this.applyWardrobe(0, []);
         else if (name in VENUE_STATES) this.applyVenueState(name, VENUE_STATES[name]);
         else if (name in VANTAGES) {
           const vantage = VANTAGES[name];
@@ -1585,6 +1690,11 @@ export class Game {
         else this.mapOverlay.close();
       },
       isMapOpen: () => this.mapOverlay.isOpen,
+      setWardrobeOpen: (open: boolean) => {
+        if (open) this.wardrobeUi.openPanel();
+        else this.wardrobeUi.close();
+      },
+      isWardrobeOpen: () => this.wardrobeUi.isOpen,
       // Sustained running without having to hold a pointer down for the length
       // of a capture. Drives the same latch the on-screen pill sets, so a
       // "running" screenshot goes through the real run path.
@@ -1624,6 +1734,7 @@ export class Game {
     // A reset that left an overlay up would pause the very run it just started.
     this.settings.close();
     this.mapOverlay.close();
+    this.wardrobeUi.close();
     this.score = 0;
     this.elapsed = 0;
     this.complete = false;
@@ -1642,9 +1753,17 @@ export class Game {
   }
 
   private completeRun(): void {
+    let earned = 0;
     for (const pickup of this.pickups) {
-      if (pickup.active) pickup.collect();
+      if (pickup.active) {
+        pickup.collect();
+        earned += 1;
+      }
     }
+    // Pay for them, exactly as walking into them would. Skipping this would
+    // make the `complete` state a lie about the wallet — the coin chip reads the
+    // wallet now, so it would show 0 on a screen that says she picked them all.
+    if (earned > 0) this.wardrobe.earn(earned, 'collectible');
     this.score = this.pickups.length;
     this.complete = true;
     this.syncHud();
@@ -1660,7 +1779,10 @@ export class Game {
     const down = this.hearts <= 0;
     this.hud.setHearts(this.hearts, MAX_HEARTS);
     this.hud.setRescues(this.rescues, MAX_RESCUES);
-    this.hud.setCoins(this.score);
+    // The coin chip reads the WALLET, not the flower count: they are the same
+    // currency now, and only the wallet survives a `resetRun`. `score` stays
+    // what it always was — objective progress, drawn as pips below.
+    this.hud.setCoins(this.wardrobe.petals);
     this.hud.setProgress(this.score, this.pickups.length);
     this.hud.setDown(down);
     // The objective is decided HERE, after setDown, and it has to account for
@@ -1718,6 +1840,7 @@ export class Game {
         geometries: info.memory.geometries,
         textures: info.memory.textures,
       },
+      wardrobe: this.wardrobe.diagnostics(),
       canvas: {
         clientWidth: this.canvas.clientWidth,
         clientHeight: this.canvas.clientHeight,

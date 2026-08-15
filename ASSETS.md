@@ -106,3 +106,27 @@ artwork found online (2026-08-12, at Alan's request); those reference images
 are copyrighted by Huang Xiao B and were **never copied into this repo** —
 only measured proportions/colors inform the code. The IP constraint in
 CLAUDE.md (repo stays private, nothing published) applies to these rigs.
+
+## Costumes (procedural, no imported assets)
+
+The 29-piece costume catalogue is data, not art: `src/systems/economy/catalogue.ts`
+describes every piece as a short list of primitives (dome, disc, band, cone,
+sheet, blob, box, star, tube) in rig-local units, and
+`src/characters/CostumeBuilder.ts` turns that list into merged Three.js geometry
+at runtime. **No model files, textures, image assets or fonts** — nothing was
+downloaded, and there is nothing here to license.
+
+Colours come from the existing `PALETTE` in
+`src/world/interior/primitives.ts`, so costumes inherit the town's palette
+rather than introducing a new one.
+
+Two things this deliberately avoids, both flagged in CLAUDE.md:
+
+- **No sourced accessory models.** The rigs already sit on a sensitive IP
+  question; importing third-party hats and capes on top of them would stack a
+  second provenance question onto the first.
+- **No character identity in the costumes.** Costumes are additive layers on
+  sockets exposed by the `CharacterRig` interface
+  (`anchors()`/`wear()`), never a replacement rig. If the characters are ever
+  swapped out, the whole catalogue moves across unchanged — it dresses a rig,
+  not Bubu.

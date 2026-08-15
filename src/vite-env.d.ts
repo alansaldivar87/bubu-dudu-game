@@ -59,6 +59,21 @@ interface ThreeGameDiagnostics {
     height: number;
     dpr: number;
   };
+  /** Costumes and Petals — see docs/WARDROBE.md §8.4. */
+  wardrobe?: {
+    /** Current balance. */
+    petals: number;
+    /** Pieces owned, including free and granted. */
+    owned: number;
+    /** Sockets currently filled, 0..7. */
+    worn: number;
+    /** COSTUMES.length — catches an accidental catalogue truncation. */
+    catalogue: number;
+    /** Pieces the rack is currently offering (grows as grant sources register). */
+    forSale: number;
+    /** Meshes the costume layer has added across all rigs. 2 per worn piece. */
+    meshes: number;
+  };
   /**
    * Populated once the World system exists; props stream in after frame one, so
    * poll `world.ready` before trusting any count. Flat `WorldStats` totals and the
@@ -314,6 +329,14 @@ interface ThreeGameTestHooks {
    */
   setMapOpen(open: boolean): void;
   isMapOpen(): boolean;
+  /**
+   * Open or close the dress-up rack (systems/WardrobeUi.ts). Pauses like the
+   * other two full-screen overlays, and closing it reverts every piece she was
+   * only trying on (docs/WARDROBE.md §6.1) — so a capture that wants a preview
+   * on the rig must leave it open.
+   */
+  setWardrobeOpen(open: boolean): void;
+  isWardrobeOpen(): boolean;
   /**
    * Latch running on without holding a pointer down — the same latch the Run
    * pill sets, so a running capture exercises the real path.
