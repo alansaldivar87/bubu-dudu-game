@@ -440,6 +440,8 @@ export class Game {
    * is mutually exclusive with them.
    */
   private readonly wardrobeUi = new WardrobeUi(this.getElement('#wardrobe-root'), this.wardrobe);
+  /** Drops the HUD's wallet subscription; see where it is set, in the constructor. */
+  private wardrobeUnsubscribe: (() => void) | null = null;
   // Pulled back and flattened from the arena framing: a steeper angle frames the
   // ground at the player's feet, which hides the horizon an open world is for.
   private readonly cameraRig = new CameraRig(this.camera, new THREE.Vector3(0, 8.5, 17));
@@ -564,6 +566,12 @@ export class Game {
       this.wardrobe.revertPreviews();
       this.syncHud();
     });
+    // The rack pauses the loop, and `syncHud` only runs unpaused — so a purchase
+    // made at the rack left the HUD chip showing the pre-purchase balance while
+    // the rack's own purse showed the new one. Two numbers, same currency, both
+    // on screen. Harmless when the chip counted flowers; a contradiction now
+    // that it reads the wallet.
+    this.wardrobeUnsubscribe = this.wardrobe.onChange(() => this.syncHud());
 
     this.createScene();
     this.syncHud();
@@ -605,6 +613,7 @@ export class Game {
     this.settings.dispose();
     this.mapOverlay.dispose();
     this.wardrobeUi.dispose();
+    this.wardrobeUnsubscribe?.();
     this.wardrobe.dispose();
     this.audio.dispose();
     this.debugTools.dispose();

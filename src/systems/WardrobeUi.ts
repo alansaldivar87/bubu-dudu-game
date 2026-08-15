@@ -834,8 +834,25 @@ const CSS = `
   line-height: 1;
 }
 
+/* The currency mark is an inline <svg>, not an emoji, so it needs a BOX: an
+   svg with no width/height and no CSS size lays out at 0x0 and the price
+   silently becomes a bare numeral. Same trick .chip-icon uses in styles.css. */
+.wr-purse-icon,
+.wr-cost-icon {
+  display: block;
+  flex: 0 0 auto;
+}
+
+.wr-purse-icon svg,
+.wr-cost-icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .wr-purse-icon {
-  font-size: calc(22px * var(--ui-scale));
+  width: calc(24px * var(--ui-scale));
+  height: calc(24px * var(--ui-scale));
 }
 
 .wr-purse-count {
@@ -1036,8 +1053,8 @@ const CSS = `
 }
 
 .wr-cost-icon {
-  font-size: calc(15px * var(--ui-scale));
-  line-height: 1;
+  width: calc(19px * var(--ui-scale));
+  height: calc(19px * var(--ui-scale));
 }
 
 .wr-cost-num {
@@ -1059,7 +1076,8 @@ const CSS = `
 }
 
 .wr-short .wr-cost-icon {
-  font-size: calc(11px * var(--ui-scale));
+  width: calc(14px * var(--ui-scale));
+  height: calc(14px * var(--ui-scale));
 }
 
 .wr-short .wr-cost-num {

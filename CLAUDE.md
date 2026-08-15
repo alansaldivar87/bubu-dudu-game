@@ -78,9 +78,15 @@ The `threejs-game-director` skill (and its 8 siblings, in `~/.claude/skills/`) o
 game work — use it for feature builds, graphics passes, and release checks. The dev server
 launches via the Browser pane (`bubu-dudu-dev` in `.claude/launch.json`), not raw Bash.
 
-Twelve **design specialists** live in `.claude/agents/` (districts, venues, economy,
+Fifteen **design specialists** live in `.claude/agents/` (districts, venues, economy,
 gamification, jobs, RPG systems, dialogue, NPC casting, UI, map, audio, and the blocking
 `kids-ux-guardian`). They produce specs and data; the §7.5 code owners land them.
+
+Wearables have their own trio, split by taste / hands / proof:
+`costume-fashion-director` (what she wears and why it's cool), `wearable-geometry-smith`
+(builds it through `CostumeBuilder`'s nine shape verbs, inside the draw-call budget), and
+`wearable-fit-tester` (proves it on both rig scales, in motion, front *and* back).
+See [docs/WARDROBE.md](docs/WARDROBE.md).
 
 ## Game design
 
