@@ -76,6 +76,28 @@ async function awaitWorldReady(page, timeoutMs) {
   }
 }
 
+// The opening cinematic (systems/IntroSequence.ts) holds a dark curtain over the
+// canvas for its first few seconds. `canvas.screenshot()` composites the DOM
+// above the canvas, so a capture taken during it photographs the curtain and
+// every metric below reads as a blank render — a failure with nothing to do with
+// the change under test. Ending it is one hook call (the same one a tap on the
+// screen makes) and lands the camera exactly where the flight was headed, so the
+// resulting frame is the played game. The wait afterwards is the belt to that
+// braces: on a page whose hooks are missing, the curtain still lifts on its own.
+async function awaitIntroDone(page, timeoutMs) {
+  await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__?.skipIntro?.());
+  try {
+    await page.waitForFunction(
+      () => window.__THREE_GAME_DIAGNOSTICS__?.intro?.active !== true,
+      undefined,
+      { timeout: timeoutMs },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const round = (value, digits) => Number(value.toFixed(digits));
 
 // Objective pixel statistics used as "Measured Evidence" in the visual
@@ -293,6 +315,16 @@ async function main() {
     console.error(
       `error: world.ready never became true within ${args.readyTimeout} ms. Every metric below ` +
         'is measured against a half-streamed world and is NOT valid evidence.',
+    );
+  }
+
+  // Before the state jump, so `--state intro` (which deliberately puts the
+  // curtain back, frozen mid-reveal) is not undone by it.
+  const introCleared = await awaitIntroDone(page, 12_000);
+  if (!introCleared) {
+    console.error(
+      'error: the opening cinematic never cleared. Every metric below is measured through a ' +
+        'dark curtain and is NOT valid evidence.',
     );
   }
 

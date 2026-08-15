@@ -46,6 +46,9 @@ async function bootstrap(page: import('@playwright/test').Page): Promise<string[
   await page.goto('/');
   await expect(page.locator('#game-canvas')).toBeVisible();
   await page.waitForFunction(() => (window.__THREE_GAME_DIAGNOSTICS__?.frame ?? 0) > 10);
+  // Every UI probe below measures the played game, not the opening cinematic:
+  // end it the way a tap does before anything is asserted.
+  await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__?.skipIntro());
   return consoleErrors;
 }
 

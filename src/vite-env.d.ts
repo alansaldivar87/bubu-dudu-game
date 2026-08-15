@@ -101,6 +101,22 @@ interface ThreeGameDiagnostics {
   /** Punch/mallet combat counters. `hits` counts props connected with, not swings. */
   combat?: { swings: number; hits: number; mallet: boolean };
   /**
+   * The opening cinematic (systems/IntroSequence.ts).
+   *
+   * `active` is the gate every capture waits on: while it is true a dark curtain
+   * is over the canvas, and `canvas.screenshot()` would read that as a blank
+   * render and fail the CLAUDE.md contract for a reason unrelated to the change
+   * under test. Wait for `intro.active === false` before photographing anything.
+   */
+  intro: import('./systems/IntroSequence').IntroDiagnostics;
+  /**
+   * The title card on screen (systems/PlaceTitles.ts): which place it names, at
+   * what opacity, and how blurred the world behind it is. `here` is the place the
+   * player is actually standing in, announced or not, so a probe can assert the
+   * region/venue lookup without waiting for a card.
+   */
+  titles: import('./systems/PlaceTitles').PlaceTitlesDiagnostics;
+  /**
    * Character voice + gesture counters (systems/VoiceBank.ts). `source` is
    * `'samples'` when a real syllable bank decoded and `'synth'` when Bubu is
    * babbling procedurally — the latter is normal on a clean clone, because the
@@ -131,6 +147,22 @@ interface ThreeGameTestHooks {
   states(): string[];
   /** Drop the pair at an arbitrary world point — cheap deterministic shopfront shots. */
   teleport(x: number, z: number): void;
+  /**
+   * End the opening cinematic now, landing the camera where the flight was
+   * headed. Exactly what a tap on the screen does. `setState` and `teleport`
+   * call it for you; this is for a probe that wants the played game without a
+   * state jump. Idempotent.
+   */
+  skipIntro(): void;
+  /** Replay the opening cinematic from the top, curtain and all. */
+  playIntro(): void;
+  /**
+   * Announce the place the pair is standing in, exactly as walking in would —
+   * region card outdoors, name-and-purpose card plus scene blur indoors. Runs the
+   * real `announce` path, so a probe never has to walk a boundary and wait out
+   * the 0.3 s stability gate.
+   */
+  announcePlace(): void;
   /**
    * The road cross-section at a point: nearest class, the band covering it, and
    * the lateral offset from that road's centre line. `cls` is null past every

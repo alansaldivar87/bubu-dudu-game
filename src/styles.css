@@ -22,8 +22,9 @@
      5  Controls — sticks, run dock, action cluster
      6  Dim states (translucency while moving)
      7  Settings / pause overlay
-     8  Responsive: phone landscape, phone portrait, tablet, desktop
-     9  Reduced motion + forced colours
+     8  Place titles + scene transitions (the two intros)
+     9  Responsive: phone landscape, phone portrait, tablet, desktop
+    10  Reduced motion + forced colours
    ========================================================================= */
 
 /* ---------------------------------------------------------------------------
@@ -124,6 +125,9 @@
 
   --z-hud: 10;
   --z-controls: 20;
+  /* Title cards and the opening curtain: over the HUD and the thumbsticks,
+     under the two full-screen overlays, which must cover everything. */
+  --z-cinema: 30;
   --z-overlay: 40;
 
   color: var(--ink);
@@ -1457,14 +1461,194 @@ html.hud-dimmed .action-btn {
 }
 
 /* ---------------------------------------------------------------------------
-   8. RESPONSIVE
+   8. PLACE TITLES + SCENE TRANSITIONS
+   ---------------------------------------------------------------------------
+   Two intros, one card (systems/PlaceTitles.ts owns the timing; this owns the
+   look). Everything animated here is driven from TypeScript as an inline
+   opacity / filter / transform, because the opening card has to stay in step
+   with an eased camera move and every state has to be freezable for a capture.
+   There is deliberately not one CSS transition in this section.
+
+   The 3D lettering, which is the whole ask ("super 3D fashioned"): a solid
+   Butter Yellow face, a thick Espresso outline via paint-order so the stroke
+   sits UNDER the fill, and a stacked text-shadow extrusion in Toffee Shade that
+   gives the letters depth without a single image. Same sticker language as the
+   HUD, three sizes bigger.
+--------------------------------------------------------------------------- */
+
+#cinema-root,
+.cinema {
+  position: absolute;
+  inset: 0;
+  /* Never eats a tap: the world keeps playing under every card. */
+  pointer-events: none;
+  z-index: var(--z-cinema);
+}
+
+/* The scene blur. `backdrop-filter` blurs what is already painted underneath —
+   the WebGL canvas included — so a doorway transition costs one composited
+   layer instead of a full-screen post pass in the render budget. Removed from
+   the tree entirely at rest so nothing is promoted while she is just walking. */
+.cinema-blur {
+  position: absolute;
+  inset: 0;
+  display: none;
+  backdrop-filter: blur(var(--scene-blur, 0px));
+  -webkit-backdrop-filter: blur(var(--scene-blur, 0px));
+}
+
+.cinema-blur.is-on {
+  display: block;
+}
+
+/* The opening curtain. Warm brown-black, never #000000 (ART_BIBLE §6.1) — the
+   radial falloff keeps a hint of light in the middle so the reveal grows out of
+   the centre of the frame rather than switching on. */
+.cinema-dark {
+  position: absolute;
+  inset: 0;
+  display: none;
+  opacity: 0;
+  background: radial-gradient(125% 125% at 50% 46%, #4b382f 0%, var(--c-espresso) 68%);
+}
+
+.cinema-dark.is-on {
+  display: block;
+}
+
+.place-card {
+  position: absolute;
+  left: 50%;
+  /* 40 % of the height, not 50 %: the name sits above the player's head rather
+     than across their face, and clears the objective sticker at the top. */
+  top: 40%;
+  transform: translate(-50%, -50%);
+  width: min(92vw, 900px);
+  display: none;
+  text-align: center;
+  opacity: 0;
+}
+
+.place-card.is-on {
+  display: block;
+}
+
+/* The animated layer. Separated from `.place-card` so the blur/lift/scale can be
+   written straight onto it without clobbering the centring transform above. */
+.place-card-inner {
+  will-change: transform, filter;
+}
+
+.place-icon {
+  display: block;
+  font-size: clamp(2rem, 5.5vw, 3.4rem);
+  line-height: 1;
+  margin-bottom: 0.15em;
+  filter: drop-shadow(0 6px 0 var(--lip-color)) drop-shadow(var(--drop));
+}
+
+.place-title {
+  margin: 0;
+  font-family: var(--font);
+  font-weight: 900;
+  font-size: clamp(2.4rem, 9vw, 5.4rem);
+  line-height: 1.02;
+  letter-spacing: 0.005em;
+  color: var(--c-butter);
+  -webkit-text-stroke: 6px var(--ink);
+  /* Stroke UNDER the fill, or a 6px outline eats the letterforms from the
+     inside. Where paint-order is unsupported the type is thinner, not broken. */
+  paint-order: stroke fill;
+  /* The extrusion: eight offsets in Toffee Shade down-right, then the plush drop
+     the whole UI uses. This is the "3D" — no canvas, no image, no font file. */
+  text-shadow:
+    1px 1px 0 var(--c-toffee),
+    2px 2px 0 var(--c-toffee),
+    3px 3px 0 var(--c-toffee),
+    4px 4px 0 var(--c-toffee),
+    5px 5px 0 var(--c-toffee),
+    6px 6px 0 var(--c-toffee),
+    7px 7px 0 var(--c-toffee),
+    8px 9px 0 rgba(51, 38, 33, 0.45),
+    0 18px 30px rgba(51, 38, 33, 0.3);
+}
+
+/* The purpose line — the h2 the owner asked for, and the reason the interior
+   card exists at all. A cream sticker pill with the same lip as every other
+   surface in the game, so it reads as part of the world's furniture. */
+.place-sub {
+  display: inline-block;
+  margin: 0.62em 0 0;
+  padding: 0.3em 1em 0.36em;
+  font-size: clamp(0.95rem, 2.6vw, 1.5rem);
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--ink);
+  background: rgba(var(--panel-rgb), 0.94);
+  border-radius: var(--r-pill);
+  box-shadow:
+    0 0 0 var(--sticker-rim) rgba(var(--panel-rgb), 0.94),
+    0 var(--lip) 0 var(--lip-color),
+    var(--drop-soft);
+}
+
+/* Two little marks either side of the purpose line. Decoration only — the
+   pseudo-elements are invisible to the a11y tree by construction. */
+.place-sub::before,
+.place-sub::after {
+  content: "✦";
+  color: var(--c-honey);
+  font-size: 0.8em;
+  vertical-align: 0.06em;
+}
+
+.place-sub::before {
+  margin-right: 0.5em;
+}
+
+.place-sub::after {
+  margin-left: 0.5em;
+}
+
+/* The opening card is the establishing shot: bigger type, deeper extrusion, and
+   the town name gets the whole frame. */
+.place-card[data-variant="grand"] .place-title {
+  font-size: clamp(3rem, 13vw, 7.4rem);
+  -webkit-text-stroke: 8px var(--ink);
+  text-shadow:
+    1px 1px 0 var(--c-toffee),
+    3px 3px 0 var(--c-toffee),
+    5px 5px 0 var(--c-toffee),
+    7px 7px 0 var(--c-toffee),
+    9px 9px 0 var(--c-toffee),
+    11px 11px 0 var(--c-toffee),
+    13px 14px 0 rgba(51, 38, 33, 0.45),
+    0 26px 44px rgba(51, 38, 33, 0.34);
+}
+
+.place-card[data-variant="grand"] .place-icon {
+  font-size: clamp(2.6rem, 7vw, 4.4rem);
+}
+
+/* The building card is the smooth, quiet one: smaller, no shout. */
+.place-card[data-variant="venue"] .place-title {
+  font-size: clamp(1.9rem, 6vw, 3.6rem);
+  -webkit-text-stroke: 5px var(--ink);
+}
+
+.place-card[data-variant="venue"] .place-icon {
+  font-size: clamp(1.7rem, 4.2vw, 2.6rem);
+}
+
+/* ---------------------------------------------------------------------------
+   9. RESPONSIVE
    ---------------------------------------------------------------------------
    Four cases, in the order the audience actually holds the device:
-     8a phone LANDSCAPE  — the default posture for this game
-     8b phone PORTRAIT   — the tight one: 375px has to fit stick + cluster
-     8c tablet           — everything grows, controls move further into the
+     9a phone LANDSCAPE  — the default posture for this game
+     9b phone PORTRAIT   — the tight one: 375px has to fit stick + cluster
+     9c tablet           — everything grows, controls move further into the
                            corners because the thumbs are further apart
-     8d desktop / mouse  — controls become a quiet legend, not a target
+     9d desktop / mouse  — controls become a quiet legend, not a target
 --------------------------------------------------------------------------- */
 
 /* Keycaps are pure clutter for a pre-reader on a touchscreen. Hidden whenever
@@ -1477,7 +1661,7 @@ html.hud-dimmed .action-btn {
   }
 }
 
-/* -- 8a phone landscape --------------------------------------------------
+/* -- 9a phone landscape --------------------------------------------------
    Keyed on SIZE, not on `pointer: coarse`. The project's own definition of
    mobile (src/core/device.ts) is "coarse pointer OR narrow viewport", because a
    headless capture at a phone size reports a fine pointer and would otherwise
@@ -1508,7 +1692,7 @@ html.hud-dimmed .action-btn {
   }
 }
 
-/* -- 8b phone portrait ---------------------------------------------------
+/* -- 9b phone portrait ---------------------------------------------------
    375px wide minus a 12px gutter each side = 351px of usable width.
      stick 118 + gap 12 + cluster (3 x 62 = 186) = 316px. 35px to spare.
    The camera nub cannot fit on that row, so in portrait the right cluster
@@ -1562,7 +1746,7 @@ html.hud-dimmed .action-btn {
   }
 }
 
-/* -- 8c tablet -----------------------------------------------------------
+/* -- 9c tablet -----------------------------------------------------------
    A coarse pointer on a big screen. This one legitimately needs `coarse`: a
    1024px desktop window is not a tablet and must not get 156px thumbsticks. */
 @media (pointer: coarse) and (min-width: 820px) and (min-height: 481px) {
@@ -1586,7 +1770,7 @@ html.hud-dimmed .action-btn {
   }
 }
 
-/* -- 8d desktop / mouse --------------------------------------------------
+/* -- 9d desktop / mouse --------------------------------------------------
    The sticks and the cluster stay in the DOM (the visual test drives the move
    stick, and they are the keyboard legend), but they step back so they are not
    competing with the world for a player who is using WASD. Hovering brings any
@@ -1642,7 +1826,7 @@ html.hud-dimmed .action-btn {
 }
 
 /* ---------------------------------------------------------------------------
-   9. REDUCED MOTION AND FORCED COLOURS
+   10. REDUCED MOTION AND FORCED COLOURS
    ---------------------------------------------------------------------------
    Honoured from BOTH sources: the OS preference and the in-game Motion setting
    (html[data-motion="calm"]), because a child on a shared tablet cannot change
@@ -1686,6 +1870,32 @@ html[data-motion="calm"] .stick--move.is-running .stick-speedlines {
   border-width: 8px;
 }
 
+/* Title cards under calm motion. `PlaceTitles` already stops writing the blur,
+   the lift and the scale (and `IntroSequence` drops the camera flight); these
+   two rules are the belt to that braces, so a card can never soft-focus the
+   world for a player who asked for no motion — including on the OS preference,
+   which the TypeScript side does not read. The cross-fade stays: knowing where
+   you have arrived is information, not decoration. */
+@media (prefers-reduced-motion: reduce) {
+  .cinema-blur {
+    display: none !important;
+  }
+
+  .place-card-inner {
+    filter: none !important;
+    transform: none !important;
+  }
+}
+
+html[data-motion="calm"] .cinema-blur {
+  display: none !important;
+}
+
+html[data-motion="calm"] .place-card-inner {
+  filter: none !important;
+  transform: none !important;
+}
+
 @media (forced-colors: active) {
   .sticker,
   .chip,
@@ -1694,6 +1904,19 @@ html[data-motion="calm"] .stick--move.is-running .stick-speedlines {
   .stick,
   .set-card,
   .set-panel {
+    border: 2px solid CanvasText;
+    box-shadow: none;
+  }
+
+  /* Forced colours drops the extrusion and the stroke — both are decorative,
+     and a system palette has no equivalent. The words stay. */
+  .place-title {
+    text-shadow: none;
+    -webkit-text-stroke: 0;
+    color: CanvasText;
+  }
+
+  .place-sub {
     border: 2px solid CanvasText;
     box-shadow: none;
   }
