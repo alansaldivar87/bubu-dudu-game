@@ -50,6 +50,16 @@ const LOOK_PITCH_RATE = 1.4;
 /** Mouse-look sensitivity, radians per pixel dragged across the canvas. */
 const DRAG_YAW_RATE = 0.005;
 const DRAG_PITCH_RATE = 0.003;
+/**
+ * Zoom sensitivity: world units of camera arm per pixel of two-finger pinch
+ * spread, and per wheel-delta unit. `CameraRig`'s zoom band is 7..32 (span
+ * 25), and a full-screen pinch is roughly 300-600px on a phone, so this rate
+ * covers the whole range in one comfortable gesture without feeling twitchy
+ * on a small nudge. The wheel rate is lower because a single notch is a much
+ * smaller, more deliberate motion than a phone-width pinch.
+ */
+const PINCH_ZOOM_RATE = 0.06;
+const WHEEL_ZOOM_RATE = 0.02;
 
 /**
  * The two lattice lines through the town centre are `arterial`; everything else
@@ -626,6 +636,7 @@ export class Game {
 
       // Camera first: movement is resolved against the heading you can already see.
       this.updateCameraLook(delta);
+      this.updateCameraZoom();
       this.player.update(
         delta,
         animElapsed,
@@ -911,6 +922,31 @@ export class Game {
       -(stick.x * LOOK_YAW_RATE * delta + drag.x * DRAG_YAW_RATE),
       stick.y * LOOK_PITCH_RATE * delta + drag.y * DRAG_PITCH_RATE,
     );
+  }
+
+  /**
+   * Two-finger pinch on the canvas, or mouse wheel / trackpad pinch: moves the
+   * chase camera in or out. Frame-rate independent by construction — both
+   * sources hand over an already-accumulated screen delta, not a per-second
+   * rate, so there is no `delta` to multiply by here.
+   *
+   * A double-tap/double-click always wins over an in-flight pinch/wheel delta
+   * from the same frame: a lost player reaching for "put it back" should never
+   * have that tap partially cancelled by whatever gesture residue preceded it.
+   */
+  private updateCameraZoom(): void {
+    const reset = this.input.consumeZoomReset();
+    const pinch = this.input.consumePinchZoom();
+    const wheel = this.input.consumeWheelZoom();
+    if (reset) {
+      this.cameraRig.resetZoom();
+      return;
+    }
+    if (pinch === 0 && wheel === 0) return;
+    // Fingers spreading apart / scrolling up = zoom IN = a shorter arm, so the
+    // gesture delta (positive = zoom in) is negated into CameraRig.zoom's
+    // radius delta (positive = zoom out).
+    this.cameraRig.zoom(-(pinch * PINCH_ZOOM_RATE + wheel * WHEEL_ZOOM_RATE));
   }
 
   /**
@@ -1320,6 +1356,15 @@ export class Game {
         this.cameraRig.setOffset(x, y, z);
         this.cameraRig.snapTo(this.player.group.position);
       },
+      // Drives the same clamp (CameraRig's zoom band, 7..32) a pinch or wheel
+      // gesture would, so a capture exercises the real range instead of a
+      // shortcut that could keep passing after the clamp changes. Relative,
+      // like the gestures themselves: pass the CURRENT reading (diagnostics
+      // camera.zoomRadius) plus a delta to reach a specific arm length.
+      setCameraZoom: (deltaRadius: number) => {
+        this.cameraRig.zoom(deltaRadius);
+        this.cameraRig.snapTo(this.player.group.position);
+      },
       punch: () => this.startPunch(),
       // Presses a bound action exactly as its key or button would, so a probe
       // exercises the real chain (latch -> voice -> rig) instead of a shortcut
@@ -1479,6 +1524,7 @@ export class Game {
         clearance: this.cameraRig.armClearance,
         throughDoorway: this.cameraRig.armInDoorway,
         y: this.camera.position.y,
+        zoomRadius: this.cameraRig.zoomRadius,
       },
       renderer: {
         calls: info.render.calls,

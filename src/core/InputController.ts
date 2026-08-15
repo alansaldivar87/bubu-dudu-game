@@ -108,7 +108,11 @@ export type InputElements = {
    * the action cluster on the far side of the screen. Absent = old behaviour.
    */
   triggerDock?: HTMLElement;
-  /** Desktop mouse-look surface (the canvas): drag to swing the camera. */
+  /**
+   * Desktop mouse-look surface (the canvas): drag to swing the camera, wheel
+   * or ctrl+wheel (trackpad pinch) to zoom. Also the touch pinch-to-zoom
+   * surface: two fingers down on it swing the arm in/out instead of orbiting.
+   */
   lookSurface?: HTMLElement;
 };
 
@@ -134,6 +138,37 @@ export class InputController {
   /** Mouse-look pixels banked since the last consumeLookDrag(). */
   private readonly lookDrag = new THREE.Vector2();
   private lookDragPointer: number | null = null;
+
+  /**
+   * Every pointer currently down on the look surface, keyed by pointer id.
+   * Tracked independently of `lookDragPointer` so a second finger landing
+   * mid-swing is recognised as the start of a pinch rather than silently
+   * stealing the drag.
+   */
+  private readonly pinchPointers = new Map<number, THREE.Vector2>();
+  /** Two-finger distance last frame; 0 whenever fewer than two are down. */
+  private pinchLastDistance = 0;
+  /** Pinch spread banked since the last consumePinchZoom(): +px = fingers spreading (zoom in). */
+  private pinchZoomDrag = 0;
+  /** Wheel / trackpad-pinch zoom banked since the last consumeWheelZoom(): +value = zoom in. */
+  private wheelZoomDrag = 0;
+
+  /**
+   * Double-tap/double-click zoom recenter. A lost-zoom five-year-old has no
+   * other way back to a known-good distance, so this is a required affordance
+   * (kids-ux-guardian), not a nicety. Tracked from the SAME pointerdown stream
+   * as pinch/swing rather than a separate `dblclick` listener: `dblclick`'s
+   * synthesis from touch is inconsistent across browsers once a pointer is
+   * captured, while raw pointerdown timing/distance works identically for a
+   * real double-click and a double-tap.
+   */
+  private static readonly DOUBLE_TAP_MS = 350;
+  private static readonly DOUBLE_TAP_RADIUS_PX = 40;
+  private lastTapTime = 0;
+  private lastTapX = 0;
+  private lastTapY = 0;
+  /** Latched by a double-tap/double-click; consumeZoomReset() reads and clears it. */
+  private zoomResetRequested = false;
 
   private readonly actions = new Map<ActionId, ActionState>(
     ACTIONS.map((action) => [
@@ -177,24 +212,90 @@ export class InputController {
   };
 
   private readonly onLookDragDown = (event: PointerEvent) => {
-    this.lookDragPointer = event.pointerId;
+    this.pinchPointers.set(event.pointerId, new THREE.Vector2(event.clientX, event.clientY));
     try {
       (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
     } catch {
       // Synthetic test events do not always have a capturable pointer id.
     }
+
+    if (this.pinchPointers.size >= 2) {
+      // Second finger down: hand off from single-finger swing to pinch, so the
+      // two gestures never fight over the same drag delta.
+      this.lookDragPointer = null;
+      this.pinchLastDistance = this.pinchDistance();
+    } else if (this.lookDragPointer === null) {
+      this.lookDragPointer = event.pointerId;
+      // Only the FIRST finger of a fresh gesture counts as a tap — the second
+      // finger of a pinch lands here too (pinchPointers.size still reads 1
+      // for it on some browsers' event ordering) but must not double-count.
+      this.checkDoubleTap(event.clientX, event.clientY);
+    }
   };
 
+  private checkDoubleTap(x: number, y: number): void {
+    const now = performance.now();
+    const dx = x - this.lastTapX;
+    const dy = y - this.lastTapY;
+    if (
+      now - this.lastTapTime <= InputController.DOUBLE_TAP_MS &&
+      Math.hypot(dx, dy) <= InputController.DOUBLE_TAP_RADIUS_PX
+    ) {
+      this.zoomResetRequested = true;
+      this.lastTapTime = 0; // consumed: a third tap starts a fresh pair, not another reset
+    } else {
+      this.lastTapTime = now;
+      this.lastTapX = x;
+      this.lastTapY = y;
+    }
+  }
+
   private readonly onLookDragMove = (event: PointerEvent) => {
+    if (this.pinchPointers.has(event.pointerId)) {
+      this.pinchPointers.set(event.pointerId, new THREE.Vector2(event.clientX, event.clientY));
+    }
+    if (this.pinchPointers.size >= 2) {
+      const distance = this.pinchDistance();
+      // First sample after a finger joins has no prior distance to diff against.
+      if (this.pinchLastDistance > 0) this.pinchZoomDrag += distance - this.pinchLastDistance;
+      this.pinchLastDistance = distance;
+      return; // Pinching: don't also feed the single-finger swing below.
+    }
     if (this.lookDragPointer === null || event.pointerId !== this.lookDragPointer) return;
     this.lookDrag.x += event.movementX ?? 0;
     this.lookDrag.y += event.movementY ?? 0;
   };
 
   private readonly onLookDragUp = (event: PointerEvent) => {
-    if (event.pointerId !== this.lookDragPointer) return;
-    this.lookDragPointer = null;
+    this.pinchPointers.delete(event.pointerId);
+    if (this.pinchPointers.size < 2) this.pinchLastDistance = 0;
+    if (event.pointerId === this.lookDragPointer) this.lookDragPointer = null;
+    // One finger still down after a pinch ends: let it resume the swing rather
+    // than requiring a fresh tap.
+    if (this.lookDragPointer === null && this.pinchPointers.size === 1) {
+      for (const id of this.pinchPointers.keys()) this.lookDragPointer = id;
+    }
   };
+
+  private readonly onWheel = (event: WheelEvent) => {
+    // Must preventDefault: browsers treat ctrl+wheel (how trackpad pinch is
+    // reported) as a page-zoom gesture by default, and a plain wheel would
+    // scroll whatever page the canvas sits in.
+    event.preventDefault();
+    // deltaMode 0 = pixels (typical trackpad and most mice), 1 = lines
+    // (some mice), 2 = pages. Normalize to a pixel-ish scale so a line-mode
+    // wheel notch feels roughly like a pixel-mode trackpad swipe.
+    const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 800 : 1;
+    // Natural scroll: wheel/pinch "down" (positive deltaY) zooms OUT, matching
+    // maps and most creative tools — same sign convention as pinchZoomDrag,
+    // where fingers spreading apart (zoom IN) is positive.
+    this.wheelZoomDrag += -event.deltaY * scale;
+  };
+
+  private pinchDistance(): number {
+    const points = [...this.pinchPointers.values()];
+    return points.length >= 2 ? points[0].distanceTo(points[1]) : 0;
+  }
 
   constructor(private readonly elements: InputElements) {
     this.moveStick = new VirtualStick(elements.moveStick, elements.moveKnob);
@@ -207,6 +308,8 @@ export class InputController {
     elements.lookSurface?.addEventListener('pointermove', this.onLookDragMove);
     elements.lookSurface?.addEventListener('pointerup', this.onLookDragUp);
     elements.lookSurface?.addEventListener('pointercancel', this.onLookDragUp);
+    // { passive: false } is required for preventDefault() to take effect inside onWheel.
+    elements.lookSurface?.addEventListener('wheel', this.onWheel, { passive: false });
   }
 
   /** Rising edge (`edge`) plus hold. Idempotent for a key already held down. */
@@ -448,6 +551,38 @@ export class InputController {
     return target;
   }
 
+  /**
+   * Two-finger pinch spread banked since the last call, in screen pixels;
+   * reading clears it. Positive = fingers spread apart (zoom in), negative =
+   * fingers pinched together (zoom out).
+   */
+  consumePinchZoom(): number {
+    const value = this.pinchZoomDrag;
+    this.pinchZoomDrag = 0;
+    return value;
+  }
+
+  /**
+   * Mouse-wheel / trackpad-pinch zoom banked since the last call; reading
+   * clears it. Positive = zoom in, matching `consumePinchZoom()`'s sign.
+   */
+  consumeWheelZoom(): number {
+    const value = this.wheelZoomDrag;
+    this.wheelZoomDrag = 0;
+    return value;
+  }
+
+  /**
+   * True once when a double-tap/double-click landed on the look surface since
+   * the last call; reading it clears the latch. The recenter affordance for a
+   * player who has zoomed somewhere she can't find her way back from.
+   */
+  consumeZoomReset(): boolean {
+    const value = this.zoomResetRequested;
+    this.zoomResetRequested = false;
+    return value;
+  }
+
   /** Is this verb currently held (key or button)? */
   isHeld(id: ActionId): boolean {
     return this.actions.get(id)?.down ?? false;
@@ -509,5 +644,7 @@ export class InputController {
     this.elements.lookSurface?.removeEventListener('pointermove', this.onLookDragMove);
     this.elements.lookSurface?.removeEventListener('pointerup', this.onLookDragUp);
     this.elements.lookSurface?.removeEventListener('pointercancel', this.onLookDragUp);
+    this.elements.lookSurface?.removeEventListener('wheel', this.onWheel);
+    this.pinchPointers.clear();
   }
 }
