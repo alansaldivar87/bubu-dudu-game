@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { createHeroRig, type CharacterRig, type RigAction } from '../characters/CharacterRig';
+import {
+  createHeroRig,
+  type CharacterRig,
+  type CostumeAnchor,
+  type CostumeSocket,
+  type RigAction,
+} from '../characters/CharacterRig';
 import {
   FixedStepper,
   PLAYER_MOTOR,
@@ -180,6 +186,22 @@ export class Player {
   /** Put an item (e.g. the mallet) in the character's hand; null clears. */
   holdItem(item: THREE.Object3D | null): void {
     this.rig.holdItem(item);
+  }
+
+  /**
+   * The dressable seam. The wardrobe drives the rig through this and never
+   * touches character identity — see [WARDROBE.md](../../docs/WARDROBE.md) §1.
+   */
+  get costumeRig(): CharacterRig {
+    return this.rig;
+  }
+
+  /** Wear a costume piece on one socket; null takes it off. Returns removed nodes. */
+  wear(
+    socket: CostumeSocket,
+    build: ((anchor: CostumeAnchor) => THREE.Object3D) | null,
+  ): readonly THREE.Object3D[] {
+    return this.rig.wear(socket, build);
   }
 
   teleport(x: number, y: number, z: number): void {

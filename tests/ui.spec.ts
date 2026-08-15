@@ -179,7 +179,7 @@ test('the paw button opens settings, and settings pauses the world', async ({ pa
   const consoleErrors = await bootstrap(page);
 
   await page.locator('#btn-settings').click();
-  await expect(page.locator('.set-scrim')).toHaveClass(/is-open/);
+  await expect(page.locator('#settings-root .set-scrim')).toHaveClass(/is-open/);
   expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isSettingsOpen())).toBe(true);
 
   // The world stops. Frames keep being drawn (the panel sits over a live
@@ -202,7 +202,7 @@ test('the paw button opens settings, and settings pauses the world', async ({ pa
   expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isSettingsOpen())).toBe(false);
   await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.setSettingsOpen(true));
   await page.locator('.set-play').click();
-  await expect(page.locator('.set-scrim')).not.toHaveClass(/is-open/);
+  await expect(page.locator('#settings-root .set-scrim')).not.toHaveClass(/is-open/);
 
   const elapsedAfter = await readElapsed();
   await page.waitForTimeout(400);
@@ -213,7 +213,27 @@ test('the paw button opens settings, and settings pauses the world', async ({ pa
   expect(consoleErrors).toEqual([]);
 });
 
-test('the map button stays hidden until there is a map', async ({ page }) => {
-  await bootstrap(page);
-  await expect(page.locator('#btn-map')).toBeHidden();
+/**
+ * Both tool buttons now have a screen behind them (systems/MapOverlay.ts and
+ * systems/WardrobeUi.ts), so the old "stays hidden until it exists" assertion
+ * has been inverted rather than deleted: the thing worth policing is that a
+ * visible button really opens something, not that it is absent.
+ */
+test('every tool button opens the screen it promises', async ({ page }) => {
+  const consoleErrors = await bootstrap(page);
+
+  await expect(page.locator('#btn-map')).toBeVisible();
+  await page.locator('#btn-map').click();
+  expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isMapOpen())).toBe(true);
+  await page.keyboard.press('Escape');
+
+  await expect(page.locator('#btn-wardrobe')).toBeVisible();
+  await page.locator('#btn-wardrobe').click();
+  expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isWardrobeOpen())).toBe(true);
+  // The three full-screen overlays are mutually exclusive — they must never stack.
+  expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isMapOpen())).toBe(false);
+  await page.keyboard.press('Escape');
+  expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isWardrobeOpen())).toBe(false);
+
+  expect(consoleErrors).toEqual([]);
 });
