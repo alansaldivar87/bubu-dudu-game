@@ -51,6 +51,17 @@ interface ThreeGameDiagnostics {
     triangles: number;
     geometries: number;
     textures: number;
+    /**
+     * Screen-space grade state. `calls`/`triangles` above are blind to it —
+     * post adds fullscreen passes, not draw calls — so this row is the only
+     * way a capture can tell a running stack from a bypassed one.
+     */
+    post: {
+      tier: 'off' | 'mobile' | 'desktop';
+      /** Effect names merged into the pass, in chain order. Empty when off. */
+      effects: string[];
+      passes: number;
+    };
   };
   canvas: {
     clientWidth: number;
@@ -266,6 +277,14 @@ interface ThreeGameTestHooks {
   }[];
   /** Freeze the simulation while continuing to render the current frame. */
   setPausedForScreenshot(paused: boolean): void;
+  /**
+   * Switch the post stack. `'off'` bypasses the composer entirely and renders
+   * the pre-PostFx way, which is the A/B baseline the grade is measured
+   * against. Caveat: `'off'` also has no MSAA (the WebGL context is created
+   * with `antialias: false` now that the composer owns antialiasing), so edge
+   * density is not comparable across tiers — colour and luminance are.
+   */
+  setPostTier(tier: 'off' | 'mobile' | 'desktop'): void;
   /**
    * Freeze ambient/idle animation time so screenshots are stable. Also LATCHES
    * the world clock at the current hour — it does not rewind it.

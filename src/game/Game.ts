@@ -3,6 +3,7 @@ import { InputController } from '../core/InputController';
 import { ACTIONS, ACTION_BY_ID, type ActionId } from '../core/actions';
 import { Loop } from '../core/Loop';
 import { EXPOSURE, createRenderer, resizeRenderer } from '../core/Renderer';
+import { POST_DEFAULTS, PostFx, type PostFxOptions, type PostTier } from '../core/PostFx';
 import { isMobileViewport } from '../core/device';
 import type { FrameContext } from '../core/types';
 import { setBlinkOverride } from '../characters/blink';
@@ -427,6 +428,13 @@ const INTRO_CAPTURE_T = 1.2;
 
 export class Game {
   private readonly renderer: THREE.WebGLRenderer;
+  /**
+   * The screen-space grade. Built in the constructor, after `createRenderer`,
+   * because it needs a live renderer to allocate its render targets — which is
+   * also why it is not a field initializer like `scene` and `camera` are.
+   */
+  private readonly postFx: PostFx;
+  private readonly postOptions: PostFxOptions = { ...POST_DEFAULTS };
   private readonly scene = new THREE.Scene();
   // Far plane has to clear half a kilometre of terrain plus the skyline.
   private readonly camera = new THREE.PerspectiveCamera(52, 1, 0.4, 900);
@@ -598,6 +606,16 @@ export class Game {
   constructor(private readonly canvas: HTMLCanvasElement) {
     this.renderer = createRenderer(canvas);
     this.renderer.toneMappingExposure = this.tuning.exposure;
+    // Tiered by viewport, not by benchmark: the mobile tier drops MSAA samples
+    // (PostFx.SAMPLES), which is the half of the stack that scales with fill
+    // rate and therefore the half that threatens the 30 fps mobile budget.
+    this.postFx = new PostFx(
+      this.renderer,
+      this.scene,
+      this.camera,
+      this.mobile ? 'mobile' : 'desktop',
+      this.postOptions,
+    );
 
     this.input = new InputController({
       moveStick: this.getElement('#touch-stick'),
@@ -611,10 +629,14 @@ export class Game {
       lookSurface: canvas,
     });
 
-    this.debugTools = new DebugTools(this.tuning, () => {
-      this.renderer.toneMappingExposure = this.tuning.exposure;
-      resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
-    });
+    this.debugTools = new DebugTools(
+      this.tuning,
+      () => {
+        this.renderer.toneMappingExposure = this.tuning.exposure;
+        resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr, this.postFx);
+      },
+      { options: this.postOptions, onChange: () => this.postFx.applyOptions(this.postOptions) },
+    );
 
     this.settings.bindTrigger(this.getElement('#btn-settings'));
     // Whatever she chose last session is already loaded; push it into the audio
@@ -650,7 +672,7 @@ export class Game {
     this.createScene();
     this.syncHud();
     this.moveTo(SPAWN.x, SPAWN.z);
-    resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
+    resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr, this.postFx);
     this.installTestHooks();
     this.publishDiagnostics();
     this.attachPhysicsWhenReady();
@@ -706,6 +728,9 @@ export class Game {
     for (const material of this.malletMaterials) material.dispose();
     this.companion.dispose();
     this.player.dispose();
+    // Before `renderer.dispose()`: the composer's render targets are GL
+    // resources owned by this context.
+    this.postFx.dispose();
     this.renderer.dispose();
     window.__THREE_GAME_DIAGNOSTICS__ = undefined;
     window.__THREE_GAME_TEST_HOOKS__ = undefined;
@@ -736,7 +761,7 @@ export class Game {
 
   private update(delta: number, elapsed: number): void {
     this.frame += 1;
-    resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr);
+    resizeRenderer(this.renderer, this.camera, this.tuning.maxDpr, this.postFx);
     const paused =
       this.pausedForScreenshot ||
       this.menuOpen ||
@@ -1228,7 +1253,7 @@ export class Game {
   }
 
   private render(): void {
-    this.renderer.render(this.scene, this.camera);
+    this.postFx.render();
   }
 
   private createScene(): void {
@@ -1613,6 +1638,15 @@ export class Game {
       setPausedForScreenshot: (paused: boolean) => {
         this.pausedForScreenshot = paused;
       },
+      // The A/B switch for the post stack. `'off'` bypasses the composer and
+      // takes the pre-PostFx `renderer.render` path, so two captures of the
+      // same frozen frame differ by the grade and nothing else. Note that the
+      // baseline it produces is un-antialiased (see `createRenderer`'s
+      // `antialias: false` note), so edge density is not comparable across the
+      // two — only colour and luminance are.
+      setPostTier: (tier: PostTier) => {
+        this.postFx.setTier(tier);
+      },
       setReducedMotion: (enabled: boolean) => {
         this.reducedMotion = enabled;
         this.placeTitles.setReducedMotion(enabled);
@@ -1839,6 +1873,11 @@ export class Game {
         triangles: info.render.triangles,
         geometries: info.memory.geometries,
         textures: info.memory.textures,
+        // Published so a capture can assert the grade is actually running.
+        // Post adds fullscreen passes, not draw calls, so `calls` above cannot
+        // tell an enabled stack from a bypassed one — without this row an
+        // accidentally-off composer would read as a clean pass.
+        post: this.postFx.diagnostics(),
       },
       wardrobe: this.wardrobe.diagnostics(),
       canvas: {
