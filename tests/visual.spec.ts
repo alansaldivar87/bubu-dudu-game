@@ -96,6 +96,12 @@ test('renders a nonblank interactive game canvas', async ({ page }, testInfo) =>
   await page.goto('/');
   await expect(page.locator('#game-canvas')).toBeVisible();
   await page.waitForFunction(() => (window.__THREE_GAME_DIAGNOSTICS__?.frame ?? 0) > 10);
+  // The opening cinematic (systems/IntroSequence.ts) holds a dark curtain over
+  // the canvas for its first seconds, and an element screenshot composites the
+  // DOM above it — so sampling now would photograph the curtain and read as a
+  // blank canvas. End it exactly as a tap on the screen does.
+  await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__?.skipIntro());
+  await page.waitForFunction(() => window.__THREE_GAME_DIAGNOSTICS__?.intro?.active === false);
 
   const sample = await sampleCanvas(page);
   expect(sample, JSON.stringify(sample)).toMatchObject({ ok: true });

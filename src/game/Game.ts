@@ -21,10 +21,18 @@ import {
 import { COMPANION_ACTOR, CollisionSystem, PLAYER_ACTOR } from '../systems/CollisionSystem';
 import { DebugTools, type DebugTuning } from '../systems/DebugTools';
 import { Hud } from '../systems/Hud';
+import { IntroSequence } from '../systems/IntroSequence';
 import { MapOverlay } from '../systems/MapOverlay';
+import { PlaceTitles, type PlaceContext } from '../systems/PlaceTitles';
 import { SettingsPanel, type GameSettings } from '../systems/SettingsPanel';
 import { createSeededRandom } from '../utils/random';
-import { doorSpan, rotateLocalToWorld, type VenueKind } from '../world/VenueCatalogue';
+import { TOWN_NAME, regionAt, type Place } from '../world/places';
+import {
+  doorSpan,
+  rotateLocalToWorld,
+  type VenueKind,
+  type VenueSpec,
+} from '../world/VenueCatalogue';
 import { World } from '../world/World';
 import { streetAt } from '../world/streetNames';
 import {
@@ -389,6 +397,32 @@ const PICKUP_SPOTS: readonly (readonly [number, number])[] = [
   [150, 140],
 ];
 
+/**
+ * `?intro=off` boots straight into the played game.
+ *
+ * The escape hatch for anything that must not sit through a 3.8 s cinematic —
+ * a bot playtest, a hand-driven debug session, a future "skip intro" setting.
+ * Opt-OUT rather than opt-in, so the shot a player sees is the default and the
+ * harness has to say so when it wants something else.
+ */
+function introEnabled(): boolean {
+  return new URLSearchParams(window.location.search).get('intro') !== 'off';
+}
+
+/**
+ * Where the `intro` capture state freezes the opening shot, seconds in.
+ *
+ * Not 0: at t=0 the curtain is fully opaque and `canvas.screenshot()` would
+ * read a blank canvas, failing the CLAUDE.md contract for a reason that has
+ * nothing to do with the change under test.
+ *
+ * 1.2 s is the middle of the mechanism rather than either of its endpoints: the
+ * curtain is 27 % on, the scene blur is ~3.8 px, the arm is 28.9 of its 30.4 →
+ * 19.0 flight and the town card is up. (2.2 s was tried first and is already
+ * 99 % revealed — a state that photographs the played game and proves nothing.)
+ */
+const INTRO_CAPTURE_T = 1.2;
+
 export class Game {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
@@ -401,6 +435,12 @@ export class Game {
   private lookHeld = false;
   /** The shop floor under the pair's feet, or null on the street. */
   private interiorRoom: RoomVolume | null = null;
+  /**
+   * The venue that room belongs to — the same fact as `interiorRoom`, kept as the
+   * spec so the title card and the camera can never disagree about whether she is
+   * indoors. Resolved in `updateInteriorCamera()`, read by `placeContext()`.
+   */
+  private interiorVenue: VenueSpec | null = null;
   /** Scratch for `companionSlot()`; read and consumed within the same frame. */
   private readonly companionSlotVector = new THREE.Vector3();
   private readonly player = new Player();
@@ -437,6 +477,30 @@ export class Game {
   // Pulled back and flattened from the arena framing: a steeper angle frames the
   // ground at the player's feet, which hides the horizon an open world is for.
   private readonly cameraRig = new CameraRig(this.camera, new THREE.Vector3(0, 8.5, 17));
+  /**
+   * The title cards and the scene transitions that carry them (owner brief,
+   * 2026-08-14): the town's name over the opening shot, a region name when she
+   * arrives somewhere new, and a name-plus-purpose card behind a soft blur when
+   * she walks into — or back out of — a building.
+   */
+  private readonly placeTitles = new PlaceTitles(this.getElement('#cinema-root'));
+  /**
+   * The opening shot. Constructed here rather than in the body because the
+   * curtain has to be opaque on the very first painted frame — a constructor
+   * that raised it later would flash one lit frame of a half-streamed town,
+   * which is the thing the curtain exists to hide.
+   */
+  private readonly intro = new IntroSequence(
+    {
+      rig: this.cameraRig,
+      titles: this.placeTitles,
+      target: () => this.player.group.position,
+      place: () => this.townCard(),
+    },
+    introEnabled(),
+  );
+  /** True once every streamed prop is in the scene — the curtain's cue to lift. */
+  private worldStreamed = false;
   private world!: World;
   private readonly loop = new Loop(
     (delta, elapsed) => this.update(delta, elapsed),
@@ -572,6 +636,11 @@ export class Game {
     // capture that needs none.
     this.reducedMotion = next.motion === 'calm';
     this.clock.setFrozen(this.reducedMotion, this.elapsed);
+    // Calm mode drops the scene blur and the camera flight (GAME_DESIGN §12.7:
+    // a 3.8 s dolly is the vestibular trigger the setting exists to remove).
+    // The cards still play — a name is information, not motion.
+    this.placeTitles.setReducedMotion(this.reducedMotion);
+    this.intro.setReducedMotion(this.reducedMotion);
   }
 
   /** Resolves when every streamed world prop is in the scene. */
@@ -585,6 +654,10 @@ export class Game {
     this.input.dispose();
     this.settings.dispose();
     this.mapOverlay.dispose();
+    // Intro first: it owns window listeners that would otherwise outlive the
+    // DOM the titles are about to remove.
+    this.intro.dispose();
+    this.placeTitles.dispose();
     this.audio.dispose();
     this.debugTools.dispose();
     this.world.dispose();
@@ -608,6 +681,9 @@ export class Game {
   private attachPhysicsWhenReady(): void {
     void this.world.ready.then(() => {
       if (this.disposed) return;
+      // The curtain waits on this (capped — see IntroSequence.MAX_WAIT), so the
+      // reveal never lands on a town whose props are still popping in.
+      this.worldStreamed = true;
       this.player.attachPhysics(this.world.physics);
       this.companion.attachPhysics(this.world.physics);
       this.collision.setTriggerWorld(this.world.physics);
@@ -702,6 +778,11 @@ export class Game {
 
       this.updateDashStartle();
       this.updateInteriorCamera();
+      // Both run AFTER the interior test (which owns the indoor blend and the
+      // venue the card names) and BEFORE `cameraRig.update()` consumes the arm,
+      // because the opening shot drives that arm every frame while it plays.
+      this.intro.update(delta, this.worldStreamed);
+      this.placeTitles.update(delta, this.placeContext());
       // Indoors, walk and the camera comes round behind you. A room is too small
       // to orbit in and a five-year-old never touches the right stick — but a
       // hand that IS on the stick still wins, and standing still never re-aims.
@@ -972,7 +1053,31 @@ export class Game {
       if (isInsideRoom(candidate, position.x, position.y, position.z)) room = candidate;
     }
     this.interiorRoom = room;
+    // Only when the height test passed: standing on the bakery's roof is inside
+    // it in plan, and a card announcing the bakery up there would be a lie.
+    this.interiorVenue = room && venue ? venue.spec : null;
     this.cameraRig.setInterior(room);
+  }
+
+  /** What the title watcher looks at this frame: where she is, and what she is in. */
+  private placeContext(): PlaceContext {
+    const position = this.player.group.position;
+    return { x: position.x, z: position.z, venue: this.interiorVenue };
+  }
+
+  /**
+   * The opening card: the town's name over the region she spawned in — the
+   * "super 3D fashioned" establishing shot from the owner brief. `TOWN_NAME` is
+   * GAME_DESIGN §4's hub name, so renaming the town renames this card.
+   */
+  private townCard(): Place {
+    const position = this.player.group.position;
+    return {
+      id: 'town',
+      title: TOWN_NAME,
+      subtitle: regionAt(position.x, position.z).title,
+      icon: '🐻',
+    };
   }
 
   /**
@@ -1032,6 +1137,11 @@ export class Game {
     // indoor arm already resolved, or the inspector — which pauses on the very
     // next frame — bakes a half-blended 17 m arm into the baseline.
     this.updateInteriorCamera();
+    // Adopt the destination WITHOUT announcing it. A teleport is not an arrival
+    // she made, and announcing on one would drop a title card into every
+    // existing venue and vantage baseline. Fast travel, when it lands, calls
+    // `announceHere()` instead — that IS an arrival.
+    this.placeTitles.sync(this.placeContext());
     this.cameraRig.snapTo(this.player.group.position);
     // And the companion after BOTH, because indoors his slot is derived from the
     // camera that was just resolved. A frozen capture never runs `update()`, so
@@ -1107,6 +1217,9 @@ export class Game {
       'menu',
       'map',
       'no-hearts',
+      'intro',
+      'title:region',
+      'title:venue',
       ...Object.keys(VANTAGES),
       ...Object.keys(ZONING_STATES),
       ...Object.keys(VENUE_STATES),
@@ -1239,6 +1352,41 @@ export class Game {
     this.moveTo(spot.x, spot.z);
   }
 
+  /**
+   * The `intro` capture state: replay the opening shot and freeze it mid-reveal.
+   *
+   * `scrub` runs the real timeline — same curtain curve, same eased arm — to
+   * `INTRO_CAPTURE_T` in one step, then the card is pinned open because the
+   * simulation is about to be paused and a 0.9 s fade would otherwise still be
+   * climbing when the shutter fires.
+   */
+  private applyIntroState(): void {
+    this.resetRun();
+    this.intro.scrub(INTRO_CAPTURE_T);
+    this.placeTitles.hold(this.townCard(), 'grand');
+    this.reposePresentation();
+  }
+
+  /**
+   * The two title-card states. `title:venue` is use case B in full: the smaller
+   * name-and-purpose card over a scene-wide blur, exactly what walking through a
+   * shop door plays. Both pin the card open for the same reason `applyIntroState`
+   * does.
+   */
+  private applyTitleState(name: string): void {
+    if (name === 'title:venue') {
+      this.applyVenueState(name, { kind: 'bakery', place: 'inside' });
+      const place = this.placeTitles.placeAt(this.placeContext());
+      if (!this.interiorVenue) {
+        throw new Error(`Test state '${name}': landed outside the bakery's room volume`);
+      }
+      this.placeTitles.hold(place, 'venue', true);
+      return;
+    }
+    this.resetRun();
+    this.placeTitles.hold(this.placeTitles.placeAt(this.placeContext()), 'region');
+  }
+
   private installTestHooks(): void {
     // Deterministic hooks consumed by tests/visual-regression.template.ts and
     // bot playtests. Keep these real when evolving the game: silent no-op hooks
@@ -1251,7 +1399,15 @@ export class Game {
         // Every biome, street feature and interior is reachable by name so captures
         // never depend on walking there. Unknown names THROW (§5.2): console.warn
         // does not fail a gate, so a typo used to silently capture the spawn point.
-        if (name === 'active-play') this.resetRun();
+        //
+        // The opening shot ends FIRST, always: a state jump that raced a running
+        // curtain would photograph a dark canvas and read as a blank render. The
+        // three states that want a curtain or a card put one back deliberately.
+        this.intro.finish();
+        this.placeTitles.clear();
+        if (name === 'intro') this.applyIntroState();
+        else if (name === 'title:region' || name === 'title:venue') this.applyTitleState(name);
+        else if (name === 'active-play') this.resetRun();
         else if (name === 'complete') this.completeRun();
         else if (name === 'traffic-demo') this.applyTrafficDemo();
         else if (name === 'metro-demo') this.applyMetroDemo();
@@ -1289,7 +1445,31 @@ export class Game {
       },
       states: () => this.stateNames(),
       teleport: (x: number, z: number) => {
+        // Same reasoning as `setState`: a curtain still running over a teleport
+        // would photograph as a blank canvas.
+        this.intro.finish();
         this.moveTo(x, z);
+      },
+      /**
+       * End the opening shot now, at its destination. What a tap on the screen
+       * does — the harness path for "boot the game, then get out of my way".
+       */
+      skipIntro: () => {
+        this.intro.finish();
+      },
+      /** Replay it from the top, curtain and all. Also the `intro` state's engine. */
+      playIntro: () => {
+        this.intro.restart();
+      },
+      /**
+       * Announce wherever the pair is standing, exactly as walking in would.
+       *
+       * Real, not a stub: it runs the same `announce` the watcher runs, so a
+       * probe can assert the card's text and weight without having to walk a
+       * player across a region boundary for 0.3 s of stability first.
+       */
+      announcePlace: () => {
+        this.placeTitles.announceHere(this.placeContext());
       },
       // §F.2: read the road cross-section back at a point. Pure query on the
       // profile tables — the same source the ribbon is lofted from — so a test
@@ -1330,6 +1510,8 @@ export class Game {
       },
       setReducedMotion: (enabled: boolean) => {
         this.reducedMotion = enabled;
+        this.placeTitles.setReducedMotion(enabled);
+        this.intro.setReducedMotion(enabled);
         // LATCH the hour, never reset it. Reduced motion pins `animElapsed` to
         // zero, and a clock that read that would rewind the town to noon here —
         // which is exactly the frame a capture is about to photograph.
@@ -1353,6 +1535,9 @@ export class Game {
         setBlinkOverride(lid);
       },
       setCameraOffset: (x: number, y: number, z: number) => {
+        // The opening shot writes the arm every frame; leaving it running would
+        // ease straight back over whatever this sets.
+        this.intro.finish();
         this.cameraRig.setOffset(x, y, z);
         this.cameraRig.snapTo(this.player.group.position);
       },
@@ -1362,6 +1547,7 @@ export class Game {
       // like the gestures themselves: pass the CURRENT reading (diagnostics
       // camera.zoomRadius) plus a delta to reach a specific arm length.
       setCameraZoom: (deltaRadius: number) => {
+        this.intro.finish();
         this.cameraRig.zoom(deltaRadius);
         this.cameraRig.snapTo(this.player.group.position);
       },
@@ -1557,6 +1743,11 @@ export class Game {
         companionGrounded: this.companion.grounded,
       },
       combat: { swings: this.swings, hits: this.punchHits, mallet: this.hasMallet },
+      // The opening shot, and the card currently on screen. `intro.active` is the
+      // gate the canvas inspector and the Playwright specs wait on before they
+      // photograph anything — a curtain over the canvas reads as a blank render.
+      intro: this.intro.diagnostics,
+      titles: this.placeTitles.diagnostics,
       // `source: 'synth'` means the voice folders were empty at build time and
       // Bubu is babbling procedurally — expected on a clean clone, since the
       // samples are gitignored (src/assets/voice/README.md).

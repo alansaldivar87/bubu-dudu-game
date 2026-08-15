@@ -46,6 +46,9 @@ async function bootstrap(page: import('@playwright/test').Page): Promise<string[
   await page.goto('/');
   await expect(page.locator('#game-canvas')).toBeVisible();
   await page.waitForFunction(() => (window.__THREE_GAME_DIAGNOSTICS__?.frame ?? 0) > 10);
+  // Every UI probe below measures the played game, not the opening cinematic:
+  // end it the way a tap does before anything is asserted.
+  await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__?.skipIntro());
   return consoleErrors;
 }
 
@@ -179,7 +182,7 @@ test('the paw button opens settings, and settings pauses the world', async ({ pa
   const consoleErrors = await bootstrap(page);
 
   await page.locator('#btn-settings').click();
-  await expect(page.locator('.set-scrim')).toHaveClass(/is-open/);
+  await expect(page.locator('#settings-root .set-scrim')).toHaveClass(/is-open/);
   expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isSettingsOpen())).toBe(true);
 
   // The world stops. Frames keep being drawn (the panel sits over a live
@@ -202,7 +205,7 @@ test('the paw button opens settings, and settings pauses the world', async ({ pa
   expect(await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.isSettingsOpen())).toBe(false);
   await page.evaluate(() => window.__THREE_GAME_TEST_HOOKS__!.setSettingsOpen(true));
   await page.locator('.set-play').click();
-  await expect(page.locator('.set-scrim')).not.toHaveClass(/is-open/);
+  await expect(page.locator('#settings-root .set-scrim')).not.toHaveClass(/is-open/);
 
   const elapsedAfter = await readElapsed();
   await page.waitForTimeout(400);
@@ -213,7 +216,19 @@ test('the paw button opens settings, and settings pauses the world', async ({ pa
   expect(consoleErrors).toEqual([]);
 });
 
-test('the map button stays hidden until there is a map', async ({ page }) => {
-  await bootstrap(page);
-  await expect(page.locator('#btn-map')).toBeHidden();
+test('the map button opens the map', async ({ page }) => {
+  // Was "stays hidden until there is a map". There is a map now (MapOverlay,
+  // landed with the zoning overlay), so the button is real and this asserts what
+  // it does instead of that it is absent.
+  const consoleErrors = await bootstrap(page);
+
+  await expect(page.locator('#btn-map')).toBeVisible();
+  await expect(page.locator('#map-root .set-scrim')).not.toHaveClass(/is-open/);
+  await page.locator('#btn-map').click();
+  await expect(page.locator('#map-root .set-scrim')).toHaveClass(/is-open/);
+
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#map-root .set-scrim')).not.toHaveClass(/is-open/);
+
+  expect(consoleErrors).toEqual([]);
 });

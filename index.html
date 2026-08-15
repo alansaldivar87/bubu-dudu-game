@@ -122,6 +122,14 @@
       <div id="settings-root"></div>
       <!-- MapOverlay mounts its whole overlay in here on construction. -->
       <div id="map-root"></div>
+      <!--
+        PlaceTitles mounts the opening curtain, the scene-blur veil and the
+        title card in here. Above the HUD and the controls (a title card is
+        never covered by a thumbstick), below the settings/map overlays (those
+        are full-screen and must cover everything). Pointer-events:none all the
+        way down — a card must never eat a tap.
+      -->
+      <div id="cinema-root"></div>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>
