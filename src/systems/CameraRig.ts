@@ -4,6 +4,19 @@ import { fitArmToRoom, type RoomVolume } from './InteriorCamera';
 /** Keeps the orbit off the ground and out of the player's scalp. */
 const MIN_PITCH = THREE.MathUtils.degToRad(6);
 const MAX_PITCH = THREE.MathUtils.degToRad(72);
+
+/**
+ * Pinch/scroll zoom clamps for the street arm's radius.
+ *
+ * 7 keeps the lens outside the player model at the shallowest pitch (6°: at
+ * radius 7 that is ~6.96 m horizontal, 0.73 m up — still a third-person shot,
+ * not a nose-cam) and away from wall clipping in the tightest streets. 32 sits
+ * just past the widest curated vantage in Game.ts (the 26/11 helicopter shot,
+ * radius ~28.2) so zooming out from any cinematic vantage still has headroom
+ * without drifting past the world's render distance (camera far plane 900).
+ */
+const MIN_RADIUS = 7;
+const MAX_RADIUS = 32;
 /** How far past the player the camera aims, so the road ahead stays framed. */
 const LOOK_AHEAD = 1.2;
 /** Impact-shake length. Short and quadratic-decayed — a thump, not an earthquake. */
@@ -49,6 +62,8 @@ export class CameraRig {
   private readonly offset = new THREE.Vector3();
 
   private radius = 1;
+  /** Street-arm radius at construction — where a zoom reset snaps back to. */
+  private readonly defaultRadius: number;
   private yawValue = 0;
   private pitch = 0;
   /** Horizontal length of `offset`, cached for the look-ahead direction. */
@@ -70,6 +85,7 @@ export class CameraRig {
     offset = new THREE.Vector3(0, 9.5, 9.5),
   ) {
     this.setOffset(offset.x, offset.y, offset.z);
+    this.defaultRadius = this.radius;
   }
 
   /** Camera heading in radians. Movement is rotated by this so "left" is always screen-left. */
@@ -91,6 +107,63 @@ export class CameraRig {
     if (deltaYaw === 0 && deltaPitch === 0) return;
     this.yawValue += deltaYaw;
     this.pitch = THREE.MathUtils.clamp(this.pitch + deltaPitch, MIN_PITCH, MAX_PITCH);
+    this.applyOffset();
+  }
+
+  /** Current arm length, world units. Published for diagnostics/HUD zoom readouts. */
+  get zoomRadius(): number {
+    return this.radius;
+  }
+
+  /**
+   * Pinch / wheel zoom: move the street arm in or out. `deltaRadius` is world
+   * units, positive = zoom out (arm lengthens). Clamped to [MIN_RADIUS,
+   * MAX_RADIUS] same as `orbit()` clamps pitch — a gesture cannot punch the
+   * lens through the player or fling it past the world's render distance.
+   *
+   * Only moves the STREET arm: indoors the rig blends to a fixed short arm
+   * (`INTERIOR_DISTANCE`/`INTERIOR_HEIGHT`) regardless of `radius`, so a pinch
+   * indoors banks a radius change that becomes visible the moment the pair
+   * steps back outside rather than fighting the room's own framing.
+   */
+  zoom(deltaRadius: number): void {
+    if (deltaRadius === 0) return;
+    this.radius = THREE.MathUtils.clamp(this.radius + deltaRadius, MIN_RADIUS, MAX_RADIUS);
+    this.applyOffset();
+  }
+
+  /**
+   * Recenter: snap the street arm back to its construction-time radius.
+   *
+   * The escape hatch for a player who has pinched/scrolled to a distance she
+   * doesn't like and can't judge how to undo by feel (kids-ux-guardian) — one
+   * double-tap always returns to a known-good shot, same as `zoom()`'s clamp
+   * guarantees she can never gesture the camera somewhere broken.
+   */
+  resetZoom(): void {
+    this.radius = this.defaultRadius;
+    this.applyOffset();
+  }
+
+  /** Current arm elevation in radians. The other half of the polar arm. */
+  get pitchAngle(): number {
+    return this.pitch;
+  }
+
+  /**
+   * Set the arm's polar terms directly — the cinematic seam.
+   *
+   * `IntroSequence` eases the opening shot from a high wide arm down to the
+   * normal chase arm by calling this every frame. Deliberately NOT a separate
+   * override that the rig blends against: the opening ENDS on the rig's own
+   * live radius and pitch, so driving the real terms means the last cinematic
+   * frame and the first played frame are the same arm and there is nothing to
+   * hand back. Same clamps as `orbit()`/`zoom()`, so a cinematic cannot reach a
+   * vantage a player could not.
+   */
+  setArm(radius: number, pitch: number): void {
+    this.radius = THREE.MathUtils.clamp(radius, MIN_RADIUS, MAX_RADIUS);
+    this.pitch = THREE.MathUtils.clamp(pitch, MIN_PITCH, MAX_PITCH);
     this.applyOffset();
   }
 
