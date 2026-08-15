@@ -43,6 +43,8 @@ interface ThreeGameDiagnostics {
     clearance: number;
     throughDoorway: boolean;
     y: number;
+    /** Street-arm length, world units (systems/CameraRig.ts's pinch/wheel zoom band, 7..32). */
+    zoomRadius: number;
   };
   renderer: {
     calls: number;
@@ -253,6 +255,14 @@ interface ThreeGameTestHooks {
   setBlinkLid(lid: number | null): void;
   /** Reposition the follow camera (portrait/inspection captures). */
   setCameraOffset(x: number, y: number, z: number): void;
+  /**
+   * Zoom the follow camera exactly as a pinch or wheel gesture would:
+   * `deltaRadius` is world units added to the current street-arm length,
+   * clamped to the same 7..32 band the gesture is (systems/CameraRig.ts).
+   * Positive zooms out, negative zooms in. Read the current length back from
+   * `__THREE_GAME_DIAGNOSTICS__.camera.zoomRadius`.
+   */
+  setCameraZoom(deltaRadius: number): void;
   /** Throw a punch exactly as the J key would (rig cooldown still applies). */
   punch(): void;
   /**
