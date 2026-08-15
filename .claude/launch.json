@@ -24,6 +24,15 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev", "--", "--port", "5190"],
       "port": 5190
+    },
+    {
+      // Second side port: 5188 AND 5190 were both held when this worktree came
+      // up. Same rule as above — pass --url http://127.0.0.1:5189 to the
+      // canvas inspector.
+      "name": "bubu-dudu-alt2",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev", "--", "--port", "5189"],
+      "port": 5189
     }
   ]
 }

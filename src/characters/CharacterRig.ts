@@ -6,6 +6,23 @@ import { LID_FLOOR, LID_SPREAD, blinkLid, blinkPhase } from './blink';
 export type RigAction = 'punch' | 'wave' | 'talk';
 
 /**
+ * Where a costume piece attaches. A superset of the four words the town cast
+ * already uses (`Socket` in [NpcAppearance.ts](./NpcAppearance.ts)) so one
+ * vocabulary covers the hero and the crowd — but the mechanism is the opposite
+ * one: a townie bakes its accessory into a merged geometry once and wears it
+ * forever, while these are live anchors a piece is parented to and taken off
+ * again. See [WARDROBE.md](../../docs/WARDROBE.md) §1.
+ */
+export type CostumeSocket = 'head' | 'face' | 'neck' | 'front' | 'back' | 'hand' | 'feet';
+
+/** One attach point. `feet` has two (a left and a right); everything else has one. */
+export interface CostumeAnchor {
+  readonly node: THREE.Object3D;
+  /** -1 = left, +1 = right. Always +1 for single-anchor sockets. */
+  readonly side: -1 | 1;
+}
+
+/**
  * The swappable character seam.
  *
  * Everything visual about a character lives behind this interface so art
@@ -32,6 +49,21 @@ export interface CharacterRig {
   readonly actionActive: boolean;
   /** Put an item in the character's hand (null clears). Rig owns the anchor. */
   holdItem(item: THREE.Object3D | null): void;
+  /** Attach points for a socket. `feet` returns two; everything else returns one. */
+  anchors(socket: CostumeSocket): readonly CostumeAnchor[];
+  /**
+   * Replace whatever is worn on a socket; `build` is called once per anchor and
+   * null clears the socket. Strictly ADDITIVE: an anchor is an empty group
+   * riding the existing rig, so dressing a character never touches the
+   * `ChibiSpec` geometry that makes it that character.
+   *
+   * Returns the removed nodes so the CALLER can dispose their geometries — the
+   * rig never disposes anything it did not create.
+   */
+  wear(
+    socket: CostumeSocket,
+    build: ((anchor: CostumeAnchor) => THREE.Object3D) | null,
+  ): readonly THREE.Object3D[];
   dispose(): void;
 }
 
@@ -201,6 +233,11 @@ export class ChibiRig implements CharacterRig {
   /** Hand-tip anchor inside the punch arm's pivot; held items parent here. */
   private readonly handAnchor = new THREE.Group();
   private heldItem: THREE.Object3D | null = null;
+  /** Costume anchors, keyed by socket. Empty groups — see `wear`. */
+  private readonly socketAnchors = new Map<CostumeSocket, CostumeAnchor[]>();
+  private readonly worn = new Map<CostumeSocket, THREE.Object3D[]>();
+  /** The permanent bowtie meshes, kept so a neck costume can hide (never remove) them. */
+  private readonly bowtieParts: THREE.Object3D[] = [];
   private action: RigAction | null = null;
   private actionElapsed = 0;
   private actionDuration = 0;
@@ -295,6 +332,9 @@ export class ChibiRig implements CharacterRig {
         // Anchor at the mitten tip: the full arm length out along the arm axis.
         this.handAnchor.position.copy(armAxis).multiplyScalar(spec.arm.length);
         shoulder.add(this.handAnchor);
+        // A hand costume shares the anchor gameplay pickups use, and loses to
+        // them: see `holdItem`.
+        this.socketAnchors.set('hand', [{ node: this.handAnchor, side: 1 }]);
       }
 
       const arm = new THREE.Mesh(armGeometry, fur);
@@ -309,6 +349,19 @@ export class ChibiRig implements CharacterRig {
       hip.position.set(0, hipY, 0);
       this.group.add(hip);
       this.legs.push({ pivot: hip, side, baseY: hipY });
+
+      // Foot anchor, one per hip, so a boot swings and plants with the leg
+      // instead of sliding along the floor. It sits where the foot already is:
+      // on the shoe for the panda, on the bare leg nub for the bear — which is
+      // why the same Jelly Boots fit both without a per-character table.
+      this.socket(
+        'feet',
+        hip,
+        side * (spec.shoe ? 0.19 : 0.2),
+        (spec.shoe ? spec.leg.radius * 0.78 : legHalf * 0.92) - hipY,
+        spec.shoe ? -spec.leg.radius * 0.9 : 0,
+        side as -1 | 1,
+      );
 
       if (spec.shoe) {
         // Tiny black shoe: a low oval sole running forward out from under the
@@ -377,6 +430,7 @@ export class ChibiRig implements CharacterRig {
       knot.position.set(0, tieY, tieZ);
       knot.scale.set(1, 1.05, 0.7);
       this.bodyGroup.add(this.shadowed(knot));
+      this.bowtieParts.push(knot);
 
       const wingGeometry = this.track(new THREE.ConeGeometry(halfWidth * 0.62, halfWidth, 16));
       for (const side of [-1, 1]) {
@@ -386,6 +440,7 @@ export class ChibiRig implements CharacterRig {
         wing.rotation.z = side * (Math.PI / 2);
         wing.scale.set(1, 1, 0.7);
         this.bodyGroup.add(this.shadowed(wing));
+        this.bowtieParts.push(wing);
       }
     }
 
@@ -393,6 +448,31 @@ export class ChibiRig implements CharacterRig {
     this.headBaseY = bodyTop - spec.headOverlap * hh + hh / 2;
     this.head.position.set(0, this.headBaseY, -0.03);
     this.group.add(this.head);
+
+    // --- Costume anchors. Empty groups; nothing here draws anything. ---
+    //
+    // Head and face ride `this.head`, so a hat bobs, tilts and nods with the
+    // skull instead of hovering where the skull used to be. Neck, front and
+    // back ride `bodyGroup`, so a scarf breathes with the chest the way the
+    // tail and the bowtie already do. (`hand` rides the punch arm and `feet`
+    // the hips — both registered in the limb loop above.)
+    //
+    // Every position is in the same head-width = 1.0 units the ChibiSpec is
+    // written in, which is why ONE costume catalogue fits both characters
+    // without a per-character table: `group.scale` does the rest.
+    this.socket('head', this.head, 0, hh / 2, 0);
+    // Face sits on the eye plane, just proud of the muzzle, so specs and a
+    // snorkel mask land on the eyes rather than inside them.
+    this.socket('face', this.head, 0, hh * (0.5 - spec.eye.latitude), -0.44);
+    // Neck sits where the bowtie sits — the one flat spot between the chin
+    // overhang and the chest, on the front (-z) face.
+    this.socket('neck', this.bodyGroup, 0, bodyTop - 0.17 * bodyHeight, -bodyRadius * bodyDepthScale * 0.95);
+    // Front is the belly, low enough that an apron or bib hangs clear of a
+    // scarf worn at the same time.
+    this.socket('front', this.bodyGroup, 0, bodyCenterY + bodySemiY * 0.1, -bodyRadius * bodyDepthScale);
+    // Back is high on the shoulders so a cape falls PAST the ball tail rather
+    // than starting below it.
+    this.socket('back', this.bodyGroup, 0, bodyCenterY + bodySemiY * 0.45, bodyRadius * bodyDepthScale);
 
     const headParams = {
       radius: 0.5,
@@ -535,6 +615,43 @@ export class ChibiRig implements CharacterRig {
     if (this.heldItem) this.handAnchor.remove(this.heldItem);
     this.heldItem = item;
     if (item) this.handAnchor.add(item);
+    // Gameplay always wins the hand: a picked-up item hides the hand costume
+    // rather than fighting it for the same anchor. Dropping the item brings
+    // the costume back.
+    for (const node of this.worn.get('hand') ?? []) node.visible = !item;
+  }
+
+  anchors(socket: CostumeSocket): readonly CostumeAnchor[] {
+    return this.socketAnchors.get(socket) ?? [];
+  }
+
+  wear(
+    socket: CostumeSocket,
+    build: ((anchor: CostumeAnchor) => THREE.Object3D) | null,
+  ): readonly THREE.Object3D[] {
+    const anchors = this.socketAnchors.get(socket);
+    if (!anchors) return [];
+
+    const removed = this.worn.get(socket) ?? [];
+    for (const node of removed) node.parent?.remove(node);
+    this.worn.delete(socket);
+
+    if (build) {
+      const added = anchors.map((anchor) => {
+        const node = build(anchor);
+        anchor.node.add(node);
+        return node;
+      });
+      this.worn.set(socket, added);
+      if (socket === 'hand' && this.heldItem) for (const node of added) node.visible = false;
+    }
+
+    // The bowtie is character identity, so a scarf HIDES it rather than
+    // replacing it — the panda is still the panda underneath.
+    if (socket === 'neck') {
+      for (const part of this.bowtieParts) part.visible = !build;
+    }
+    return removed;
   }
 
   animate(delta: number, elapsed: number, speed: number): void {
@@ -695,6 +812,22 @@ export class ChibiRig implements CharacterRig {
     if (this.actionDuration <= 0 || this.action !== 'talk') return 0;
     const t = this.actionElapsed / this.actionDuration;
     return Math.sin(Math.PI * t) * 0.17 * Math.sin(t * Math.PI * 5);
+  }
+
+  private socket(
+    name: CostumeSocket,
+    parent: THREE.Object3D,
+    x: number,
+    y: number,
+    z: number,
+    side: -1 | 1 = 1,
+  ): void {
+    const node = new THREE.Group();
+    node.position.set(x, y, z);
+    parent.add(node);
+    const list = this.socketAnchors.get(name);
+    if (list) list.push({ node, side });
+    else this.socketAnchors.set(name, [{ node, side }]);
   }
 
   private track<T extends THREE.BufferGeometry>(geometry: T): T {

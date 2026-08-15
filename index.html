@@ -58,6 +58,18 @@
         </div>
 
         <div id="hud-tools" class="hud-group">
+          <!-- Dress Up. Icon first, word second, same 64px square as its
+               neighbours, and NO count badge on it ever (WARDROBE.md §7.4:
+               a "3 new items!" badge is manufactured incompleteness). -->
+          <button
+            id="btn-wardrobe"
+            class="tool-btn tool-btn--wardrobe"
+            type="button"
+            aria-label="Dress up"
+          >
+            <span class="tool-icon" aria-hidden="true">👗</span>
+            <span class="tool-label">Dress</span>
+          </button>
           <button id="btn-map" class="tool-btn tool-btn--map" type="button" aria-label="Map">
             <span class="tool-icon" aria-hidden="true">🗺️</span>
             <span class="tool-label">Map</span>
@@ -122,6 +134,8 @@
       <div id="settings-root"></div>
       <!-- MapOverlay mounts its whole overlay in here on construction. -->
       <div id="map-root"></div>
+      <!-- WardrobeUi mounts its whole overlay in here on construction. -->
+      <div id="wardrobe-root"></div>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>
