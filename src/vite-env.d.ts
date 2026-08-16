@@ -70,6 +70,13 @@ interface ThreeGameDiagnostics {
     height: number;
     dpr: number;
   };
+  /**
+   * Fullscreen / pop-out / wake lock (systems/ScreenMode.ts). Published because
+   * "is it actually fullscreen" is otherwise unprovable from pixels alone — the
+   * canvas fills its box either way, and the capability flags record WHY a
+   * control is missing on a given browser instead of leaving it a mystery.
+   */
+  screen: import('./systems/ScreenMode').ScreenDiagnostics;
   /** Costumes and Petals — see docs/WARDROBE.md §8.4. */
   wardrobe?: {
     /** Current balance. */
@@ -372,7 +379,26 @@ interface ThreeGameTestHooks {
   nearestHittable(kind: 'tree' | 'breakable'): { x: number; z: number } | null;
 }
 
+/**
+ * Document Picture-in-Picture (Chrome 116+). Not in TypeScript's DOM lib as of
+ * 6.0, and `systems/ScreenMode.ts` feature-detects it at runtime — this only
+ * gives the detection something to typecheck against. Optional on purpose: it is
+ * absent in every other browser, and code that reads it must prove it exists.
+ */
+interface DocumentPictureInPictureOptions {
+  width?: number;
+  height?: number;
+  disallowReturnToOpener?: boolean;
+  preferInitialWindowPlacement?: boolean;
+}
+
+interface DocumentPictureInPicture extends EventTarget {
+  readonly window: Window | null;
+  requestWindow(options?: DocumentPictureInPictureOptions): Promise<Window>;
+}
+
 interface Window {
   __THREE_GAME_DIAGNOSTICS__?: ThreeGameDiagnostics;
   __THREE_GAME_TEST_HOOKS__?: ThreeGameTestHooks;
+  documentPictureInPicture?: DocumentPictureInPicture;
 }
