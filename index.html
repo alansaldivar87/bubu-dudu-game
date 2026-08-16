@@ -74,6 +74,21 @@
             <span class="tool-icon" aria-hidden="true">🗺️</span>
             <span class="tool-label">Map</span>
           </button>
+          <!-- Big Screen. Fullscreen + keep-awake + orientation hold, all on one
+               tap; falls back to the pop-out window where fullscreen is barred,
+               and REMOVES ITSELF where neither exists (iPhone Safari). The icon
+               and the word are written by ScreenMode.bindTrigger, which owns the
+               button's state — these are only the first frame's values. -->
+          <button
+            id="btn-screen"
+            class="tool-btn tool-btn--screen"
+            type="button"
+            aria-label="Big screen"
+            aria-pressed="false"
+          >
+            <span class="tool-icon" aria-hidden="true">⛶</span>
+            <span class="tool-label">Big</span>
+          </button>
           <button id="btn-settings" class="tool-btn tool-btn--paw" type="button" aria-label="Menu and settings">
             <span class="tool-icon" aria-hidden="true">
               <svg viewBox="0 0 32 32" class="paw-svg" focusable="false">

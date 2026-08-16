@@ -550,6 +550,18 @@ body {
   background: rgba(198, 182, 240, var(--panel-alpha)); /* Lilac */
 }
 
+.tool-btn--screen {
+  background: rgba(143, 203, 240, var(--panel-alpha)); /* Sky */
+}
+
+/* The ⛶ / ⤡ glyphs are geometry, not pictures: at the emoji size the other
+   tools use they read as thin scratches. Bigger and heavier, so the fourth
+   button carries the same weight as its three neighbours. */
+.tool-btn--screen .tool-icon {
+  font-size: calc(30px * var(--ui-scale));
+  font-weight: 700;
+}
+
 .tool-icon {
   display: flex;
   align-items: center;
@@ -1297,10 +1309,18 @@ html.hud-dimmed .action-btn {
   font-variant-numeric: tabular-nums;
 }
 
-.set-gate-note {
+/* A full-width line that wraps under the row's controls (both parents are
+   flex-wrap containers). Used for the two places the panel has to say something
+   to the GROWN-UP rather than to the player. */
+.set-gate-note,
+.set-note {
   flex: 1 1 100%;
   font-size: var(--fs-xs);
   color: var(--ink-soft);
+}
+
+.set-note {
+  line-height: 1.35;
 }
 
 .set-gate-option {

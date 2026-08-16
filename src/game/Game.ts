@@ -27,6 +27,7 @@ import { MapOverlay } from '../systems/MapOverlay';
 import { PlaceTitles, type PlaceContext } from '../systems/PlaceTitles';
 import { WARDROBE_OPEN_CHANGE, WardrobeUi } from '../systems/WardrobeUi';
 import { WardrobeSystem } from '../systems/economy/WardrobeSystem';
+import { ScreenMode } from '../systems/ScreenMode';
 import { SettingsPanel, type GameSettings } from '../systems/SettingsPanel';
 import { createSeededRandom } from '../utils/random';
 import { TOWN_NAME, regionAt, type Place } from '../world/places';
@@ -460,6 +461,15 @@ export class Game {
   private readonly audio = new AudioSystem();
   private readonly hud = new Hud();
   /**
+   * Fullscreen, the pop-out window and the screen wake lock. Declared BEFORE
+   * `settings` on purpose — field initializers run in source order, and the
+   * panel's options read this one.
+   *
+   * It is handed `#app` rather than the canvas: the pop-out window has to
+   * receive the HUD and the sticks too, or she gets a picture she cannot play.
+   */
+  private readonly screenMode = new ScreenMode(this.getElement('#app'));
+  /**
    * Settings live in their own overlay and own their persistence; the game only
    * subscribes. Opening it pauses — a five-year-old opens a menu because she
    * wants the world to stop, and a world that keeps running behind the panel is
@@ -479,6 +489,7 @@ export class Game {
     // itself, so "start over" starts the run over. When real save data lands,
     // this is the one line that has to grow.
     onResetSave: () => this.resetRun(),
+    screen: this.screenMode,
   });
   /**
    * A top-down reference view of the current world state (planning tool for
@@ -638,6 +649,9 @@ export class Game {
       { options: this.postOptions, onChange: () => this.postFx.applyOptions(this.postOptions) },
     );
 
+    // Owns the button outright — click, icon, word, pressed state — and hides it
+    // where the platform has neither fullscreen nor a pop-out (iPhone Safari).
+    this.screenMode.bindTrigger(this.getElement('#btn-screen'));
     this.settings.bindTrigger(this.getElement('#btn-settings'));
     // Whatever she chose last session is already loaded; push it into the audio
     // graph now rather than waiting for the first change, or a muted game comes
@@ -711,6 +725,9 @@ export class Game {
     this.disposed = true;
     this.loop.stop();
     this.input.dispose();
+    // Before the panel: it drops the pop-out window, and the panel's own DOM is
+    // inside the `#app` subtree that has to come home first.
+    this.screenMode.dispose();
     this.settings.dispose();
     this.mapOverlay.dispose();
     this.wardrobeUi.dispose();
@@ -1887,6 +1904,7 @@ export class Game {
         height: this.canvas.height,
         dpr: Math.min(window.devicePixelRatio || 1, this.tuning.maxDpr),
       },
+      screen: this.screenMode.diagnostics(),
       // Stats and per-subsystem rows are one object so `world.ready` and
       // `world.npcs.rendered` are read the same way (§5.3).
       world: { ...this.world.getStats(), ...this.world.getSubsystemStats() },

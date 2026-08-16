@@ -22,6 +22,8 @@
  *   * Nothing destructive without an adult-level task in front of it.
  */
 
+import { SCREEN_CHANGE, type ScreenMode } from './ScreenMode';
+
 /* ---------------------------------------------------------------------------
    Types
 --------------------------------------------------------------------------- */
@@ -53,6 +55,13 @@ export type SettingsPanelOptions = {
   onOpenChange?: (open: boolean) => void;
   /** Fired only after the parental gate has been passed and confirmed. */
   onResetSave?: () => void;
+  /**
+   * Fullscreen and pop-out, if the platform has them. Deliberately NOT part of
+   * `GameSettings`: these are live device states, not preferences — a saved
+   * `fullscreen: true` would be a lie the moment the browser reopens without it.
+   * Omit it and the Big Screen row simply is not built.
+   */
+  screen?: ScreenMode;
 };
 
 /* ---------------------------------------------------------------------------
@@ -144,6 +153,8 @@ export class SettingsPanel extends EventTarget {
   private state: GameSettings = { ...DEFAULT_SETTINGS };
   private open = false;
   private previousFocus: HTMLElement | null = null;
+  /** Drops the Big Screen row's subscription; null when the row was not built. */
+  private unbindScreen: (() => void) | null = null;
 
   private readonly onKeyDown = (event: KeyboardEvent) => {
     if (!this.open || event.key !== 'Escape') return;
@@ -224,6 +235,8 @@ export class SettingsPanel extends EventTarget {
   dispose(): void {
     window.removeEventListener('keydown', this.onKeyDown);
     this.scrim.removeEventListener('pointerdown', this.onScrimPointer);
+    this.unbindScreen?.();
+    this.unbindScreen = null;
     this.scrim.remove();
   }
 
@@ -267,8 +280,15 @@ export class SettingsPanel extends EventTarget {
         { value: 'right', icon: '👉', label: 'Right' },
         { value: 'left', icon: '👈', label: 'Left' },
       ]),
-      this.adultRow,
     );
+
+    // Between the toys and the grown-ups row, because it is both: she taps
+    // Full, an adult reads the cast line. Skipped entirely where the platform
+    // offers neither — an empty row is a promise the browser cannot keep.
+    const screenRow = this.options.screen ? this.screenRow(this.options.screen) : null;
+    if (screenRow) this.grid.append(screenRow);
+
+    this.grid.append(this.adultRow);
 
     this.buildAdultRow();
 
@@ -351,6 +371,57 @@ export class SettingsPanel extends EventTarget {
 
     controls.append(...cards);
     row.append(controls);
+    return row;
+  }
+
+  /**
+   * Big Screen — the only row whose controls are ACTIONS rather than settings,
+   * so it deliberately skips `cardGroups`, `apply()` and localStorage entirely
+   * and mirrors the live device state instead.
+   *
+   * Each card is built only if the platform actually has that capability, and
+   * the row is skipped by the caller when neither exists. The cast line is
+   * copy, not a control, for the reason spelled out in ScreenMode's header: no
+   * page may start a cast, so a "Cast" button here could only ever lie.
+   */
+  private screenRow(screen: ScreenMode): HTMLDivElement | null {
+    const caps = screen.diagnostics();
+    if (!caps.canFullscreen && !caps.canPopOut) return null;
+
+    const row = this.row('📺', 'Big Screen');
+    const controls = el('div', 'set-controls');
+    controls.setAttribute('role', 'group');
+    controls.setAttribute('aria-label', 'Big Screen');
+
+    const cards: { card: HTMLButtonElement; isOn: () => boolean }[] = [];
+
+    if (caps.canFullscreen) {
+      const card = button('set-card', 'Big Screen: fill the whole screen');
+      card.append(...iconWord('⛶', 'Full', 'set-card-icon', 'set-card-label'));
+      card.addEventListener('click', () => screen.toggleFullscreen());
+      cards.push({ card, isOn: () => screen.isFullscreen });
+      controls.append(card);
+    }
+
+    if (caps.canPopOut) {
+      const card = button('set-card', 'Big Screen: pop out into a little window');
+      card.append(...iconWord('🪟', 'Pop Out', 'set-card-icon', 'set-card-label'));
+      card.addEventListener('click', () => screen.togglePopOut());
+      cards.push({ card, isOn: () => screen.isPoppedOut });
+      controls.append(card);
+    }
+
+    row.append(controls);
+    row.append(
+      el('span', 'set-note', 'For the TV: Chrome ⋮ menu → Cast → Cast tab. A grown-up starts it — a game is never allowed to.'),
+    );
+
+    const sync = (): void => {
+      for (const entry of cards) entry.card.setAttribute('aria-pressed', String(entry.isOn()));
+    };
+    screen.addEventListener(SCREEN_CHANGE, sync);
+    this.unbindScreen = () => screen.removeEventListener(SCREEN_CHANGE, sync);
+    sync();
     return row;
   }
 
