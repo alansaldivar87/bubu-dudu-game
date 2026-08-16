@@ -33,14 +33,19 @@ function parseArgs(argv) {
     else if (value === '--state') args.state = argv[++i];
     else if (value === '--seed') args.seed = Number(argv[++i]);
     else if (value === '--freeze') args.freeze = true;
+    else if (value === '--post-tier') args.postTier = argv[++i];
     else if (value === '--await-world') args.awaitWorld = true;
     else if (value === '--no-await-world') args.awaitWorld = false;
     else if (value === '--ready-timeout') args.readyTimeout = Number(argv[++i]);
     else if (value === '-h' || value === '--help') {
       console.log(
         'Usage: inspect-threejs-canvas.mjs [--url URL] [--out DIR] [--mobile] [--wait MS] [--state NAME]\n' +
-          '                                 [--seed N] [--freeze] [--no-await-world] [--ready-timeout MS]\n' +
+          '                                 [--seed N] [--freeze] [--post-tier off|mobile|desktop]\n' +
+          '                                 [--no-await-world] [--ready-timeout MS]\n' +
           '  --state/--seed drive window.__THREE_GAME_TEST_HOOKS__ (setState/seed) before capture\n' +
+          '  --post-tier switches the screen-space grade and suffixes the PNG name, so\n' +
+          '    --post-tier off and --post-tier desktop are an A/B of the same frozen frame.\n' +
+          '    Caveat: `off` has no MSAA either, so compare colour/luminance, not edge density.\n' +
           '  so specific game states can be measured deterministically.\n' +
           '  --freeze also calls setReducedMotion/setPausedForScreenshot so repeated\n' +
           '  captures of the same seed+state are bit-stable (no ambient animation phase).\n' +
@@ -328,21 +333,25 @@ async function main() {
     );
   }
 
-  if (args.state || args.seed !== undefined || args.freeze) {
-    const applied = await page.evaluate(({ seed, state, freeze }) => {
+  if (args.state || args.seed !== undefined || args.freeze || args.postTier) {
+    const applied = await page.evaluate(({ seed, state, freeze, postTier }) => {
       const hooks = window.__THREE_GAME_TEST_HOOKS__;
       if (!hooks) return false;
       if (typeof seed === 'number') hooks.seed?.(seed);
       if (state) hooks.setState?.(state);
+      // After the state jump and before the freeze: the tier only changes what
+      // the compositor does with the frame, but ordering it here keeps a single
+      // rule — world first, presentation second, freeze last.
+      if (postTier) hooks.setPostTier?.(postTier);
       if (freeze) {
         hooks.setReducedMotion?.(true);
         hooks.setPausedForScreenshot?.(true);
       }
       return true;
-    }, { seed: args.seed, state: args.state, freeze: args.freeze });
+    }, { seed: args.seed, state: args.state, freeze: args.freeze, postTier: args.postTier });
     if (!applied) {
       console.error(
-        'warning: --state/--seed/--freeze requested but __THREE_GAME_TEST_HOOKS__ is not defined; capturing the current state instead',
+        'warning: --state/--seed/--freeze/--post-tier requested but __THREE_GAME_TEST_HOOKS__ is not defined; capturing the current state instead',
       );
     }
   }
@@ -363,7 +372,11 @@ async function main() {
   // path opens an ALTERNATE DATA STREAM, so `desktop-district:alley.png` silently
   // wrote the PNG into a hidden stream on a zero-byte file called
   // `desktop-district` — the capture "succeeded" and left nothing openable behind.
-  const baseName = args.state ? `${mode}-${args.state.replace(/[^A-Za-z0-9._-]+/g, '-')}` : mode;
+  const stateName = args.state ? `-${args.state.replace(/[^A-Za-z0-9._-]+/g, '-')}` : '';
+  // Tier in the filename, or the second half of an A/B silently overwrites the
+  // first and the "before" shot is the "after" shot.
+  const tierName = args.postTier ? `-post-${args.postTier.replace(/[^A-Za-z0-9._-]+/g, '-')}` : '';
+  const baseName = `${mode}${stateName}${tierName}`;
   const gpu = await readGpuInfo(page);
   const result = await sampleCanvas(page, mode);
   const screenshotPath = path.join(args.out, `${baseName}.png`);

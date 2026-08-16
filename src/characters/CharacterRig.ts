@@ -146,6 +146,29 @@ const MOUTH_FILL = '#ee6b8e';
  * 720p frame and left the whole game reading as flat-shaded.
  */
 const LINE = 0.04;
+
+/**
+ * Fresnel rim on every toon surface. See `CharacterRig.toon()` for the shader.
+ *
+ * Warm off-white rather than pure white so the rim reads as sunlight caught in
+ * fur, not as a specular highlight on plastic — the palette has no pure white
+ * in it and a #ffffff rim immediately looks like a different material.
+ */
+const RIM_COLOR = '#fff4e2';
+/**
+ * Falloff exponent. Higher confines the glow closer to the silhouette; lower
+ * washes it across the whole form. 3.0 keeps it inside roughly the outer fifth
+ * of the surface, which is where the `BackSide` outline hull already is, so the
+ * two read as one soft edge instead of as two competing rings.
+ */
+const RIM_POWER = 3;
+/**
+ * Deliberately small. This is added on top of the toon ramp, so it fights the
+ * hard banding that `gradientMap` exists to produce — enough to round the
+ * silhouette, not enough to smear the three-step shading into a gradient.
+ */
+const RIM_STRENGTH = 0.28;
+
 /** Eyes are squashed against the skull rather than stuck on it as ping-pong balls. */
 const EYE_FLATTEN = 0.55;
 const HEAD_LUMPS = 5;
@@ -835,8 +858,52 @@ export class ChibiRig implements CharacterRig {
     return geometry;
   }
 
+  /**
+   * Toon material plus a fresnel rim.
+   *
+   * The rim is what makes a plushie read as soft rather than as painted
+   * plastic: real fur catches light around the silhouette where you are looking
+   * along the surface instead of into it. It costs ZERO extra draw calls
+   * because it is a term added inside the material that is already being drawn,
+   * which is the whole reason it is worth doing before anything geometric.
+   *
+   * `vViewPosition` is `-mvPosition.xyz` (meshtoon.glsl.js:42) so it points
+   * from the fragment toward the camera, and `normal` is the view-space normal
+   * that `<normal_fragment_begin>` has already computed by the time
+   * `<opaque_fragment>` runs. Both are therefore in the same space and the dot
+   * product is meaningful without any extra matrices.
+   */
   private toon(color: string): THREE.MeshToonMaterial {
     const material = new THREE.MeshToonMaterial({ color, gradientMap: this.gradientMap });
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.uRimColor = { value: new THREE.Color(RIM_COLOR) };
+      shader.uniforms.uRimPower = { value: RIM_POWER };
+      shader.uniforms.uRimStrength = { value: RIM_STRENGTH };
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           uniform vec3 uRimColor;
+           uniform float uRimPower;
+           uniform float uRimStrength;`,
+        )
+        // AFTER <opaque_fragment>, not before: that chunk is what assigns
+        // gl_FragColor in the first place, so injecting ahead of it would write
+        // into a value that is about to be overwritten — a rim that compiles,
+        // costs a shader recompile, and renders nothing.
+        .replace(
+          '#include <opaque_fragment>',
+          `#include <opaque_fragment>
+           float rimFacing = clamp(dot(normalize(normal), normalize(vViewPosition)), 0.0, 1.0);
+           gl_FragColor.rgb += uRimColor * pow(1.0 - rimFacing, uRimPower) * uRimStrength;`,
+        );
+    };
+    // Three caches compiled programs by a key that does NOT include
+    // onBeforeCompile's edits. Without this, a patched and an unpatched
+    // MeshToonMaterial with the same parameters would collide in that cache and
+    // whichever compiled first would be handed to both — the classic symptom
+    // being the rim appearing or vanishing depending on draw order.
+    material.customProgramCacheKey = () => 'toon-rim';
     this.materials.push(material);
     return material;
   }
