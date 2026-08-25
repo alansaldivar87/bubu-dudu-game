@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { createSeededRandom } from '../utils/random';
 import { AssetLibrary, GeometryBatch, ModelAsset } from './AssetLibrary';
+import { insideBuilding } from './BuildingFootprints';
 import type { HittableKind, HittablePlacement } from './HittableProps';
 import { clamp01, createFbm, smoothstep } from './noise';
 import { cityParkRect, parkMaskAt } from './RoadNetwork';
@@ -598,6 +599,13 @@ export function buildScatter(library: AssetLibrary, density = 1): ScatterOutput 
         // after every roll is drawn, so rejecting here cannot re-phase the
         // sequence and shift the rest of the layer.
         if (!plantableAt(px, pz)) continue;
+        // Same idea one storey up: `plantableAt` knows about roads, nothing knew
+        // about buildings. Every wild layer already rejects on `city`, so this
+        // only bites in the two places the city mask does not cover — Bellflower
+        // Park, where the pavilion stands on ground the park layer is free to
+        // plant, and the district margin where the mask has feathered to 0.02
+        // but the skyline pass is still dropping blocks.
+        if (insideBuilding(px, pz)) continue;
         // Wild weight plus park weight. `weight` is already 0 anywhere `park`
         // is non-zero (every layer rejects on `city`, and a park is city 1.0),
         // so the sum needs no branch and produces no seam where the park mask

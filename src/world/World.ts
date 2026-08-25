@@ -38,7 +38,8 @@ import {
 import { createRoadSurfaceSampler, type RoadSurfaceSample, type RoadSurfaceSampler } from './RoadSurface';
 import { buildRoadSigns, type RoadSignsOutput } from './RoadSigns';
 import { createTrafficControl, type TrafficControl } from './TrafficControl';
-import type { PlacedBuilding, VenueRegistry } from './VenueCatalogue';
+import { buildingFootprintCount, clearBuildingFootprints } from './BuildingFootprints';
+import type { PlacedBuilding, VenueId, VenueRegistry } from './VenueCatalogue';
 import type { InteriorSystem } from './interior/InteriorKit';
 import { CITY, WORLD, gradeReport, heightAt } from './worldMap';
 
@@ -132,6 +133,15 @@ export type WorldSubsystemStats = {
   } | null;
   zoning: ZoningTotals;
   city: CityDiagnostics | null;
+  /**
+   * Building footprints registered for the scatter layers to plant around.
+   *
+   * Zero after the city has landed is the signature of the ordering bug: every
+   * ground layer would then be planting as if the town hall were an empty field.
+   * Read it beside `grass.blockedByBuilding` — the pair says both "the gate is
+   * loaded" and "the gate is firing".
+   */
+  buildingFootprints: number;
   interiors: InteriorSystem['diagnostics'] | null;
   grass: ReturnType<NonNullable<Terrain['grass']>['getStats']> | null;
   sky: ReturnType<SkySystem['diagnostics']>;
@@ -224,6 +234,18 @@ export class World {
   private lastCameraX = 0;
   private lastCameraZ = 0;
   private interiors: InteriorSystem | null = null;
+
+  /**
+   * Raises the lid on the room the player is standing in, and only that one.
+   *
+   * Thin pass-through rather than a public `interiors` field: the streaming
+   * system owns residency and eviction, and the caller has no business reaching
+   * past this into either.
+   */
+  setOccupiedInterior(venue: VenueId | null): void {
+    this.interiors?.setOccupied(venue);
+  }
+
   private cityDiagnostics: CityDiagnostics | null = null;
   /**
    * The grade audit rakes ~15 k terrain samples and walks every centre line, so
@@ -402,6 +424,7 @@ export class World {
       // apart from "the town hall's GLB has not landed yet".
       zoning: zoningTotals(),
       city: this.cityDiagnostics,
+      buildingFootprints: buildingFootprintCount(),
       interiors: this.interiors ? this.interiors.diagnostics : null,
       grass: this.terrain.grass ? this.terrain.grass.getStats() : null,
       sky: this.sky.diagnostics(),
@@ -565,6 +588,9 @@ export class World {
     this.terrain.dispose();
     this.sky.dispose();
     this.library.dispose();
+    // Module-level, so it outlives the instance that filled it: a second world
+    // built in the same page would otherwise start with the first one's blocks.
+    clearBuildingFootprints();
     this.scene.remove(this.group);
   }
 
@@ -588,6 +614,29 @@ export class World {
 
     // Each build pass walks the whole map, so yield between them; the loop keeps
     // rendering the terrain instead of dropping a multi-hundred-millisecond frame.
+
+    // City FIRST, ahead of the scatter it used to follow. Nothing flows between
+    // the two passes in either direction — the RNG streams are independent and
+    // seed-derived, so the swap does not perturb either layout — but `buildCity`
+    // is what publishes the building footprints, and every ground layer after it
+    // needs them to know not to plant a shrub in the bakery.
+    const city = buildCity(this.library, this.physics);
+    this.adopt(city.group, city.colliders);
+    this.stats.buildings = city.buildings;
+    this.stats.cityTriangles = city.triangles;
+    this.venues = city.venues;
+    // Before `populateInhabitants`, which hands this to the NPC director.
+    this.anchors = indexVenueAnchors(city.venues);
+    this.placedBuildings = city.placedBuildings;
+    this.interiors = city.interiors;
+    this.cityDiagnostics = city.diagnostics;
+
+    // The meadow was seeded in the `Terrain` constructor, back when the map had
+    // no buildings on it at all. Re-lay it now that it can see them.
+    this.terrain.grass?.invalidate();
+    await nextFrame();
+    if (this.disposed) return;
+
     const scatter = buildScatter(this.library, this.mobile ? MOBILE_SCATTER_DENSITY : 1);
     this.adopt(scatter.group, scatter.colliders);
     this.stats.props = scatter.props;
@@ -613,19 +662,6 @@ export class World {
       // would ink all of them at the first instance's transform.
       markNoOutline(this.hittables.group);
     }
-    await nextFrame();
-    if (this.disposed) return;
-
-    const city = buildCity(this.library);
-    this.adopt(city.group, city.colliders);
-    this.stats.buildings = city.buildings;
-    this.stats.cityTriangles = city.triangles;
-    this.venues = city.venues;
-    // Before `populateInhabitants`, which hands this to the NPC director.
-    this.anchors = indexVenueAnchors(city.venues);
-    this.placedBuildings = city.placedBuildings;
-    this.interiors = city.interiors;
-    this.cityDiagnostics = city.diagnostics;
     await nextFrame();
     if (this.disposed) return;
 

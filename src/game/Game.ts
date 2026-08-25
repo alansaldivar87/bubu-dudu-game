@@ -385,6 +385,7 @@ const VENUE_STATES: Record<string, { kind: VenueKind; place: 'inside' | 'apron' 
   // through the door it is about to follow you through.
   'bakery-doorway': { kind: 'bakery', place: 'doorway' },
   plaza: { kind: 'townhall', place: 'apron' },
+  'townhall-interior': { kind: 'townhall', place: 'inside' },
   station: { kind: 'station', place: 'apron' },
   'station-interior': { kind: 'station', place: 'inside' },
 };
@@ -410,7 +411,27 @@ const PICKUP_SPOTS: readonly (readonly [number, number])[] = [
  * harness has to say so when it wants something else.
  */
 function introEnabled(): boolean {
+  // A `?state=` jump and a cinematic are incoherent together — the curtain would
+  // be pulling back on a camera that has already been teleported elsewhere — so
+  // asking for a state implies asking for no intro.
+  if (bootState() !== null) return false;
   return new URLSearchParams(window.location.search).get('intro') !== 'off';
+}
+
+/**
+ * `?state=<name>` boots straight into one of the `setState` test states.
+ *
+ * The same jump the harness makes through `__THREE_GAME_TEST_HOOKS__`, reachable
+ * by URL. That matters because the hook needs a live page to call it on, and a
+ * page is not always live when someone wants to look at a state — a hidden
+ * preview pane never runs a frame, so `world.ready` never resolves and the hook
+ * has nothing to jump. A query param survives the reload instead of racing it.
+ *
+ * An unknown name throws from `setState`, which is deliberate: a typo that
+ * silently dropped you at spawn would look like the state itself was broken.
+ */
+function bootState(): string | null {
+  return new URLSearchParams(window.location.search).get('state');
 }
 
 /**
@@ -773,6 +794,14 @@ export class Game {
       // to be open already (or was opened before this resolved), it needs to
       // redraw with the now-complete `placedBuildings` list.
       this.mapOverlay.invalidate();
+      // Last, and only once the city exists: `setState` throws before this point
+      // by design, so the URL jump has to wait for exactly the same gate the
+      // harness waits for.
+      // Through the hook, not around it: the URL jump and the harness jump must
+      // be the same code path, or `?state=` becomes a second implementation that
+      // can drift out of agreement with what the captures actually prove.
+      const boot = bootState();
+      if (boot !== null) window.__THREE_GAME_TEST_HOOKS__?.setState(boot);
     });
   }
 
@@ -1149,6 +1178,7 @@ export class Game {
     // it in plan, and a card announcing the bakery up there would be a lie.
     this.interiorVenue = room && venue ? venue.spec : null;
     this.cameraRig.setInterior(room);
+    this.world.setOccupiedInterior(this.interiorVenue?.id ?? null);
   }
 
   /** What the title watcher looks at this frame: where she is, and what she is in. */

@@ -23,6 +23,7 @@ import {
   post,
   profileBox,
   roundedBox,
+  interiorTone,
   type PaletteName,
 } from './interior/primitives';
 import { VENUE_ZONES, type Zone } from './Zoning';
@@ -70,6 +71,32 @@ export type VenueId = string;
 export type Vec2 = { readonly x: number; readonly z: number };
 /** Matches `CityCollider`, which is what `World.adopt` consumes today. */
 export type Collider = { readonly x: number; readonly z: number; readonly radius: number };
+
+/**
+ * One walkable tread of a venue's entrance stoop, in WORLD space.
+ *
+ * Emitted beside the shell rather than folded into `colliders` because the stoop
+ * is the one part of a building that has to be both drawn AND stood on, and
+ * neither existing channel can express that: `Collider` above is an upright
+ * blocking circle with no top face, and the room's floor slab is a streamed
+ * dynamic that does not exist until you are already inside. `CityDistrict` turns
+ * each of these into a `ColliderFlag.Floor` box before the broadphase bakes.
+ *
+ * Floor and not Solid, on purpose: a Solid tread would be a shin-high wall to
+ * anyone approaching from the side, and the motor already lifts a grounded
+ * capsule onto any floor top within `stepHeight`.
+ */
+export interface StoopTread {
+  /** Centre of the tread, world XZ. */
+  readonly x: number;
+  readonly z: number;
+  /** World Y of the top face — the height the player's feet land on. */
+  readonly y: number;
+  readonly halfWidth: number;
+  readonly halfDepth: number;
+  /** The venue's yaw. Note `boxCollider` takes the NEGATED value; see `CityDistrict`. */
+  readonly yaw: number;
+}
 
 export type VenueKind =
   | 'bakery' | 'clinic' | 'school' | 'cafe' | 'library' | 'post' | 'fire' | 'police'
@@ -124,6 +151,27 @@ export interface PlacedVenue {
   readonly origin: Vec2;
   readonly yaw: number;
   readonly doorApron: { readonly x: number; readonly z: number; readonly yaw: number };
+  /**
+   * Metres this venue was raised above its plot-centre ground height, to clear
+   * the highest terrain inside its own room. See `gradeVenue`.
+   *
+   * Everything that positions itself against this building's floor must add it —
+   * the shell geometry, the interior furniture, the walk collider — or the room
+   * and the box it sits in end up at two different heights. 0 on level ground.
+   */
+  readonly lift: number;
+  /**
+   * The floor of the entrance, door-first: threshold, then any steps down.
+   *
+   * Never empty. Element 0 is the threshold landing at floor level, which every
+   * venue needs whatever the ground does — the room's own slab stops 0.35 short
+   * of the wall plane, so without it the last stride into a doorway is taken on
+   * buried terrain. Elements after it appear only on a slope: a graded building's
+   * floor can sit most of a metre above the ground outside its own door
+   * (`gradeVenue`), and the motor will not climb more than 0.35 at a time, so
+   * without the stair the venue is shut and nothing in the game says so.
+   */
+  readonly stoop: readonly StoopTread[];
   /** Local space, floor at y = 0. Consumed by `InteriorKit.layoutRoom`. */
   readonly roomBounds: THREE.Box3;
   readonly anchors: readonly AnchorPoint[];
@@ -178,7 +226,83 @@ export interface VenueShellOutput {
 const WALL = 0.3;
 /** §1.6: interior clear height is always 2.70. */
 export const CLEAR_HEIGHT = 2.7;
+/**
+ * Local y of the surface you actually stand on inside a venue.
+ *
+ * The interior shell lays a 0.12 slab centred on y = 0.01 and a trim inlay on
+ * top of it; this is the inlay's top face. Everything that lives in a room —
+ * furniture, the walkable floor collider, the pair's feet — measures from HERE,
+ * not from y = 0. Before it existed the two disagreed and every chair in the
+ * world stood 16 cm underground.
+ */
+export const FLOOR_TOP = 0.16;
 const PLINTH = 0.3;
+/**
+ * Entrance-stoop geometry: how tall one tread is, and how far it projects.
+ *
+ * `STOOP_RISE` is the number that matters, and it is not a taste call — it is
+ * checked against the character motor's `stepHeight` (0.35, CharacterController
+ * `PLAYER_MOTOR`), which is the tallest lip a walking capsule can climb. A venue
+ * whose floor sits further above the pavement than that is not "a bit awkward to
+ * get into", it is **sealed**, and nothing in the game says so: you walk at the
+ * door and stop. 0.26 leaves 9 cm for the ground snap to work in.
+ *
+ * The run is deliberately short. Projection is `drop / rise * run`, so a comfy
+ * 0.60 tread would push nearly 2 m of stair across the pavement on the worst
+ * plot and swallow the bench and the A-board outside the door. 0.42 keeps the
+ * whole flight inside the plinth's own apron, and a steep stoop is what a shop
+ * front has anyway. Physics does not care either way: `floorHeight` tests the
+ * capsule's centre point, not its radius, so a narrow tread is a real step.
+ */
+const STOOP_RISE = 0.26;
+const STOOP_RUN = 0.42;
+/** 6 x 0.26 = 1.56 of descent, against a 0.68 worst case measured across town. */
+const STOOP_MAX_TREADS = 6;
+/**
+ * How far the treads reach back UNDER the front wall, past `depth / 2`.
+ *
+ * The room's walkable slab stops at `innerHalfZ` — 0.35 short of the wall plane —
+ * so there is a 0.35 strip of bare doorway between the floor collider and
+ * anything outside, and the ground showing through it is the buried terrain under
+ * the building. Step into that strip and you are standing in a hole with the
+ * floor above your head; on the worst plot in town the hole was 0.52 deep against
+ * a motor that climbs 0.35. Every tread reaches 0.60 back, overlapping the slab
+ * by a quarter of a metre, so the handover happens on solid floor. Buried under
+ * the room, so it costs nothing visually.
+ */
+const STOOP_UNDERLAP = 0.6;
+/**
+ * Projection of the threshold — tread zero, the landing at floor level.
+ *
+ * There has always been a threshold slab drawn outside every door. What there has
+ * never been is a threshold you can stand on: it lives in the exterior batch,
+ * which is scenery, and the first standable thing at a door is the room's own
+ * floor slab, 0.35 back from the wall plane. So on every venue in town the last
+ * 0.35 m of the doorway is bare buried terrain, and the measured climb out of that
+ * hole was 0.52 m at Honeypot Bank against a 0.35 m `stepHeight` — the door of a
+ * building whose stoop looked, from outside, perfectly reasonable.
+ *
+ * Making the threshold tread zero fixes that everywhere at once and makes the flat
+ * case and the graded case the same code path: `treads` is now never empty, and
+ * whatever the hill does, the doorway itself is floored at floor level.
+ */
+const THRESHOLD_RUN = 0.55;
+/**
+ * How far past a tread's outer edge the ground beneath it is sampled.
+ *
+ * The handover from terrain to a tread is a LINE, not a ramp: `floorHeight` gives
+ * the capsule a box the instant its centre point crosses into the box's XZ rect.
+ * So the ground that decides whether the last step is climbable is the ground at
+ * that line, and a probe placed a comfortable half-metre further out reads the
+ * hillside the stair is standing on instead. Getting this wrong is not academic —
+ * cutting treads against ground 0.42 out while the step is actually taken at the
+ * edge left Cloudcup Cafe with a 0.68 m drop off a stoop that had been declared
+ * finished.
+ *
+ * Exported because `InteriorKit`'s `doorStep` diagnostic has to measure at the
+ * same line the stair was cut against, or it grades the stair on a different exam.
+ */
+export const STOOP_LIP_PROBE = 0.02;
 const SHOPFRONT_SILL = 1.0;
 const SHOPFRONT_HEAD = 2.6;
 /** Colliders are laid as overlapping circles along each wall run. */
@@ -638,41 +762,49 @@ function addDoorProps(
   layout: FrontLayout,
   accent: number,
   trim: number,
+  standoff = 0,
+  baseY = 0,
 ): void {
   const { width, depth } = spec.footprint;
-  const zFront = depth / 2 + 0.75;
+  // Clear of the stoop, and standing on whatever level the stoop lands at. Both
+  // are 0 on a flat plot; on a graded one, leaving them where they were put the
+  // bench and the A-board inside the bottom two steps.
+  const zFront = depth / 2 + 0.75 + standoff;
   const left = layout.doorCentre - layout.doorWidth / 2 - 0.9;
   const right = Math.min(width / 2 - 0.6, layout.doorCentre + layout.doorWidth / 2 + 0.9);
+  /** `at`, with the stoop's landing height folded in. Props are base-anchored. */
+  const on = (x: number, y: number, z: number, yaw?: number): THREE.Matrix4 =>
+    at(x, baseY + y, z, yaw);
 
   const flowerBucket = (x: number, hue: number): void => {
-    parts.add(lathe([[0.0, 0], [0.3, 0], [0.34, 0.5], [0.3, 0.56], [0.0, 0.56]], 8), trim, at(x, 0, zFront));
-    parts.add(dome(0.34, 0.44, 8), hue, at(x, 0.5, zFront));
+    parts.add(lathe([[0.0, 0], [0.3, 0], [0.34, 0.5], [0.3, 0.56], [0.0, 0.56]], 8), trim, on(x, 0, zFront));
+    parts.add(dome(0.34, 0.44, 8), hue, on(x, 0.5, zFront));
   };
   const crate = (x: number, y: number, hue: number): void => {
-    parts.add(chamferBox(0.85, 0.5, 0.7), hue, at(x, y, zFront));
+    parts.add(chamferBox(0.85, 0.5, 0.7), hue, on(x, y, zFront));
   };
   const aBoard = (x: number): void => {
-    parts.add(chamferBox(0.9, 1.05, 0.16), trim, at(x, 0, zFront, 0.22));
-    parts.add(chamferBox(0.9, 1.05, 0.16), trim, at(x, 0, zFront + 0.34, -0.22));
-    parts.add(chamferBox(0.68, 0.4, 0.08), accent, at(x, 0.45, zFront - 0.04, 0.22));
+    parts.add(chamferBox(0.9, 1.05, 0.16), trim, on(x, 0, zFront, 0.22));
+    parts.add(chamferBox(0.9, 1.05, 0.16), trim, on(x, 0, zFront + 0.34, -0.22));
+    parts.add(chamferBox(0.68, 0.4, 0.08), accent, on(x, 0.45, zFront - 0.04, 0.22));
   };
   const bench = (x: number): void => {
-    parts.add(chamferBox(1.7, 0.14, 0.5), PALETTE.toffee, at(x, 0.44, zFront));
-    parts.add(chamferBox(1.7, 0.36, 0.12), PALETTE.toffee, at(x, 0.58, zFront - 0.2));
+    parts.add(chamferBox(1.7, 0.14, 0.5), PALETTE.toffee, on(x, 0.44, zFront));
+    parts.add(chamferBox(1.7, 0.36, 0.12), PALETTE.toffee, on(x, 0.58, zFront - 0.2));
     for (const side of [-0.7, 0.7]) {
-      parts.add(post(0.09, 0.07, 0.44, 6), trim, at(x + side, 0, zFront - 0.16));
-      parts.add(post(0.09, 0.07, 0.44, 6), trim, at(x + side, 0, zFront + 0.18));
+      parts.add(post(0.09, 0.07, 0.44, 6), trim, on(x + side, 0, zFront - 0.16));
+      parts.add(post(0.09, 0.07, 0.44, 6), trim, on(x + side, 0, zFront + 0.18));
     }
   };
   const lamp = (x: number): void => {
-    parts.add(post(0.16, 0.1, 3.1, 8), PALETTE.espresso, at(x, 0, zFront));
-    parts.add(cone(0.36, 0.42, 8), accent, at(x, 3.05, zFront));
-    parts.add(dome(0.2, 0.22, 8), PALETTE.butter, at(x, 2.94, zFront));
+    parts.add(post(0.16, 0.1, 3.1, 8), PALETTE.espresso, on(x, 0, zFront));
+    parts.add(cone(0.36, 0.42, 8), accent, on(x, 3.05, zFront));
+    parts.add(dome(0.2, 0.22, 8), PALETTE.butter, on(x, 2.94, zFront));
   };
   const planter = (x: number): void => {
-    parts.add(chamferBox(1.1, 0.5, 0.7, { corner: 0.18 }), PALETTE.warmSand, at(x, 0, zFront));
-    parts.add(dome(0.42, 0.5, 8), PALETTE.deepLeaf, at(x - 0.24, 0.46, zFront));
-    parts.add(dome(0.3, 0.36, 8), PALETTE.cuteGrass, at(x + 0.26, 0.46, zFront));
+    parts.add(chamferBox(1.1, 0.5, 0.7, { corner: 0.18 }), PALETTE.warmSand, on(x, 0, zFront));
+    parts.add(dome(0.42, 0.5, 8), PALETTE.deepLeaf, on(x - 0.24, 0.46, zFront));
+    parts.add(dome(0.3, 0.36, 8), PALETTE.cuteGrass, on(x + 0.26, 0.46, zFront));
   };
 
   switch (spec.kind) {
@@ -695,8 +827,8 @@ function addDoorProps(
       break;
     case 'icecream':
       aBoard(left);
-      parts.add(post(0.12, 0.1, 2.2, 8), trim, at(right, 0, zFront));
-      parts.add(cone(1.05, 0.9, 10), accent, at(right, 2.05, zFront));
+      parts.add(post(0.12, 0.1, 2.2, 8), trim, on(right, 0, zFront));
+      parts.add(cone(1.05, 0.9, 10), accent, on(right, 2.05, zFront));
       break;
     case 'school':
     case 'library':
@@ -727,15 +859,82 @@ function addDoorProps(
   }
 }
 
-function addPlinth(parts: PartBuilder, spec: VenueSpec, trim: number): void {
+/**
+ * The plinth, plus however much foundation this particular plot needs.
+ *
+ * `foundation` is extra depth added *below* the plinth, never above it, so the
+ * 2 cm of plinth that shows on flat ground shows exactly the same on a slope —
+ * on level plots `foundation` is 0 and this is the geometry it always was. On a
+ * fall it is the difference between a building standing on a hillside and a
+ * building hovering over one: lifting a venue clear of its own uphill ground
+ * (see `placeVenues`) is also how far it then floats above its downhill ground,
+ * and the hole that opens under the low corner is a straight view into the void.
+ * Costs nothing to make a box taller.
+ */
+function addPlinth(
+  parts: PartBuilder,
+  spec: VenueSpec,
+  layout: FrontLayout,
+  trim: number,
+  foundation = 0,
+  treads: readonly number[] = [FLOOR_TOP],
+): void {
   const { width, depth } = spec.footprint;
+  const height = PLINTH + Math.max(0, foundation);
   parts.add(
-    chamferBox(width + 0.6, PLINTH, depth + 0.6, { corner: 0.25 }),
+    chamferBox(width + 0.6, height, depth + 0.6, { corner: 0.25 }),
     trim,
-    at(0, -PLINTH + 0.02, 0),
+    at(0, -height + 0.02, 0),
   );
-  // Doorstep, so the entrance has a threshold instead of a floating hole.
-  parts.add(chamferBox(2.6, 0.16, 1.1, { corner: 0.2 }), trim, at(0, 0, depth / 2 + 0.55));
+
+  // The stoop goes under the DOOR, which is not the middle of the building:
+  // `frontLayout` pushes the door off-centre so the shopfront gets the wider
+  // half. Pinned at x = 0 it used to land under the glazing on every venue with
+  // a shopfront — a step slab in front of the window and a bare drop at the door.
+  const doorCentre = stoopCentreFor(layout);
+
+  // A stepped mass, not a flight of slabs: every tread reaches back under the
+  // wall and down past the plinth's foot, so each one is a solid block with only
+  // its top face showing and there is never daylight under the stair. On a flat
+  // plot there is exactly one of them and it is the threshold slab that has
+  // always been here — just squarer, and now something you can stand on.
+  const stoopWidth = stoopWidthFor(layout);
+  treads.forEach((top, index) => {
+    const outer = depth / 2 + treadOuter(index);
+    const run = outer + STOOP_UNDERLAP - depth / 2;
+    const bottom = Math.min(-height + 0.02, top) - 0.5;
+    parts.add(
+      chamferBox(stoopWidth, top - bottom, run, { corner: 0.14 }),
+      trim,
+      at(doorCentre, bottom, outer - run / 2),
+    );
+  });
+}
+
+/**
+ * How far tread `index` projects past the front wall plane, in metres.
+ *
+ * The one place the stair's plan is written down. Called by the geometry, by the
+ * colliders and by the grading pass that decides how many treads there are — if
+ * any two of those disagreed by so much as a centimetre the result would be a
+ * step you can see and fall through, which is worse than no step at all.
+ */
+function treadOuter(index: number): number {
+  return THRESHOLD_RUN + index * STOOP_RUN;
+}
+
+/**
+ * How wide the entrance stoop is, door width plus a shoulder each side.
+ *
+ * Shared by the geometry and the colliders, for the same reason as `treadOuter`.
+ */
+function stoopWidthFor(layout: FrontLayout): number {
+  return Math.max(2.6, layout.doorWidth + 0.9);
+}
+
+/** Where along the frontage the stoop sits. Centred when there is no shopfront. */
+function stoopCentreFor(layout: FrontLayout): number {
+  return layout.shopWidth > 0 ? layout.doorCentre : 0;
 }
 
 /** Wall-run colliders with a genuine gap at the door. */
@@ -802,7 +1001,11 @@ function shellAnchors(spec: VenueSpec, layout: FrontLayout): AnchorPoint[] {
  * Builds one venue shell in local space: floor centre at the origin, front wall
  * facing **+Z**, floor at y = 0.
  */
-export function buildVenueShell(spec: VenueSpec): VenueShellOutput {
+export function buildVenueShell(
+  spec: VenueSpec,
+  foundation = 0,
+  treads: readonly number[] = [FLOOR_TOP],
+): VenueShellOutput {
   const body = PALETTE[spec.palette.body];
   const trim = PALETTE[spec.palette.trim];
   const roofColor = PALETTE[spec.palette.roof];
@@ -810,29 +1013,114 @@ export function buildVenueShell(spec: VenueSpec): VenueShellOutput {
   const layout = frontLayout(spec);
 
   const exterior = new PartBuilder(`venue-${spec.id}`);
-  addPlinth(exterior, spec, trim);
+  addPlinth(exterior, spec, layout, trim, foundation, treads);
   addSidesAndBack(exterior, spec, body, trim);
   addFront(exterior, spec, layout, body, trim, accent);
   addWindows(exterior, spec, trim);
   addRoof(exterior, spec, roofColor, trim);
   addAwning(exterior, spec, layout, accent);
   addSignage(exterior, spec, layout, accent, trim);
-  addDoorProps(exterior, spec, layout, accent, trim);
+  addDoorProps(
+    exterior,
+    spec,
+    layout,
+    accent,
+    trim,
+    // Props stand clear of the bottom tread and on the level it lands at, both
+    // expressed as a DELTA from the threshold-only case — so a flat plot passes
+    // (0, 0) and the bench, the A-board and the flower buckets sit exactly where
+    // they always have. Only a graded venue moves them, and only outward and
+    // down, which is where its pavement went.
+    treadOuter(treads.length - 1) - THRESHOLD_RUN,
+    (treads[treads.length - 1] ?? FLOOR_TOP) - FLOOR_TOP,
+  );
 
-  // Interior shell: a bright floor and a skirting wash, kept separate from the
-  // exterior so a future lighting pass can treat inside and outside differently.
+  // Interior shell: the room you actually stand in.
+  //
+  // This used to be four surfaces within two L* of each other — warmSand floor,
+  // cloudCream inlay, cloudCream skirting, and the cloudCream *exterior* body
+  // seen from the inside. Under a hemisphere light, with no AO anywhere in the
+  // renderer and a sun that never reaches indoors, every one of them got the
+  // identical indirect term: a white void with no corner line, no contact shadow
+  // and no floor.
+  //
+  // The fix is entirely albedo, because albedo is the only lever an interior has.
+  // Every tone is pushed below `GRADE_FLATTENS_ABOVE` (see primitives.ts) so the
+  // cute grade cannot clamp them all back to the same white, and the wall is
+  // banded — dark skirting, mid dado, light above — so the eye gets a horizontal
+  // scale cue and a fake contact shadow where the wall meets the floor.
   const { width, depth } = spec.footprint;
   const innerW = width - WALL * 2;
   const innerD = depth - WALL * 2;
   const inner = new PartBuilder(`venue-${spec.id}-inner`);
-  inner.add(chamferBox(innerW, 0.12, innerD, { chamfer: 0.04 }), PALETTE.warmSand, at(0, 0.01, 0));
-  inner.add(chamferBox(innerW - 0.5, 0.06, innerD - 0.5, { chamfer: 0.03 }), trim, at(0, 0.13, 0));
-  for (const [w, d, x, z] of [
-    [innerW, 0.1, 0, -innerD / 2 + 0.05],
-    [0.1, innerD, -innerW / 2 + 0.05, 0],
-    [0.1, innerD, innerW / 2 - 0.05, 0],
-  ] as const) {
-    inner.add(chamferBox(w, 0.22, d, { chamfer: 0.04 }), PALETTE.cloudCream, at(x, 0.12, z));
+
+  // Four steps of value, darkest at the floor line. The accent and body are both
+  // pulled toward a neutral before being darkened: `shade` alone sends butter
+  // yellow to olive once the grade's 1.45 saturation boost gets hold of it.
+  // The venue's accent is deliberately kept OFF the two big surfaces.
+  //
+  // Measured: a dado authored `#A68E5B` from butter renders `#DFDA00` — the blue
+  // channel goes to literally zero and the hue swings from orange into lime. Any
+  // saturated hue does this, and the accents are all saturated by design, so a
+  // wall-sized field of one is a coin flip on whether the room comes out
+  // fluorescent. The accent goes on the 7 cm rail instead, where lurid reads as
+  // cheerful piping rather than as a broken room, and the dado takes a fixed warm
+  // brown that renders the same in all twenty venues.
+  const floorField = interiorTone(PALETTE.biscuitTan, 0.92, 0.16);
+  const floorFieldAlt = interiorTone(PALETTE.biscuitTan, 0.83, 0.16);
+  const floorBorder = interiorTone(PALETTE.toffee, 0.84, 0.16);
+  const skirtTone = interiorTone(PALETTE.toffee, 0.56, 0.18);
+  const dadoTone = interiorTone(PALETTE.toffee, 0.95, 0.25);
+  const railTone = interiorTone(accent, 0.78, 0.45);
+  const wallTone = interiorTone(body, 0.78, 0.45);
+
+  // The slab is the BORDER and the inlay is the field, so the room reads as a
+  // rug inside a frame. The inlay is also load-bearing geometry: it used to be
+  // 0.06 proud, which put the walking surface at 0.19 while everything else in
+  // the building measured from 0 — the step is what sank every chair. 0.03 lands
+  // its top on FLOOR_TOP, which furniture and the walk collider both key off.
+  inner.add(chamferBox(innerW, 0.12, innerD, { chamfer: 0.04 }), floorBorder, at(0, 0.01, 0));
+
+  // Planks, not one slab. A single flat rectangle the size of a room has no scale
+  // in it at all — the town hall floor read as a bounce castle — and the cheapest
+  // way to give a floor scale is a repeating line. Laid with a 5 cm gap so the
+  // darker slab underneath shows through as a grout line, which is free line work.
+  //
+  // Strips rather than a checker on purpose: `chamferBox` is a four-ring loft at
+  // ~28 triangles whatever its chamfer, so a tiled floor is 40+ boxes a room and
+  // ~22 k triangles across the twenty venues — a third of the whole district for
+  // a pattern that a strip does just as well.
+  const fieldW = innerW - 0.5;
+  const fieldD = innerD - 0.5;
+  const planks = Math.max(3, Math.min(9, Math.round(fieldW / 1.15)));
+  const plankW = fieldW / planks;
+  for (let i = 0; i < planks; i += 1) {
+    inner.add(
+      chamferBox(plankW - 0.05, 0.03, fieldD, { chamfer: 0.012 }),
+      i % 2 === 0 ? floorField : floorFieldAlt,
+      at(-fieldW / 2 + plankW * (i + 0.5), 0.13, 0),
+    );
+  }
+
+  // Three walls get lined: back and both sides. The front is door and shopfront
+  // glass, and a liner across it would brick up the opening you walk in through.
+  // Each band is a plain box — no chamfer — because these are flat wall panels
+  // seen edge-on, and the loft rings would triple the shell's triangle count for
+  // a bevel nobody can see.
+  // The rail is the thin one, and it is the point of the whole stack: two tones
+  // meeting edge to edge still read as a gradient under an unoccluded hemisphere,
+  // where a proud lip catches a different normal and draws an actual line.
+  const bands: readonly (readonly [y: number, h: number, t: number, color: number])[] = [
+    [FLOOR_TOP, 0.34, 0.11, skirtTone],
+    [FLOOR_TOP + 0.34, 0.72, 0.07, dadoTone],
+    [FLOOR_TOP + 1.06, 0.07, 0.12, railTone],
+    [FLOOR_TOP + 1.13, CLEAR_HEIGHT - FLOOR_TOP - 1.13, 0.05, wallTone],
+  ];
+  for (const [y, h, t, color] of bands) {
+    inner.add(chamferBox(innerW, h, t), color, at(0, y, -innerD / 2 + t / 2));
+    for (const side of [-1, 1]) {
+      inner.add(chamferBox(t, h, innerD), color, at(side * (innerW / 2 - t / 2), y, 0));
+    }
   }
 
   const ceilingParts = new PartBuilder(`venue-${spec.id}-ceiling`);
@@ -882,6 +1170,112 @@ export type VenuePlacement = {
   readonly shell: VenueShellOutput;
   readonly matrix: THREE.Matrix4;
 };
+
+/** Probe resolution per axis for `gradeVenue`. Odd, so the plot centre is sampled. */
+const GRADE_PROBE = 7;
+
+/**
+ * Sits one venue on its plot: how far to lift it, and how much foundation that costs.
+ *
+ * Every venue used to be pinned to the ground height at the centre of its plot,
+ * which is right only if the plot is level. It rarely is — the worst measured
+ * footprint falls 1.08 m from its high corner to its low one — and a flat floor
+ * slab pinned to the *average* of a slope has terrain standing proud of it on
+ * the uphill half. That renders as a wedge of open-world grass lying across the
+ * inside of the room with the near chair legs buried in it, and no amount of
+ * interior lighting or palette work touches it, because the thing you are
+ * looking at is the hillside, seen from inside the building.
+ *
+ * Physics never noticed: the floor collider carries `NoTerrain`, so the player
+ * has always walked on a level floor through the middle of a hill.
+ *
+ * `lift` raises the building until its floor clears its own highest ground.
+ * `foundation` then pays for that lift plus the plot's natural fall, so the low
+ * corner still meets earth instead of hanging over a gap. Both are 0 on level
+ * ground, which is what keeps flat plots byte-identical to before.
+ *
+ * `treads` is the bill for the other two. Raising a building to keep the hill
+ * out of its front room is also exactly how far its front door then stands above
+ * the pavement, and the motor climbs 0.35 — so this pass is not finished until
+ * it has cut a stair back down. Measured across town the worst door was already
+ * 0.51 above its own apron BEFORE any lift existed, which means Cloudcup Cafe
+ * has been unenterable on foot for as long as the district has had hills on it.
+ */
+function gradeVenue(
+  spec: VenueSpec,
+  x: number,
+  z: number,
+  yaw: number,
+  innerHalfX: number,
+  innerHalfZ: number,
+  groundAt: (x: number, z: number) => number,
+): { lift: number; foundation: number; treads: number[]; doorCentre: number; width: number } {
+  const cos = Math.cos(yaw);
+  const sin = Math.sin(yaw);
+  const probe = (hx: number, hz: number): { high: number; low: number } => {
+    let high = -Infinity;
+    let low = Infinity;
+    for (let j = 0; j < GRADE_PROBE; j += 1) {
+      const lz = -hz + (2 * hz * j) / (GRADE_PROBE - 1);
+      for (let i = 0; i < GRADE_PROBE; i += 1) {
+        const lx = -hx + (2 * hx * i) / (GRADE_PROBE - 1);
+        const y = groundAt(x + lx * cos + lz * sin, z - lx * sin + lz * cos);
+        if (y > high) high = y;
+        if (y < low) low = y;
+      }
+    }
+    return { high, low };
+  };
+
+  const natural = groundAt(x, z);
+  // The room, not the footprint: ground under the walls is hidden by the walls,
+  // and probing it would lift the building for relief nobody can see.
+  const room = probe(innerHalfX, innerHalfZ);
+  const lift = Math.max(0, room.high - (natural + FLOOR_TOP));
+
+  // The plinth oversails the footprint by 0.3 a side, so the foundation has to
+  // reach the lowest ground under *that* rectangle, not under the walls.
+  const skirt = probe(spec.footprint.width / 2 + 0.3, spec.footprint.depth / 2 + 0.3);
+  const foundation = Math.max(0, natural + lift - skirt.low - PLINTH);
+
+  // The stair down to the pavement. Local y = 0 is the shell's origin, which
+  // sits at `natural + lift`, so the ground under a point of the stoop is
+  // `groundAt(...) - originY`.
+  //
+  // Tread zero is the threshold and is unconditional — it is the landing at
+  // floor level that bridges the bare strip of doorway between the room's slab
+  // and the world. Everything after it is hill, cut one riser at a time, and the
+  // loop stops the moment the ground at the last tread's own edge is within one
+  // step of it. On a flat plot that is true on the first iteration, so `treads`
+  // comes back as the single threshold and the geometry is what it always was.
+  //
+  // The test point is the edge of the tread you are ALREADY on, not of the one
+  // being considered: that is the line the player actually steps off (see
+  // `STOOP_LIP_PROBE`). Testing the next tread's edge instead asks whether the
+  // ground half a metre further out is close enough, and happily stops a stair
+  // one riser above a hole.
+  const layout = frontLayout(spec);
+  const doorCentre = stoopCentreFor(layout);
+  const originY = natural + lift;
+  /** Ground under the lip of tread `index`, relative to the shell's origin. */
+  const lipGround = (index: number): number => {
+    const outer = spec.footprint.depth / 2 + treadOuter(index) + STOOP_LIP_PROBE;
+    return (
+      groundAt(x + doorCentre * cos + outer * sin, z - doorCentre * sin + outer * cos) - originY
+    );
+  };
+  const treads: number[] = [FLOOR_TOP];
+  for (let i = 1; i <= STOOP_MAX_TREADS; i += 1) {
+    const above = treads[i - 1];
+    if (above - lipGround(i - 1) <= STOOP_RISE) break;
+    // Clamped to the ground under its own lip so the last tread lands ON the
+    // pavement rather than hanging one riser over it, and never above the tread
+    // it hangs off — a stoop only ever goes down.
+    treads.push(Math.min(above, Math.max(lipGround(i), above - STOOP_RISE)));
+  }
+
+  return { lift, foundation, treads, doorCentre, width: stoopWidthFor(layout) };
+}
 
 function rotate(x: number, z: number, yaw: number): Vec2 {
   const c = Math.cos(yaw);
@@ -956,7 +1350,13 @@ class Registry implements VenueRegistry {
 export function placeVenues(
   slots: readonly VenueSlot[],
   rng: Rng,
+  groundAt?: (x: number, z: number) => number,
 ): { registry: VenueRegistry; placements: VenuePlacement[]; triangles: number; unplaced: string[] } {
+  // Default to dead flat rather than importing the world's heightfield: the unit
+  // tests place venues with no terrain at all, and a flat world grades to a lift
+  // of 0 and a foundation of 0 — exactly the geometry this module shipped before
+  // grading existed. Callers with real ground pass it in.
+  const ground = groundAt ?? ((): number => 0);
   const ordered = [...slots].sort((a, b) => a.rank - b.rank);
   const taken = new Set<number>();
   const placements: VenuePlacement[] = [];
@@ -992,11 +1392,10 @@ export function placeVenues(
     }
     taken.add(index);
     const slot = ordered[index];
-    const shell = buildVenueShell(spec);
-    triangles += shell.triangles;
-
     // A little deterministic wobble so the row is not machine-perfect. Drawn from
-    // the seeded stream, never Math.random.
+    // the seeded stream, never Math.random. Drawn before the shell is built
+    // because the grading pass below needs the final yaw, and `buildVenueShell`
+    // takes no rng — so moving the draw up leaves the stream untouched.
     const wobble = (rng() - 0.5) * 0.16;
     const yaw = slot.yaw + wobble;
 
@@ -1006,16 +1405,40 @@ export function placeVenues(
       return { x: slot.x + lx * c + lz * s, z: slot.z - lx * s + lz * c };
     };
 
-    const doorAnchor = shell.anchors.find((a) => a.kind === 'door');
-    const doorWorld = toWorld(doorAnchor?.x ?? 0, doorAnchor?.z ?? spec.footprint.depth / 2 + 1.4);
     const innerHalfX = spec.footprint.width / 2 - WALL - 0.05;
     const innerHalfZ = spec.footprint.depth / 2 - WALL - 0.05;
+
+    const grade = gradeVenue(spec, slot.x, slot.z, yaw, innerHalfX, innerHalfZ, ground);
+    const shell = buildVenueShell(spec, grade.foundation, grade.treads);
+    triangles += shell.triangles;
+
+    const doorAnchor = shell.anchors.find((a) => a.kind === 'door');
+    const doorWorld = toWorld(doorAnchor?.x ?? 0, doorAnchor?.z ?? spec.footprint.depth / 2 + 1.4);
+
+    // Same numbers `addPlinth` drew the stair from, lifted into world space —
+    // the boxes you stand on ARE the boxes you can see.
+    const originY = ground(slot.x, slot.z) + grade.lift;
+    const stoop: StoopTread[] = grade.treads.map((top, index) => {
+      const outer = spec.footprint.depth / 2 + treadOuter(index);
+      const run = outer + STOOP_UNDERLAP - spec.footprint.depth / 2;
+      const centre = toWorld(grade.doorCentre, outer - run / 2);
+      return {
+        x: centre.x,
+        z: centre.z,
+        y: originY + top,
+        halfWidth: grade.width / 2,
+        halfDepth: run / 2,
+        yaw,
+      };
+    });
 
     const placed: PlacedVenue = {
       spec,
       origin: { x: slot.x, z: slot.z },
       yaw,
       doorApron: { x: doorWorld.x, z: doorWorld.z, yaw: yaw + Math.PI },
+      lift: grade.lift,
+      stoop,
       roomBounds: new THREE.Box3(
         new THREE.Vector3(-innerHalfX, 0, -innerHalfZ),
         new THREE.Vector3(innerHalfX, CLEAR_HEIGHT, innerHalfZ),

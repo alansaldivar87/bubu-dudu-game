@@ -744,6 +744,18 @@ Original text, kept for history:
 | Squirrels | tree-base ↔ trunk loop |
 | Butterflies / fireflies | butterflies at noon, fireflies at dusk, instanced billboards, ≤ 200 |
 | Rule | animals use the same toon ramp and espresso line as the characters. An animal rendered with world materials will read as a prop |
+| Rule | **wild animals are outdoors only.** Every row above is scenery for streets, parks and meadow — none of it belongs in a room the player walks into. Enforced and tested; the normative statement is WORLD_STANDARDS §7.3.1 |
+
+**A wild animal indoors is not a cute accident, it is a broken wall.** The whole
+read of a venue interior is "I came in from outside", and a butterfly bobbing over
+the town hall's reception desk says the room has no walls — which, to the layer that
+placed it, it did not. The same fault once grew meadow grass through the floorboards.
+
+If a room genuinely wants an animal in it — a shop cat asleep on the counter, a
+patient at the vet, a caged bird — that animal is **not wildlife**. It is a prop or
+an NPC, placed by the venue that owns the room, sitting where the designer put it,
+and it does not go through `CritterSystem`. That is the difference between an animal
+that belongs there and one that got in.
 
 ### 10.4 Blink (one blink for the whole cast)
 

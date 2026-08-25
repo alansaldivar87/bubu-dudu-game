@@ -210,6 +210,16 @@ class BakedColliderWorld implements ColliderWorld {
 
   private readonly dynamic: number[] = [];
   private readonly isDynamic: boolean[] = [];
+  /**
+   * Dead DYNAMIC slots, ready to be refilled.
+   *
+   * Streaming interiors build and evict for as long as the session runs, so
+   * "append and mark dead" is not an option here the way it is for the static
+   * set: `query` walks `dynamic` linearly on every single sweep, and a leaked
+   * handle would sit in that walk forever. Statics are never freed (the grid is
+   * baked around them), so only dynamics need the list.
+   */
+  private readonly freeDynamic: number[] = [];
   private readonly triggers: (TriggerVolume | null)[] = [];
   private readonly residents: Set<ActorId>[] = [];
 
@@ -247,6 +257,13 @@ class BakedColliderWorld implements ColliderWorld {
   }
 
   addDynamic(c: Collider): number {
+    const recycled = this.freeDynamic.pop();
+    if (recycled !== undefined) {
+      this.write(recycled, c);
+      this.alive[recycled] = true;
+      this.dynamic.push(recycled);
+      return recycled;
+    }
     const handle = this.push(c);
     this.dynamic.push(handle);
     this.isDynamic[handle] = true;
@@ -336,7 +353,12 @@ class BakedColliderWorld implements ColliderWorld {
 
   remove(handle: number): void {
     if (handle < 0 || handle >= this.alive.length) return;
+    if (!this.alive[handle]) return;
     this.alive[handle] = false;
+    if (!this.isDynamic[handle]) return;
+    const slot = this.dynamic.indexOf(handle);
+    if (slot >= 0) this.dynamic.splice(slot, 1);
+    this.freeDynamic.push(handle);
   }
 
   bake(): void {
@@ -588,44 +610,59 @@ class BakedColliderWorld implements ColliderWorld {
 
   private push(c: Collider): number {
     const index = this.kindOf.length;
+    this.kindOf.push(0);
+    this.cx.push(0);
+    this.cy.push(0);
+    this.cz.push(0);
+    this.hx.push(0);
+    this.hy.push(0);
+    this.hz.push(0);
+    this.cosYaw.push(1);
+    this.sinYaw.push(0);
+    this.flags.push(0);
+    this.minX.push(0);
+    this.maxX.push(0);
+    this.minZ.push(0);
+    this.maxZ.push(0);
+    this.alive.push(true);
+    this.isDynamic.push(false);
+    this.write(index, c);
+    return index;
+  }
+
+  /** Overwrites one slot in place. Shared by first insert and slot recycling. */
+  private write(index: number, c: Collider): void {
     if (c.kind === 'box') {
       const cos = Math.cos(c.yaw);
       const sin = Math.sin(c.yaw);
-      this.kindOf.push(0);
-      this.cx.push(c.cx);
-      this.cy.push(c.cy);
-      this.cz.push(c.cz);
-      this.hx.push(c.hx);
-      this.hy.push(c.hy);
-      this.hz.push(c.hz);
-      this.cosYaw.push(cos);
-      this.sinYaw.push(sin);
-      this.flags.push(c.flags);
+      this.kindOf[index] = 0;
+      this.hx[index] = c.hx;
+      this.hy[index] = c.hy;
+      this.hz[index] = c.hz;
+      this.cosYaw[index] = cos;
+      this.sinYaw[index] = sin;
       const ax = Math.abs(c.hx * cos) + Math.abs(c.hz * sin);
       const az = Math.abs(c.hx * sin) + Math.abs(c.hz * cos);
-      this.minX.push(c.cx - ax);
-      this.maxX.push(c.cx + ax);
-      this.minZ.push(c.cz - az);
-      this.maxZ.push(c.cz + az);
+      this.minX[index] = c.cx - ax;
+      this.maxX[index] = c.cx + ax;
+      this.minZ[index] = c.cz - az;
+      this.maxZ[index] = c.cz + az;
     } else {
-      this.kindOf.push(1);
-      this.cx.push(c.cx);
-      this.cy.push(c.cy);
-      this.cz.push(c.cz);
-      this.hx.push(c.radius);
-      this.hy.push(c.height / 2);
-      this.hz.push(c.radius);
-      this.cosYaw.push(1);
-      this.sinYaw.push(0);
-      this.flags.push(c.flags);
-      this.minX.push(c.cx - c.radius);
-      this.maxX.push(c.cx + c.radius);
-      this.minZ.push(c.cz - c.radius);
-      this.maxZ.push(c.cz + c.radius);
+      this.kindOf[index] = 1;
+      this.hx[index] = c.radius;
+      this.hy[index] = c.height / 2;
+      this.hz[index] = c.radius;
+      this.cosYaw[index] = 1;
+      this.sinYaw[index] = 0;
+      this.minX[index] = c.cx - c.radius;
+      this.maxX[index] = c.cx + c.radius;
+      this.minZ[index] = c.cz - c.radius;
+      this.maxZ[index] = c.cz + c.radius;
     }
-    this.alive.push(true);
-    this.isDynamic.push(false);
-    return index;
+    this.cx[index] = c.cx;
+    this.cy[index] = c.cy;
+    this.cz[index] = c.cz;
+    this.flags[index] = c.flags;
   }
 }
 

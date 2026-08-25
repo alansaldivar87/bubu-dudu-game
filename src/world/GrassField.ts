@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { isMobileViewport } from '../core/device';
 import { createSeededRandom } from '../utils/random';
 import { applyCuteGrade } from './AssetLibrary';
+import { insideBuilding } from './BuildingFootprints';
 import { clamp01 } from './noise';
 import type { Terrain } from './Terrain';
 import { WORLD, drynessAt } from './worldMap';
@@ -176,6 +177,16 @@ export type GrassStats = {
   drawCalls: number;
   triangles: number;
   density: number;
+  /**
+   * Blades the building gate refused on the last rebuild of each resident ring.
+   *
+   * Published because the alternative is inferring it: a capture that shows grass
+   * indoors and a capture that shows a room the meadow never reached look the
+   * same from the outside, and the instance count alone cannot tell them apart.
+   * Zero here while `footprints` is non-zero means the gate ran against an empty
+   * registry — the ordering bug this whole module exists to prevent.
+   */
+  blockedByBuilding: number;
 };
 
 export type GrassField = {
@@ -189,6 +200,17 @@ export type GrassField = {
    * from the last one, and a flaky baseline is worse than a still meadow.
    */
   update(focus: THREE.Vector3, context?: GrassUpdateContext): void;
+  /**
+   * Marks every ring stale so the next `update` re-lays it.
+   *
+   * Needed because the field is seeded in the `Terrain` constructor, which runs
+   * before a single building exists — the rings built at that moment cannot know
+   * about a town hall that has not been placed yet, and `refresh` skips any ring
+   * whose focus has not drifted past its rebuild distance. Without this, the
+   * blades planted through the floor at world-build time stay there for as long
+   * as the player never walks far enough away to trigger a natural rebuild.
+   */
+  invalidate(): void;
   getStats(): GrassStats;
   dispose(): void;
 };
@@ -207,6 +229,8 @@ type Ring = {
   built: boolean;
   count: number;
   cells: number;
+  /** Candidates `insideBuilding` rejected the last time this ring was filled. */
+  blocked: number;
 };
 
 /**
@@ -547,6 +571,7 @@ export function buildGrassField(terrain: Terrain, options: GrassFieldOptions = {
       built: false,
       count: 0,
       cells: 0,
+      blocked: 0,
     });
   }
 
@@ -612,6 +637,7 @@ export function buildGrassField(terrain: Terrain, options: GrassFieldOptions = {
 
     let count = 0;
     let cells = 0;
+    let blocked = 0;
 
     outer: for (let cj = minJ; cj <= maxJ; cj += 1) {
       for (let ci = minI; ci <= maxI; ci += 1) {
@@ -646,6 +672,16 @@ export function buildGrassField(terrain: Terrain, options: GrassFieldOptions = {
           const bendRoll = random();
           const bloomRoll = random();
           const bloomIndexRoll = random();
+
+          // The meadow has no city gate of any kind — it reads the splat mask and
+          // nothing else — which is why it, not the scatter layers, was the blade
+          // growing through the town hall floor. Placed after every roll is drawn
+          // so rejecting a candidate cannot re-phase the cell and re-lay the
+          // meadow world-wide.
+          if (insideBuilding(x, z)) {
+            blocked += 1;
+            continue;
+          }
 
           const yaw = yawRoll * Math.PI * 2;
           const dry = drynessLookup(x, z);
@@ -684,6 +720,7 @@ export function buildGrassField(terrain: Terrain, options: GrassFieldOptions = {
 
     ring.count = count;
     ring.cells = cells;
+    ring.blocked = blocked;
     ring.centerX = focusX;
     ring.centerZ = focusZ;
     ring.built = true;
@@ -767,18 +804,37 @@ export function buildGrassField(terrain: Terrain, options: GrassFieldOptions = {
       if (!still) uniforms.uTime.value = context.elapsed as number;
     },
 
+    invalidate(): void {
+      for (const ring of rings) ring.built = false;
+      // Re-lay immediately at the last known focus rather than waiting for the
+      // next frame: `refresh` does at most one ring per call, and three frames of
+      // half-rebuilt meadow is a visible pop.
+      const x = hasFocus ? focusPoint.x : 0;
+      const z = hasFocus ? focusPoint.z : 0;
+      for (let i = 0; i < rings.length; i += 1) refresh(x, z);
+    },
+
     getStats(): GrassStats {
       let instances = 0;
       let triangles = 0;
       let drawCalls = 0;
       let cells = 0;
+      let blockedByBuilding = 0;
       for (const ring of rings) {
         instances += ring.count;
         triangles += ring.count * ring.trianglesPerInstance;
         cells += ring.cells;
+        blockedByBuilding += ring.blocked;
         if (ring.count > 0) drawCalls += 1;
       }
-      return { instances, visibleTiles: cells, drawCalls, triangles, density };
+      return {
+        instances,
+        visibleTiles: cells,
+        drawCalls,
+        triangles,
+        density,
+        blockedByBuilding,
+      };
     },
 
     dispose(): void {

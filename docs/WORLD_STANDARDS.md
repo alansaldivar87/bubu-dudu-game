@@ -706,7 +706,8 @@ Every new system MUST publish:
 | `world.venues` | `placed`, `enterable`, `shellTriangles` |
 | `world.interiors` | `resident`, `triangles`, `drawCalls`, `builtTotal`, `evicted` |
 | `world.npcs` | `simulated`, `rendered`, `drawCalls`, `triangles`, `tierCounts: [T0,T1,T2,T3]` |
-| `world.critters` | `alive`, `flocks`, `drawCalls`, `triangles` |
+| `world.critters` | `alive`, `birds`, `perched`, `butterflies`, `ground`, `flocks`, `drawCalls`, `triangles`, plus the §7.3.1 indoor-wildlife row below |
+| `world.critters.indoors` | Worst count of ground critters or butterflies ever caught inside a building footprint. **Gates at 0.** A high-water mark, not a live count: anything found indoors is respawned on grass in the same frame, so a live count would read 0 one frame after a leak and a test would only catch the fault by sampling the single bad frame. Birds are excluded — `insideBuilding` is a 2D query and a bird cruising at 8 gu over a 6 gu shop is outdoors; perched birds are covered at the source instead. Read beside `spawnsBlocked` / `wanderBlocked`, which count the gate's refusals: **both at 0 in a built city means the gate is not wired**, not that the town is empty |
 | `world.grass` | `instances`, `visibleTiles`, `drawCalls`, `triangles`, `density` |
 | `world.sky` | `pmremRebuilds`, `sunElevation`, `hour` |
 | `world.zoning` | `blocks`, `civic`, `commercial`, `residential`, `park`, `plots`, `commercialPlots`, `downgraded`, `violations`, `kerbBays`, `alleyBays`, `alleys`, `highwayVetoed`, `civicPromoted`, `highwayBlocked` — a pure function of the lattice, so it is published **beside** `world.city`, not inside it, and answers whether or not the kit models have streamed in |
@@ -1577,6 +1578,49 @@ and indistinguishable from flocking beyond 15.00. Only the single nearest flock
 Spawn annulus r ∈ [18.00, 55.00] around the player, despawn > 70.00. Per-kind caps:
 birds 60, butterflies 40 desktop; halved on mobile. Spawn RNG is
 `streamRng('critters', cellHash)` so a cell always yields the same critters.
+
+##### 7.3.1 Wildlife stays outdoors — NORMATIVE
+
+**No wild animal may be inside an interior space.** No butterfly in the town hall
+lobby, no rabbit behind the bakery counter, no sparrow perched on a shop's
+floorboards. This is a hard rule, not a tuning preference: the interiors are rooms
+a child walks into, and an animal standing in one has walked through a wall to get
+there. It gates at 0 and it is tested (`tests/critters.spec.ts`).
+
+The predicate is `insideBuilding` (`world/BuildingFootprints.ts`) — the same
+footprint registry the grass and scatter layers were given when blades were found
+growing through the town hall floor. Using the one query means a rabbit and a blade
+of grass agree on where the walls are; a second, private notion of "indoors" would
+drift from it within a release.
+
+Three places have to hold it, and all three are needed — the first two are the rule,
+the third is the proof:
+
+1. **Spawn.** Every candidate point is rejected if it is under a building. The splat
+   mask is no substitute: the ground under the town hall is still painted grass,
+   because the paint was laid before anything was built on it.
+2. **Wander.** Gating the spawn alone is not enough — a rabbit ranges 12.00 from
+   home and a butterfly 5.50, both further than the pavement is wide, so either
+   walks in through the wall from a legal spot on the verge. Both the chosen target
+   *and* each committed step are gated, because a straight line between two outdoor
+   points can still clip a building's corner. A refused move folds back to `home`,
+   which was chosen outdoors and is therefore always a legal retreat.
+3. **Sweep.** Every frame, before the batch is written, anything found indoors is
+   respawned and counted into `critters.indoors`. There is no way to *prove* a
+   wander rule covers every path an animal can take, so the invariant is measured
+   rather than trusted — and measured ahead of the draw, so a leak is never
+   photographed.
+
+Ground-dwelling and low-flying wildlife is bound by this. Birds in flight are not:
+`insideBuilding` is a 2D query, so gating cruise altitude against it would ban
+flying over the town. Perches are bound, because a perch is a place an animal
+stands.
+
+Any future wildlife — ducks on a pond, bees, fish, a district's signature animal —
+inherits this rule the moment it is added. If a design genuinely wants an animal
+indoors (a shop cat, a vet's patient, a caged bird), it is **not wildlife**: it is
+a prop or an NPC, it is placed by the venue that owns the room, and it does not go
+through `CritterSystem`.
 
 #### `src/world/GrassField.ts` — owner **G**
 

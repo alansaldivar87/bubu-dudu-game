@@ -27,6 +27,8 @@ import {
   type KitEntry,
 } from './BuildingCatalog';
 import { createInteriorSystem, type InteriorSystem } from './interior/InteriorKit';
+import { ColliderFlag, boxCollider, type ColliderWorld } from '../physics/ColliderWorld';
+import { registerBuildingFootprints, type FootprintSource } from './BuildingFootprints';
 import {
   doorGap,
   placeVenues,
@@ -150,6 +152,15 @@ const VENUE_OVERHANG = 2.4;
 const KIT_RESERVE_STRIDE = 6;
 /** Interiors built up front, so the town centre is furnished in a cold screenshot. */
 const EAGER_INTERIORS = 3;
+/**
+ * Vertical extent of a stoop tread's collider.
+ *
+ * Only the top face is ever read (`floorHeight` takes the highest standable top
+ * at or below the search height), so this is arbitrary — but not zero: a
+ * degenerate box is a broadphase AABB with no thickness, and the grid insert
+ * treats it as a line. 0.2 is thin enough to never reach the tread below it.
+ */
+const STOOP_COLLIDER_THICKNESS = 0.2;
 
 export type CityCollider = { x: number; z: number; radius: number };
 
@@ -165,6 +176,16 @@ export type CityDiagnostics = {
   plots: number;
   venuesPlaced: number;
   venuesUnplaced: readonly string[];
+  /**
+   * Entrance treads registered as walkable floor across the district.
+   *
+   * Never below `venuesPlaced`: every venue gets a threshold whatever the ground
+   * does, and the extras are hill. Below that count means a door somewhere opens
+   * onto the bare strip of buried terrain between the room's slab and the world,
+   * which is a hole you fall into and cannot climb out of — read it beside
+   * `interiors.doorStep`, which is the same fault expressed in metres.
+   */
+  stoopTreads: number;
   kitBuildings: number;
   /** Smallest buildable frontage the placer had to work with. */
   minFrontage: number;
@@ -394,7 +415,12 @@ class FacadeScheme {
   }
 }
 
-export function buildCity(library: AssetLibrary): CityOutput {
+/**
+ * @param physics Handed straight to the interior system so a room that streams
+ *   in after the broadphase is baked can still register its furniture. Optional
+ *   only so the district stays testable without a physics world.
+ */
+export function buildCity(library: AssetLibrary, physics: ColliderWorld | null = null): CityOutput {
   const group = new THREE.Group();
   group.name = 'city-district';
   const meshes: THREE.Mesh[] = [];
@@ -415,6 +441,7 @@ export function buildCity(library: AssetLibrary): CityOutput {
     plots: 0,
     venuesPlaced: 0,
     venuesUnplaced: [],
+    stoopTreads: 0,
     kitBuildings: 0,
     minFrontage: Infinity,
     tallest: 0,
@@ -463,7 +490,17 @@ export function buildCity(library: AssetLibrary): CityOutput {
     offered.push(slot);
   });
 
-  const venueResult = placeVenues(offered, createSeededRandom(WORLD.seed + SEED_OFFSET.venues));
+  // The SAME sampler the shells are then positioned with (`heightAt - 0.02`) and
+  // the same one the interior kit gets. Handing `gradeVenue` the raw heightfield
+  // instead put its whole grade 2 cm out — small, but it is the sort of constant
+  // offset that turns a "floor exactly clears the hill" calculation into a floor
+  // that clears it by -2 cm on the one plot where it matters.
+  const venueGround = (x: number, z: number): number => heightAt(x, z) - 0.02;
+  const venueResult = placeVenues(
+    offered,
+    createSeededRandom(WORLD.seed + SEED_OFFSET.venues),
+    venueGround,
+  );
   diagnostics.venuesPlaced = venueResult.placements.length;
   diagnostics.venuesUnplaced = venueResult.unplaced;
 
@@ -484,12 +521,39 @@ export function buildCity(library: AssetLibrary): CityOutput {
     const batch = sectors[plot.sector].venue;
     euler.set(0, placement.venue.yaw, 0);
     quaternion.setFromEuler(euler);
-    position.set(plot.x, heightAt(plot.x, plot.z) - 0.02, plot.z);
+    // `lift` is what `gradeVenue` decided this plot needs to keep its own hillside
+    // out of its front room; it is 0 on level ground. The interior kit adds the
+    // same number to its floor, so the shell and the room it contains stay welded.
+    position.set(plot.x, venueGround(plot.x, plot.z) + placement.venue.lift, plot.z);
     matrix.compose(position, quaternion, one);
     batch.add(placement.shell.exterior, matrix);
     batch.add(placement.shell.interiorShell, matrix);
 
     colliders.push(...placement.venue.colliders);
+    // The entrance stair, as something you can stand on. Static, not dynamic:
+    // the stoop is outdoor geometry that never streams, and the player is
+    // standing on it before the interior has any reason to exist.
+    //
+    // `-yaw` is not a typo. `boxCollider` rotates its local axes the standard
+    // CCW way, and `THREE.Euler(0, yaw, 0)` — which is what the shell mesh is
+    // composed with — turns the opposite way in XZ. Passing `yaw` straight
+    // through leaves the box mis-rotated by twice the venue's wobble, which is
+    // enough to hang a tread's corner out over nothing.
+    for (const tread of placement.venue.stoop) {
+      physics?.addStatic(
+        boxCollider(
+          tread.x,
+          tread.y - STOOP_COLLIDER_THICKNESS / 2,
+          tread.z,
+          tread.halfWidth,
+          STOOP_COLLIDER_THICKNESS / 2,
+          tread.halfDepth,
+          -tread.yaw,
+          ColliderFlag.Floor,
+        ),
+      );
+      diagnostics.stoopTreads += 1;
+    }
     const height = wallHeight(spec) + spec.footprint.depth * 0.18;
     diagnostics.tallest = Math.max(diagnostics.tallest, height);
     diagnostics.minFrontage = Math.min(diagnostics.minFrontage, placement.slot.frontage);
@@ -648,6 +712,21 @@ export function buildCity(library: AssetLibrary): CityOutput {
     colliders.push(...skyline.colliders);
   }
 
+  // Publish where the buildings actually landed, so the ground layers can stop
+  // planting inside them. This is the only authoritative source: zoning plots
+  // over-report (a fifth of them are never built on, and the kit model that does
+  // land is smaller than its plot), and the collider set under-reports (it is
+  // baked last and mixes in trees and rocks).
+  registerBuildingFootprints([
+    ...placedBuildings.map((placed) => ({
+      x: placed.x,
+      z: placed.z,
+      yaw: placed.yaw,
+      size: { x: placed.size.x, z: placed.size.z },
+    })),
+    ...(skyline?.footprints ?? []),
+  ]);
+
   // --- 6. Interiors -----------------------------------------------------------
 
   const interiors = createInteriorSystem(
@@ -656,6 +735,7 @@ export function buildCity(library: AssetLibrary): CityOutput {
     library.material('nature'),
     WORLD.seed + SEED_OFFSET.interiors,
     (x, z) => heightAt(x, z) - 0.02,
+    physics,
   );
 
   const nearest = [...venueResult.registry.all()]
@@ -668,8 +748,10 @@ export function buildCity(library: AssetLibrary): CityOutput {
   for (const venue of nearest) {
     const build = interiors.forceBuild(venue.spec.id);
     if (!build) continue;
+    // Colliders are NOT pushed onto the district's legacy list: the interior
+    // system already registered them with `physics` as dynamics, and pushing
+    // them here too would bake a second, sky-high copy of every table.
     meshes.push(build.furniture);
-    colliders.push(...build.colliders);
   }
   diagnostics.interiorTriangles = interiors.diagnostics.triangles;
   triangles += interiors.diagnostics.triangles;
@@ -798,9 +880,16 @@ function addStreetFurniture(
 function buildSkyline(
   library: AssetLibrary,
   random: () => number,
-): { mesh: THREE.Mesh; triangles: number; buildings: number; colliders: CityCollider[] } | null {
+): {
+  mesh: THREE.Mesh;
+  triangles: number;
+  buildings: number;
+  colliders: CityCollider[];
+  footprints: FootprintSource[];
+} | null {
   const batch = new GeometryBatch('uv');
   const colliders: CityCollider[] = [];
+  const footprints: FootprintSource[] = [];
   const matrix = new THREE.Matrix4();
   const quaternion = new THREE.Quaternion();
   const euler = new THREE.Euler();
@@ -851,6 +940,16 @@ function buildSkyline(
       batch.add(asset, matrix);
       buildings += 1;
       boxChain(colliders, px, pz, 0, entry.width, entry.depth);
+      // Skyline blocks never reach `placedBuildings` — they are mass, not places
+      // you can enter — but they are still buildings as far as the ground layers
+      // are concerned, and they sit exactly in the district margin where the city
+      // mask has feathered low enough for scatter to keep planting.
+      footprints.push({
+        x: px,
+        z: pz,
+        yaw: euler.y,
+        size: { x: entry.width, z: entry.depth },
+      });
     }
   }
 
@@ -863,5 +962,5 @@ function buildSkyline(
   mesh.receiveShadow = true;
   mesh.matrixAutoUpdate = false;
   mesh.updateMatrix();
-  return { mesh, triangles: batch.triangles, buildings, colliders };
+  return { mesh, triangles: batch.triangles, buildings, colliders, footprints };
 }

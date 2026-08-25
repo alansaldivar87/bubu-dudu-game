@@ -47,6 +47,77 @@ export const PALETTE = {
 
 export type PaletteName = keyof typeof PALETTE;
 
+/**
+ * The value above which the cute grade stops telling two colours apart.
+ *
+ * `AssetLibrary`'s shared shader squares a smoothstepped HSV value
+ * (`cuteV = min(smoothstep(0.02, 1.0, sqrt(v)) * 0.94 + 0.10, 1.0)`), and that
+ * expression saturates at 1.0 for any linear value above ~0.74 — sRGB ~0.88, or
+ * 224/255 on the brightest channel. `cloudCream` (255) and `warmSand` (237) both
+ * sit above the line, which is why an interior painted in the two of them renders
+ * as one flat white no matter how carefully the palette is authored.
+ *
+ * Anything that has to read as a distinct surface must land below this.
+ */
+export const GRADE_FLATTENS_ABOVE = 224;
+
+/**
+ * Multiplies an sRGB hex toward black, per channel.
+ *
+ * The only tonal lever an interior has. There is no AO pass in the renderer and
+ * the sun does not reach indoors, so the hemisphere light hands a wall, a floor
+ * and the corner between them the exact same indirect term — the difference has
+ * to already be in the albedo. Use it to drop a palette colour below
+ * `GRADE_FLATTENS_ABOVE` rather than picking a second near-white and hoping.
+ */
+export function shade(hex: number, k: number): number {
+  const ch = (shift: number): number =>
+    Math.max(0, Math.min(255, Math.round(((hex >> shift) & 0xff) * k)));
+  return (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
+/**
+ * Blends two sRGB hexes, `t` of the way from `a` to `b`.
+ *
+ * Pairs with `shade` for interiors. Darkening a saturated accent on its own goes
+ * somewhere ugly — the shared grade boosts saturation by 1.45, so a dimmed butter
+ * yellow lands on olive, not on tan. Pulling the accent toward a neutral first
+ * keeps the venue's identity in the room without the mud.
+ */
+export function mixHex(a: number, b: number, t: number): number {
+  const k = Math.max(0, Math.min(1, t));
+  const ch = (shift: number): number =>
+    Math.round(((a >> shift) & 0xff) * (1 - k) + ((b >> shift) & 0xff) * k);
+  return (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
+/**
+ * A warm grey. Not a surface colour — the thing interior tones are mixed toward.
+ *
+ * Slightly red-of-neutral on purpose, because the hemisphere light's ground half
+ * is `0x8fa858`, a green, and an indoor surface catches that bounce with nothing
+ * to counter it. A wall authored as true grey renders green.
+ */
+const INTERIOR_NEUTRAL = 0xa8927c;
+
+/**
+ * Turns a palette colour into an interior surface tone.
+ *
+ * Authoring an interior by eye does not work, because the shared cute grade is
+ * not a small correction: measured off a real capture, an authored `#B08B5E`
+ * renders as `#EEC92D` — value up a third and the blue channel crushed from 94
+ * to 45 by the 1.45 saturation boost. Pick tones straight from the palette and
+ * the room comes out in fluorescent yellows and pinks.
+ *
+ * So every interior tone is declared twice over: `value` says how dark to author
+ * it so it lands where you meant *after* the lift, and `tint` says how far to
+ * pull it toward `INTERIOR_NEUTRAL` so the saturation boost has less to grab.
+ * A venue's identity survives in the hue; the lurid version of it does not.
+ */
+export function interiorTone(hex: number, value: number, tint = 0.5): number {
+  return shade(mixHex(hex, INTERIOR_NEUTRAL, tint), value);
+}
+
 /** Hex for a palette name, so specs can carry readable colour keys. */
 export function paletteHex(name: PaletteName): number {
   return PALETTE[name];

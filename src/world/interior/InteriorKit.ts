@@ -1,6 +1,21 @@
 import * as THREE from 'three';
 import { GeometryBatch } from '../AssetLibrary';
-import { CLEAR_HEIGHT, type AnchorPoint, type Collider, type PlacedVenue, type Rng, type VenueId } from '../VenueCatalogue';
+import {
+  CLEAR_HEIGHT,
+  FLOOR_TOP,
+  STOOP_LIP_PROBE,
+  type AnchorPoint,
+  type PlacedVenue,
+  type Rng,
+  type VenueId,
+} from '../VenueCatalogue';
+import {
+  ColliderFlag,
+  boxCollider,
+  cylinderCollider,
+  type Collider as PhysicsCollider,
+  type ColliderWorld,
+} from '../../physics/ColliderWorld';
 import {
   PALETTE,
   PartBuilder,
@@ -13,6 +28,7 @@ import {
   lathe,
   post,
   roundedBox,
+  interiorTone,
   type PaletteName,
 } from './primitives';
 
@@ -90,7 +106,13 @@ export interface InteriorBuild {
   readonly venue: VenueId;
   readonly furniture: THREE.Mesh;
   readonly ceiling: THREE.Mesh;
-  readonly colliders: readonly Collider[];
+  /**
+   * World-space solids for the physics layer: one per floor-standing piece,
+   * plus the room's walkable floor slab. Authored with the piece's REAL height,
+   * so a table blocks you at table height instead of walling off the room to
+   * the sky the way a legacy `{x, z, radius}` circle does.
+   */
+  readonly colliders: readonly PhysicsCollider[];
   readonly anchors: readonly AnchorPoint[];
   readonly placements: readonly Placement[];
   readonly triangles: number;
@@ -98,6 +120,14 @@ export interface InteriorBuild {
 
 export interface InteriorSystem {
   update(playerX: number, playerZ: number): void;
+  /**
+   * Names the venue the player is inside, so its ceiling can go up.
+   *
+   * Ceilings are per-room and mutually exclusive: a lid over a room you are
+   * *looking into* from the pavement turns the shopfront into a black hole, so
+   * only the occupied room ever gets one. `null` puts every ceiling away.
+   */
+  setOccupied(venue: VenueId | null): void;
   forceBuild(venue: VenueId): InteriorBuild | null;
   readonly diagnostics: {
     resident: number;
@@ -105,6 +135,46 @@ export interface InteriorSystem {
     drawCalls: number;
     builtTotal: number;
     evicted: number;
+    /** Physics handles currently held by resident interiors. */
+    colliders: number;
+    /**
+     * Worst metres by which the open-world ground rises above an interior floor.
+     *
+     * The floor is a flat slab pinned to the ground height at the room's *centre*
+     * (`buildInterior`), so any plot with a slope on it has terrain standing proud
+     * of the floor on the uphill side — which renders as a wedge of grass across
+     * the inside of the room and buries the near chair legs. Physics never saw it
+     * (`Floor | NoTerrain` already wins the collision), so nothing but a capture
+     * could catch it, and a capture can only catch the venues it visits. This
+     * measures every venue at build time. Must stay at 0.
+     */
+    floorBuried: number;
+    /** Venue holding the `floorBuried` record, for a capture to jump straight to. */
+    floorBuriedAt: VenueId | null;
+    /**
+     * Worst ground fall across any venue's own footprint, high corner to low.
+     *
+     * Sizes the fix rather than reporting the fault: lifting a building clear of
+     * its uphill ground is only half the job, because the same lift is how far it
+     * then floats over its downhill ground. This is the skirt depth a foundation
+     * would have to cover.
+     */
+    floorRelief: number;
+    /**
+     * Worst SINGLE lip anywhere on the way in, pavement to floor, in metres.
+     *
+     * Not the total climb — the tallest step in the sequence. The capsule climbs
+     * one surface at a time, so a metre of rise cut into four treads is a walk in
+     * and a single 0.4 lip is a locked door; measuring the total confused the two
+     * and reported a stair that works as a failure.
+     *
+     * The budget is the motor's `stepHeight` (0.35 m): above that the capsule
+     * cannot climb in and the venue is sealed. Published so a lift that fixes the
+     * floor cannot quietly lock a door on the way.
+     */
+    doorStep: number;
+    /** Venue holding the `doorStep` record. */
+    doorStepAt: VenueId | null;
   };
   dispose(): void;
 }
@@ -923,6 +993,99 @@ function accentFor(color: PaletteName): number {
   }
 }
 
+/** Probe resolution per axis for `terrainAboveFloor`. Odd, so the centre is sampled. */
+const SLAB_PROBE = 7;
+
+/**
+ * The tallest single lip on the way in off the pavement, in metres.
+ *
+ * Walks the entry sequence the player's feet actually take — terrain, then each
+ * stoop tread outside-in, then the shop floor — and returns the worst rise
+ * between consecutive surfaces. That single number is what has to stay under the
+ * motor's `stepHeight` (0.35): the capsule climbs one lip at a time, so a metre
+ * of total climb split across four treads is fine and a single 0.4 lip is a
+ * locked door. Total climb is NOT the metric, and measuring it was misleading.
+ *
+ * Rebuilt from the tread boxes and the ground sampler rather than read back from
+ * whatever `gradeVenue` decided, so this stays an independent check on the stair
+ * rather than an echo of the code that cut it.
+ */
+function worstEntryRise(
+  venue: PlacedVenue,
+  groundAt: (x: number, z: number) => number,
+): number {
+  const cos = Math.cos(venue.yaw);
+  const sin = Math.sin(venue.yaw);
+  const floorY = groundAt(venue.origin.x, venue.origin.z) + FLOOR_TOP + venue.lift;
+
+  // `stoop` is door-first, which is also floor-first: walk it in order and each
+  // pair is one riser, starting with floor-to-threshold (zero, by construction).
+  let worst = 0;
+  let above = floorY;
+  for (const tread of venue.stoop) {
+    worst = Math.max(worst, above - tread.y);
+    above = tread.y;
+  }
+
+  // The first step of all, and the only one measured against terrain. Taken at
+  // the OUTER EDGE of the outermost thing there is to stand on: the last tread
+  // if the venue has a stair, otherwise the room's own floor slab — which stops
+  // 0.35 short of the wall, so an unstepped venue's first foothold is genuinely
+  // inside the doorway and the terrain it is measured against is the buried
+  // ground under the wall.
+  const outerTread = venue.stoop[venue.stoop.length - 1];
+  const lip = outerTread
+    ? {
+        x: outerTread.x + (outerTread.halfDepth + STOOP_LIP_PROBE) * sin,
+        z: outerTread.z + (outerTread.halfDepth + STOOP_LIP_PROBE) * cos,
+      }
+    : (() => {
+        // The door's offset along the frontage, recovered from the apron anchor.
+        const dx = venue.doorApron.x - venue.origin.x;
+        const dz = venue.doorApron.z - venue.origin.z;
+        const lx = dx * cos - dz * sin;
+        const lz = venue.roomBounds.max.z + STOOP_LIP_PROBE;
+        return {
+          x: venue.origin.x + lx * cos + lz * sin,
+          z: venue.origin.z - lx * sin + lz * cos,
+        };
+      })();
+  return Math.max(worst, above - groundAt(lip.x, lip.z));
+}
+
+/**
+ * How far the open-world ground stands proud of this venue's floor slab, in metres.
+ *
+ * Samples the room rectangle in the venue's own rotated frame, because a plot's
+ * slope has no reason to line up with world axes — testing the world-aligned
+ * bounding box would probe ground outside the walls and over-report on every
+ * yawed building. Returns 0 for a floor that is fully clear of the terrain.
+ */
+function terrainAboveFloor(
+  venue: PlacedVenue,
+  groundAt: (x: number, z: number) => number,
+): { above: number; relief: number } {
+  const floorY = groundAt(venue.origin.x, venue.origin.z) + FLOOR_TOP + venue.lift;
+  const hx = (venue.roomBounds.max.x - venue.roomBounds.min.x) / 2;
+  const hz = (venue.roomBounds.max.z - venue.roomBounds.min.z) / 2;
+  const cos = Math.cos(venue.yaw);
+  const sin = Math.sin(venue.yaw);
+  let high = -Infinity;
+  let low = Infinity;
+  for (let j = 0; j < SLAB_PROBE; j += 1) {
+    const lz = -hz + (2 * hz * j) / (SLAB_PROBE - 1);
+    for (let i = 0; i < SLAB_PROBE; i += 1) {
+      const lx = -hx + (2 * hx * i) / (SLAB_PROBE - 1);
+      const wx = venue.origin.x + lx * cos + lz * sin;
+      const wz = venue.origin.z - lx * sin + lz * cos;
+      const y = groundAt(wx, wz);
+      if (y > high) high = y;
+      if (y < low) low = y;
+    }
+  }
+  return { above: Math.max(0, high - floorY), relief: high - low };
+}
+
 function buildInterior(
   venue: PlacedVenue,
   material: THREE.Material,
@@ -945,7 +1108,7 @@ function buildInterior(
   const rng = mulberry(seed);
   const placements = layoutRoom(room, rng);
   const parts = new PartBuilder(`interior-${venue.spec.id}`);
-  const colliders: Collider[] = [];
+  const colliders: PhysicsCollider[] = [];
   const anchors: AnchorPoint[] = [];
 
   const cos = Math.cos(venue.yaw);
@@ -954,6 +1117,34 @@ function buildInterior(
     x: venue.origin.x + x * cos + z * sin,
     z: venue.origin.z - x * sin + z * cos,
   });
+  // Furniture stands ON the floor, and so does everything derived from it.
+  // `venue.lift` is the grading the shell was placed with; drop it and the room
+  // sinks back into the hillside the lift exists to escape.
+  const floorY = groundAt(venue.origin.x, venue.origin.z) + FLOOR_TOP + venue.lift;
+
+  // The room's walkable slab. `Floor | NoTerrain` is the pair: it gives the
+  // capsule a flat surface at the shop's own level, and it tells the motor to
+  // stop consulting the heightfield while you are on it — which is what stops a
+  // sloping plot from tilting the inside of a shop.
+  //
+  // `-venue.yaw`: `boxCollider` rotates its local axes the standard CCW way,
+  // while the shell mesh is composed with `THREE.Euler(0, yaw, 0)`, which turns
+  // the other way in XZ. The two only agree at multiples of a quarter turn —
+  // and every venue carries a deterministic wobble of up to 0.08 rad on top of
+  // its street angle, so passing `yaw` straight through left every shop floor
+  // rotated about 9 degrees out of true against the walls it belongs to.
+  colliders.push(
+    boxCollider(
+      venue.origin.x,
+      floorY - FLOOR_TOP / 2,
+      venue.origin.z,
+      (bounds.max.x - bounds.min.x) / 2,
+      FLOOR_TOP / 2,
+      (bounds.max.z - bounds.min.z) / 2,
+      -venue.yaw,
+      ColliderFlag.Floor | ColliderFlag.NoTerrain,
+    ),
+  );
 
   for (const placement of placements) {
     const colorHex = PALETTE[placement.color];
@@ -961,13 +1152,22 @@ function buildInterior(
     parts.merge(built, at(placement.x, placement.y, placement.z, placement.yaw));
 
     const info = PIECES[placement.piece];
-    if (info.mount === 'floor' && info.size.h > 0.5) {
+    // Anything you can bump into. A rug (0.05) and a wall clock are not solid;
+    // a stool is. The height is the piece's OWN height, so tall furniture blocks
+    // and a low bench can be jumped — the legacy circle was 600 m tall and could
+    // express neither.
+    if (info.mount === 'floor' && info.size.h > 0.35) {
       const world = toWorld(placement.x, placement.z);
-      colliders.push({
-        x: world.x,
-        z: world.z,
-        radius: Math.max(0.35, Math.min(info.size.w, info.size.d) * 0.5),
-      });
+      colliders.push(
+        cylinderCollider(
+          world.x,
+          floorY + info.size.h / 2,
+          world.z,
+          Math.max(0.3, Math.min(info.size.w, info.size.d) * 0.5),
+          info.size.h,
+          ColliderFlag.Solid,
+        ),
+      );
     }
     if (info.interactAnchor) {
       const front = toWorld(placement.x, placement.z + info.size.d / 2 + 0.6);
@@ -991,21 +1191,33 @@ function buildInterior(
   const geometry = batch.build();
   if (!geometry) return null;
 
-  const baseY = groundAt(venue.origin.x, venue.origin.z);
   const furniture = new THREE.Mesh(geometry, material);
   furniture.name = `interior-${venue.spec.id}`;
   furniture.castShadow = false;
   furniture.receiveShadow = true;
-  furniture.position.set(venue.origin.x, baseY, venue.origin.z);
+  furniture.position.set(venue.origin.x, floorY, venue.origin.z);
   furniture.rotation.set(0, venue.yaw, 0);
   furniture.matrixAutoUpdate = false;
   furniture.updateMatrix();
 
+  // The lid, shown only while the player is standing under it (see `setOccupied`).
+  //
+  // It is deliberately the darkest plane in the room. A ceiling lit the same as
+  // the walls does not read as a ceiling — it reads as more wall — and the venue
+  // shells already prove that: the storey band that caps a two-storey interior at
+  // y 3.47 is cloudCream, and from inside it is indistinguishable from the white
+  // void it is supposed to close. A cove one step lighter than the field keeps
+  // the edge from dying into the wall tone.
   const ceilingParts = new PartBuilder(`ceiling-${venue.spec.id}`);
   ceilingParts.add(
-    chamferBox(width, 0.14, depth, { chamfer: 0.04 }),
-    PALETTE.cloudCream,
+    chamferBox(width - 0.36, 0.14, depth - 0.36, { chamfer: 0.04 }),
+    interiorTone(PALETTE.warmSand, 0.62, 0.22),
     at(0, CLEAR_HEIGHT, 0),
+  );
+  ceilingParts.add(
+    chamferBox(width, 0.1, depth, { chamfer: 0.03 }),
+    interiorTone(PALETTE.warmSand, 0.76, 0.22),
+    at(0, CLEAR_HEIGHT + 0.02, 0),
   );
   const ceilingAsset = bakeParts(`ceiling-${venue.spec.id}`, ceilingParts.parts);
   const ceilingBatch = new GeometryBatch('color');
@@ -1043,29 +1255,145 @@ function mulberry(seed: number): Rng {
   };
 }
 
+/**
+ * Room-light tuning. Warm on purpose: it is cancelling a green hemisphere, so a
+ * neutral white here still reads cold. Height sits just under `CLEAR_HEIGHT`
+ * (2.7) so the lit pool covers the floor rather than the ceiling, and the range
+ * comfortably clears the largest venue footprint.
+ */
+const ROOM_LIGHT_COLOR = 0xffe0b8;
+const ROOM_LIGHT_INTENSITY = 2.2;
+/**
+ * Hung ABOVE the ceiling, not under it. A point light inside the room lights the
+ * floor directly beneath it and rakes the edges nearly edge-on, so the middle of
+ * the room burns out while the corners stay in the green — a spotlight in a
+ * shed. Pulling it up to 5 m flattens the incidence angle across the whole floor
+ * (cos falls to ~0.85 at the corner instead of ~0.42) and the floor reads as one
+ * surface. The lid does not block it: this light does not cast shadows.
+ */
+const ROOM_LIGHT_HEIGHT = 5;
+/** Scratch vector for the per-venue radius; `getSize` allocates otherwise. */
+const ROOM_LIGHT_SIZE = new THREE.Vector3();
+
 /** §4.4 residency: build at 14.00 from the door, release at 20.00, cap 3. */
 export const INTERIOR_BUILD_RANGE = 14;
 export const INTERIOR_RELEASE_RANGE = 20;
 export const INTERIOR_CAP = 3;
 
+/**
+ * @param physics When given, every interior that streams in registers its
+ *   furniture and floor as DYNAMIC colliders and drops them again on eviction.
+ *   Without it a room is scenery you walk straight through — which is exactly
+ *   what shipped: only the three eagerly-built interiors ever reached the
+ *   physics world, and they reached it as sky-high legacy circles.
+ */
 export function createInteriorSystem(
   scene: THREE.Group,
   venues: readonly PlacedVenue[],
   material: THREE.Material,
   seed = 0,
   groundAt: (x: number, z: number) => number = () => 0,
+  physics: ColliderWorld | null = null,
 ): InteriorSystem {
   const resident = new Map<VenueId, InteriorBuild>();
+  const handles = new Map<VenueId, number[]>();
   const byId = new Map<VenueId, PlacedVenue>();
   venues.forEach((venue) => byId.set(venue.spec.id, venue));
-  const diagnostics = { resident: 0, triangles: 0, drawCalls: 0, builtTotal: 0, evicted: 0 };
+  const diagnostics = {
+    resident: 0,
+    triangles: 0,
+    drawCalls: 0,
+    builtTotal: 0,
+    evicted: 0,
+    colliders: 0,
+    floorBuried: 0,
+    floorBuriedAt: null as VenueId | null,
+    floorRelief: 0,
+    doorStep: 0,
+    doorStepAt: null as VenueId | null,
+  };
+
+  // Measured for every venue up front, not per resident build: residency is
+  // driven by where the player walks, so a per-build measure would report 0 for
+  // the whole city until someone happened to open the one door that is wrong.
+  for (const venue of venues) {
+    const { above, relief } = terrainAboveFloor(venue, groundAt);
+    diagnostics.floorRelief = Math.max(diagnostics.floorRelief, relief);
+    if (above > diagnostics.floorBuried) {
+      diagnostics.floorBuried = above;
+      diagnostics.floorBuriedAt = venue.spec.id;
+    }
+    const step = worstEntryRise(venue, groundAt);
+    if (step > diagnostics.doorStep) {
+      diagnostics.doorStep = step;
+      diagnostics.doorStepAt = venue.spec.id;
+    }
+  }
+
+  /** The venue the player is currently standing inside, if any. */
+  let occupied: VenueId | null = null;
+
+  /**
+   * The one light that makes a room a room.
+   *
+   * Interiors are roofed and the sun casts shadows, so once the shadow map has
+   * the building in it the inside of every venue is lit by exactly one thing:
+   * the hemisphere light, whose ground half is green (`Sky.ts`, 0x8fa858). Warm
+   * paint under green bounce and no sun comes out grey-olive — measured, a floor
+   * authored to render #F8D09C renders #A5A38C instead. That is the whole of
+   * "inside looks like shit", and no amount of palette work fixes it: the
+   * captures that looked warm were frames taken before the shadow map caught up.
+   *
+   * Created once and never removed, sitting at intensity 0 while you are
+   * outdoors. That is deliberate — three recompiles every material in the scene
+   * when the light COUNT changes, so a light that appeared and vanished with the
+   * doorway would hitch on every entry. Moving one and fading it costs nothing.
+   *
+   * `decay: 0` rather than the physical 2, and not 1 either: any falloff at all
+   * puts a hot pool wherever the light hangs and leaves the walls in the green,
+   * which reads as a spotlight in a shed rather than as a lit room. With no
+   * decay the whole box is lit evenly and `distance` becomes a clean boundary —
+   * the light stops at the shell instead of leaking onto the pavement outside.
+   * Shape still comes from N·L, so walls and floor do not flatten into one tone.
+   */
+  const roomLight = new THREE.PointLight(ROOM_LIGHT_COLOR, 0, 1, 0);
+  roomLight.name = 'interior-room-light';
+  roomLight.castShadow = false;
+  scene.add(roomLight);
 
   const refresh = (): void => {
     diagnostics.resident = resident.size;
     diagnostics.triangles = 0;
-    for (const build of resident.values()) diagnostics.triangles += build.triangles;
-    // Ceilings ship hidden, so a resident interior is one visible mesh.
-    diagnostics.drawCalls = resident.size;
+    diagnostics.drawCalls = 0;
+    for (const build of resident.values()) {
+      diagnostics.triangles += build.triangles;
+      // At most one ceiling is ever up, so this is `resident.size` or one more.
+      diagnostics.drawCalls += build.ceiling.visible ? 2 : 1;
+    }
+    diagnostics.colliders = 0;
+    for (const list of handles.values()) diagnostics.colliders += list.length;
+  };
+
+  const applyOccupancy = (): void => {
+    for (const [id, build] of resident) build.ceiling.visible = id === occupied;
+    // The light follows occupancy, not residency: three rooms can be resident at
+    // once and lighting all three would spill through their shopfronts onto the
+    // street. Only the room you are standing in is lit.
+    const venue = occupied === null ? null : byId.get(occupied) ?? null;
+    if (!venue) {
+      roomLight.intensity = 0;
+      return;
+    }
+    const floorY = groundAt(venue.origin.x, venue.origin.z) + venue.lift;
+    roomLight.position.set(venue.origin.x, floorY + ROOM_LIGHT_HEIGHT, venue.origin.z);
+    // Sized per venue rather than fixed: with no decay, `distance` is a hard
+    // boundary, and one number big enough for the town hall would reach a good
+    // 8 m past the walls of the bakery and light the pavement outside it. Reach
+    // exactly the far floor corner, plus a margin so the corner is not clipped.
+    const size = venue.roomBounds.getSize(ROOM_LIGHT_SIZE);
+    const cornerPlan = Math.hypot(size.x / 2, size.z / 2);
+    roomLight.distance = Math.hypot(cornerPlan, ROOM_LIGHT_HEIGHT) * 1.12;
+    roomLight.intensity = ROOM_LIGHT_INTENSITY;
   };
 
   const release = (id: VenueId): void => {
@@ -1074,6 +1402,11 @@ export function createInteriorSystem(
     scene.remove(build.furniture, build.ceiling);
     build.furniture.geometry.dispose();
     build.ceiling.geometry.dispose();
+    // Physics FIRST in intent, order-independent in fact: a stale handle would
+    // leave an invisible table standing in an evicted room.
+    const held = handles.get(id);
+    if (held && physics) for (const handle of held) physics.remove(handle);
+    handles.delete(id);
     resident.delete(id);
     diagnostics.evicted += 1;
     refresh();
@@ -1086,12 +1419,31 @@ export function createInteriorSystem(
     if (!made) return null;
     scene.add(made.furniture, made.ceiling);
     resident.set(venue.spec.id, made);
+    if (physics) {
+      // Dynamic, not static: the grid is baked once at world build and an
+      // interior arrives long after. `addDynamic` colliders are swept linearly
+      // per query, which is why the residency cap of 3 rooms matters.
+      handles.set(
+        venue.spec.id,
+        made.colliders.map((collider) => physics.addDynamic(collider)),
+      );
+    }
     diagnostics.builtTotal += 1;
+    // A room can stream in while the player is already standing in it — walking
+    // through the door is exactly that case — so occupancy is re-applied on
+    // every build, not only when it changes.
+    applyOccupancy();
     refresh();
     return made;
   };
 
   return {
+    setOccupied(venue: VenueId | null): void {
+      if (occupied === venue) return;
+      occupied = venue;
+      applyOccupancy();
+      refresh();
+    },
     update(playerX: number, playerZ: number): void {
       const ranked = venues
         .map((venue) => ({
