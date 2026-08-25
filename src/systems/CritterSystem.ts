@@ -17,6 +17,10 @@
  * simulation, so a `--freeze` capture at the same elapsed time is the same frame;
  * see the essay at the top of `Bird.ts` for why that mattered enough to give up
  * emergent flocking everywhere except one flock.
+ *
+ * WORLD_STANDARDS §7.3.1: **wildlife stays outdoors.** Nothing in this file may
+ * spawn, wander or perch inside a building footprint — see `insideBuilding`, and
+ * the `indoors` diagnostic that proves it.
  */
 
 import * as THREE from 'three';
@@ -47,6 +51,7 @@ import {
 import type { NpcFrameContext, GameSystem, Rng } from './NpcDirector';
 import { createPaletteBook, isReservedColor } from '../characters/NpcAppearance';
 import type { PaletteBook } from '../characters/NpcAppearance';
+import { insideBuilding } from '../world/BuildingFootprints';
 import type { GroundWeights } from '../world/worldMap';
 import { groundWeightsAt, heightAt, slopeAt } from '../world/worldMap';
 import { createSeededRandom } from '../utils/random';
@@ -528,6 +533,26 @@ export interface CritterDiagnostics {
   readonly flocks: number;
   readonly drawCalls: number;
   readonly triangles: number;
+  /**
+   * Worst number of ground critters and butterflies ever caught standing inside a
+   * building footprint, in the life of this system. **Must be 0.**
+   *
+   * A high-water mark, not a live count, and deliberately so: anything found
+   * indoors is respawned in the same frame it is found, so a live count would
+   * read 0 one frame after a leak and the regression test would only catch the
+   * fault if it happened to sample the single bad frame.
+   *
+   * Birds are not counted. `insideBuilding` is a 2D query and a bird cruising at
+   * 8 gu over a 6 gu shop is outdoors by every meaning that matters, so including
+   * them would make the invariant unsatisfiable rather than strict. Perched birds
+   * are covered instead at the source — perches come from `findGrassPoint`, which
+   * is gated.
+   */
+  readonly indoors: number;
+  /** Spawn candidates rejected for landing under a building, cumulative. */
+  readonly spawnsBlocked: number;
+  /** Wander targets and walk steps refused at a wall, cumulative. */
+  readonly wanderBlocked: number;
 }
 
 export interface CritterSystem extends GameSystem<CritterDiagnostics> {
@@ -650,6 +675,10 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
   let lastAnchorX = Number.NaN;
   let lastAnchorZ = Number.NaN;
 
+  let spawnsBlocked = 0;
+  let wanderBlocked = 0;
+  let indoorsPeak = 0;
+
   let diagnostics: CritterDiagnostics = {
     alive: 0,
     birds: 0,
@@ -659,13 +688,30 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
     flocks: 0,
     drawCalls: 0,
     triangles: 0,
+    indoors: 0,
+    spawnsBlocked: 0,
+    wanderBlocked: 0,
   };
 
   // -------------------------------------------------------------------------
   // Spawning
   // -------------------------------------------------------------------------
 
-  /** Grass, gentle, and not under a road. Rejection sampling, 12 tries then give up. */
+  /**
+   * Grass, gentle, outdoors, and not under a road. Rejection sampling, 12 tries
+   * then give up.
+   *
+   * The splat mask does not stop at a wall — the ground under the town hall is
+   * still painted grass, because the paint was laid before anything was built on
+   * it. So "grass" alone put butterflies in the lobby and rabbits behind the
+   * bakery counter, exactly the way it once grew blades through the floorboards.
+   * `insideBuilding` is the same footprint registry the grass and scatter layers
+   * were given for that bug, and it is the whole reason this gate can be one line:
+   * a rabbit and a blade of grass now agree on where the walls are.
+   *
+   * It gates bird perches too, because they come through here as well — a sparrow
+   * standing on a shop's floorboards is the same fault as a rabbit on them.
+   */
   function findGrassPoint(
     centerX: number,
     centerZ: number,
@@ -682,11 +728,57 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
       groundWeightsAt(x, z, scratchWeights);
       if (scratchWeights.grass < 0.62) continue;
       if (slopeAt(x, z) > 0.42) continue;
+      if (insideBuilding(x, z)) {
+        spawnsBlocked += 1;
+        continue;
+      }
       out[0] = x;
       out[1] = z;
       return true;
     }
     return false;
+  }
+
+  /**
+   * Where a critter is allowed to want to go.
+   *
+   * Gating the spawn point is not enough on its own: a rabbit ranges 12 m from
+   * home and a butterfly 5.5, which is further than the pavement is wide. Both
+   * would walk in through the wall from a perfectly legal spot on the verge.
+   *
+   * A refused target folds back to `home`, which was chosen outdoors and is
+   * therefore always a legal retreat. The animal walks back, and next time it
+   * picks a target its phase has advanced, so it tries a different angle rather
+   * than grinding against the same wall.
+   */
+  function wanderTo(critter: Critter, x: number, z: number): void {
+    if (insideBuilding(x, z)) {
+      wanderBlocked += 1;
+      critter.targetX = critter.homeX;
+      critter.targetZ = critter.homeZ;
+      return;
+    }
+    critter.targetX = x;
+    critter.targetZ = z;
+  }
+
+  /**
+   * Commit a step, or refuse it and turn the animal round.
+   *
+   * The straight line between two outdoor points can still clip a building's
+   * corner, so the target gate is the polite half of the rule and this is the
+   * hard half: the only place a critter's XZ is written during a walk, and it
+   * cannot write a position inside a footprint.
+   */
+  function stepTo(critter: Critter, x: number, z: number): void {
+    if (insideBuilding(x, z)) {
+      wanderBlocked += 1;
+      critter.targetX = critter.homeX;
+      critter.targetZ = critter.homeZ;
+      return;
+    }
+    critter.x = x;
+    critter.z = z;
   }
 
   /**
@@ -1060,8 +1152,11 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
       // 40 raycasts a frame.
       if (critter.timer <= 0) {
         const angle = ((rngIndex * 2.399963) + critter.phase) % (Math.PI * 2);
-        critter.targetX = critter.homeX + Math.cos(angle) * (1.5 + (rngIndex % 5));
-        critter.targetZ = critter.homeZ + Math.sin(angle) * (1.5 + (rngIndex % 7) * 0.6);
+        wanderTo(
+          critter,
+          critter.homeX + Math.cos(angle) * (1.5 + (rngIndex % 5)),
+          critter.homeZ + Math.sin(angle) * (1.5 + (rngIndex % 7) * 0.6),
+        );
         critter.timer = 2 + (rngIndex % 4);
         critter.phase += 1.1;
       }
@@ -1070,8 +1165,11 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
       const distance = Math.hypot(dx, dz);
       const speed = critter.state === 'flee' ? profile.fleeSpeed : profile.speed;
       if (distance > 0.05) {
-        critter.x += (dx / distance) * speed * delta;
-        critter.z += (dz / distance) * speed * delta;
+        stepTo(
+          critter,
+          critter.x + (dx / distance) * speed * delta,
+          critter.z + (dz / distance) * speed * delta,
+        );
         critter.heading = Math.atan2(-dx, -dz);
       }
       critter.bobPhase += delta * 6.5;
@@ -1090,8 +1188,11 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
         critter.state = 'graze';
         critter.timer = 2 + (rngIndex % 5);
       } else {
-        critter.x += (dx / distance) * profile.fleeSpeed * delta;
-        critter.z += (dz / distance) * profile.fleeSpeed * delta;
+        stepTo(
+          critter,
+          critter.x + (dx / distance) * profile.fleeSpeed * delta,
+          critter.z + (dz / distance) * profile.fleeSpeed * delta,
+        );
         critter.heading = Math.atan2(-dx, -dz);
         critter.speed = profile.fleeSpeed;
       }
@@ -1104,8 +1205,11 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
         critter.timer = 1.5 + (rngIndex % 4);
         critter.speed = 0;
       } else {
-        critter.x += (dx / distance) * profile.speed * delta;
-        critter.z += (dz / distance) * profile.speed * delta;
+        stepTo(
+          critter,
+          critter.x + (dx / distance) * profile.speed * delta,
+          critter.z + (dz / distance) * profile.speed * delta,
+        );
         critter.heading = Math.atan2(-dx, -dz);
         critter.speed = profile.speed;
       }
@@ -1114,15 +1218,18 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
       if (critter.timer <= 0) {
         const angle = (rngIndex * 2.399963 + critter.phase * 1.7) % (Math.PI * 2);
         const reach = 1.5 + (rngIndex % 6) * 0.8;
-        critter.targetX = THREE.MathUtils.clamp(
-          critter.homeX + Math.cos(angle) * reach,
-          critter.homeX - profile.range,
-          critter.homeX + profile.range,
-        );
-        critter.targetZ = THREE.MathUtils.clamp(
-          critter.homeZ + Math.sin(angle) * reach,
-          critter.homeZ - profile.range,
-          critter.homeZ + profile.range,
+        wanderTo(
+          critter,
+          THREE.MathUtils.clamp(
+            critter.homeX + Math.cos(angle) * reach,
+            critter.homeX - profile.range,
+            critter.homeX + profile.range,
+          ),
+          THREE.MathUtils.clamp(
+            critter.homeZ + Math.sin(angle) * reach,
+            critter.homeZ - profile.range,
+            critter.homeZ + profile.range,
+          ),
         );
         critter.state = 'hop';
         critter.timer = 2.5 + (rngIndex % 3);
@@ -1214,19 +1321,35 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
       }
     }
 
-    // Recycle anything that has wandered out of the band around the player.
+    // Recycle anything that has wandered out of the band around the player — and,
+    // ahead of that, anything found standing indoors.
+    //
+    // The gates above are meant to make this branch dead code, and it is measured
+    // rather than trusted precisely because there is no way to prove a wander rule
+    // covers every path an animal can take. Nothing is drawn between this sweep
+    // and the batch write below, so a critter that does slip through is never
+    // photographed inside a shop; it is respawned on grass in the frame it was
+    // caught, and the fact that it happened at all survives in `indoorsPeak`.
+    let indoors = 0;
     for (const critter of butterflies) {
       if (!critter.alive) continue;
-      if (Math.hypot(critter.x - centerX, critter.z - centerZ) > DESPAWN_RADIUS) {
+      if (insideBuilding(critter.x, critter.z)) {
+        indoors += 1;
+        spawnCritter(critter, CRITTER_PROFILES.butterfly, centerX, centerZ);
+      } else if (Math.hypot(critter.x - centerX, critter.z - centerZ) > DESPAWN_RADIUS) {
         spawnCritter(critter, CRITTER_PROFILES.butterfly, centerX, centerZ);
       }
     }
     for (const critter of groundCritters) {
       if (!critter.alive) continue;
-      if (Math.hypot(critter.x - centerX, critter.z - centerZ) > DESPAWN_RADIUS) {
+      if (insideBuilding(critter.x, critter.z)) {
+        indoors += 1;
+        spawnCritter(critter, profileFor(critter.kind), centerX, centerZ);
+      } else if (Math.hypot(critter.x - centerX, critter.z - centerZ) > DESPAWN_RADIUS) {
         spawnCritter(critter, profileFor(critter.kind), centerX, centerZ);
       }
     }
+    indoorsPeak = Math.max(indoorsPeak, indoors);
 
     let birdCount = 0;
     let perchedCount = 0;
@@ -1274,6 +1397,9 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
       flocks: flocks.length,
       drawCalls,
       triangles,
+      indoors: indoorsPeak,
+      spawnsBlocked,
+      wanderBlocked,
     };
   }
 
@@ -1298,8 +1424,14 @@ export function createCritterSystem(options: CritterSystemOptions): CritterSyste
       if (distanceSq > radiusSq || distanceSq < 1e-6) continue;
       const distance = Math.sqrt(distanceSq);
       const profile = profileFor(critter.kind);
-      critter.targetX = critter.x + (dx / distance) * profile.range;
-      critter.targetZ = critter.z + (dz / distance) * profile.range;
+      // Straight away from the scare — unless that is through a wall, in which
+      // case `wanderTo` sends it home instead. A bolting animal is the one most
+      // likely to run somewhere it should not be.
+      wanderTo(
+        critter,
+        critter.x + (dx / distance) * profile.range,
+        critter.z + (dz / distance) * profile.range,
+      );
       critter.state = 'flee';
       critter.timer = 2.5;
     }
